@@ -22,6 +22,7 @@ Start with the document that matches your job, not with the folder listing.
 | work on BLE (tunnel, pairing, OTA) | [ble-eth-protocol.md](ble-eth-protocol.md), [ble-pairing-design.md](ble-pairing-design.md) |
 | understand or debug the TCP receive window (throughput, `0x16 push_fail`, `0x19`) | [ble-eth-receive-window.md](ble-eth-receive-window.md), then [ble-tx-timing-stats.md](ble-tx-timing-stats.md) |
 | know whether a fix is already in the tree | §4, *Fix records* |
+| verify the BLE-ETH and NCM paths after a change, or on a new bench | [../tests/regression/README.md](../tests/regression/README.md) |
 
 Two documents are **canonical** and supersede a pile of older notes:
 `ncm-bridge.md` (firmware side of the network link) and

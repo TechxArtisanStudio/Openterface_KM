@@ -339,3 +339,28 @@ jobs:
           ${{ env.OUTPUT_DIR }}\openterface-km-firmware-keymod-plus-beta.elf
           ${{ env.OUTPUT_DIR }}\openterface-km-firmware-keymod-plus-beta.map
 
+  # Hardware-free part of the regression suite: the receive-window pricing
+  # tables in docs/ble-eth-receive-window.md against the formula, for every
+  # segment size the bench has produced. It needs no board, no ssh and no
+  # network, so it belongs on every push — it catches the one class of change
+  # that silently re-prices the window (see tests/regression/README.md).
+  #
+  # The `ble` and `ncm` layers need the physical bench and are run by hand:
+  #   python tests/run_regression.py --layer all --with-legacy
+  formula:
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v4
+
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: '3.11'
+
+    - name: Install test dependencies
+      run: pip install -r tests/requirements.txt
+
+    - name: Window tables vs formula
+      run: python -m pytest tests/regression -m formula -q

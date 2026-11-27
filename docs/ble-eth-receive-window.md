@@ -362,6 +362,13 @@ Two rules that keep these numbers meaningful: reset with `0x18` after the
 tunnel is open (otherwise the handshake's adverts are included), and read `0x12`
 in the same run — a window of 2 614 with no `mss` field is a stale firmware.
 
+The three tables above and the formula behind them are enforced by
+`tests/regression/test_window_tables.py` (hardware-free, runs in CI), and the
+`0x19` readings are checked against the wire by
+`tests/regression/test_bleeth_mss_window.py`. Edit a number here and the first
+one fails; edit the formula and both do. See
+[`../tests/regression/README.md`](../tests/regression/README.md).
+
 ---
 
 ## 13. Change history
