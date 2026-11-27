@@ -15,6 +15,16 @@ exposes the result through the existing CH9329 diagnostics dispatcher.
 story: the TCP receive window the device advertises to the target, which is
 derived from the same queue and is what actually paces the sender.
 
+Answer, as of the 2026-11-27 measurement: **the window**. Neither the queue
+(`push_fail` 0, `residence` max 412 ms) nor the pump (4 KiB runs at 6.84 KiB/s)
+nor NCM (0 overflow) is the limit. The advertised window never exceeds
+14 chunks × 200 B = **2 800 B = 1.9 MSS**, sits below one MSS 57 % of the time,
+and is **never actively refreshed** (`updates` = 0) because the update path is
+only armed when a push fails, which the window formula guarantees cannot
+happen. A
+4 KiB transfer never reaches the deadlock and runs at 6.84 KiB/s; each further
+4 KiB costs one ~5 s stall.
+
 ## What is measured
 
 Three events, one clock (the TMOS tick, 625 µs → ms is `ticks * 5 / 8`):
@@ -158,6 +168,14 @@ the whole `57 AB 00 B3 20 ...` frame and drops it as an unknown command
 (`0xB3`) without losing byte alignment. The one thing to avoid is a *partial*
 read — do not interrupt a request halfway.
 
+One hard constraint: **the device stops advertising while a central is
+connected**, so a second BLE connection cannot be opened alongside a running
+transfer. `--watch` therefore only sees an idle link. To sample *during* a
+transfer, reuse the tunnel connection: wrap the client's notification handler
+so every frame reaches both the tunnel parser and a diagnostics buffer, then
+write the request while holding the client's TX lock. That is how the numbers
+below were taken.
+
 ```sh
 python3 tools/ble_tx_timing.py --device KeyMod --reset --watch
 python3 tools/ble_tx_timing.py --device KeyMod --watch --hist
@@ -186,10 +204,10 @@ the NCM side (`poll_skipped`, `hq_overflow`, `small_used`).
 
 ## Measured on the bench board
 
-`keymod-plus-beta`, image `c5fb6d09…c32d9c`, 16 KiB pulled from the target
-(`192.168.20.2:47901`) through the BLE tunnel, sampler sharing the tunnel
-connection at 0.5 s. Three runs: **1.03 / 1.05 / 1.00 KiB/s**, all 16 384 B
-delivered. The numbers below are one run (`0x16` final + `0x13` before/after).
+`keymod-plus-beta`, 16 KiB pulled from the target (`192.168.20.2:47901`) through
+the BLE tunnel, sampler sharing the tunnel connection at 0.5 s. Two images were
+measured: `c5fb6d09…c32d9c` (0x16/0x17 only) and `e1f21a51…b8496b` (adds 0x19).
+The `0x16` numbers below are from the first, the window numbers from the second.
 
 | Quantity | Value | Reads as |
 |---|---|---|
@@ -204,14 +222,54 @@ delivered. The numbers below are one run (`0x16` final + `0x13` before/after).
 | `0x13` `poll_skipped` | +28 in 15.5 s | polling is not being starved |
 | `0x13` target small-slot | +0 | no small frames needed rescuing |
 
+### The window is the limiter, and it is never refreshed
+
+Same 16 KiB, 0x19 final, two runs (identical to 1 %):
+
+| Quantity | Value | Reads as |
+|---|---|---|
+| `win_max` | 2 800 B | the ceiling is 14 chunks × 200 B = **1.9 MSS**, for the whole transfer |
+| `win_min` | 244 B | the floor was reached at least once (`floor_hits` 1) |
+| average window | 1 498 B (`win_sum / adverts`) | barely one full segment in flight |
+| `adverts` / `pure_acks` | 35 / 34 | one segment per received segment, nothing else |
+| `lt_mss` | 20 of 35 (**57 %**) | more than half of all adverts could not carry one full MSS |
+| `thr_sum_ms` | 15.3 s of a 15.32 s transfer | the connection is "below one MSS" essentially 100 % of the time |
+| `updates` | **0** | the pump never sent a window update |
+
+`updates = 0` is the defect, and it is structural rather than accidental: the
+pump only arms a window update when `BLE_Eth_PushTargetData` *fails*
+(`g_tcp_win_update_conn = conn_id` at `ble_eth_protocol.c:2828`), but the window
+is computed (`free_chunks * 200`, floored at 244) precisely so that a push
+never fails — and indeed `push_fail = 0` in every run. The two safeguards
+cancel each other: the valve closes by design and the thing that would reopen
+it is dead code. The only remaining refresh path is a segment *arriving* from
+the target, whose ACK carries a fresh window — so when the target stops
+sending, nothing reopens the window until the target's own timer fires.
+
+RFC 1122 §4.2.3.3 requires the opposite: once a receiver has advertised a
+window below one MSS it must send an update when the window grows by at least
+one MSS. Windows' sender does the matching SWS avoidance — with a sub-MSS
+window and more data queued, it waits instead of sending a tiny segment — which
+is exactly the ~5 s deadlock measured here (Windows' persist/RTO backoff).
+
+The size series makes the threshold explicit. Each burst is exactly 4 096 B,
+then a 5 s stall:
+
+| Requested | Delivered | Time | Rate | `push_calls` | `push_gap_max` |
+|---|---|---|---|---|---|
+| 4 KiB | 4 288 B | 0.61 s | **6.84 KiB/s** | 8 | 3 ms |
+| 8 KiB | 8 284 B | 5.35 s | 1.51 KiB/s | 16 | 5 016 ms |
+| 16 KiB | 16 384 B | 15.32 s | 1.04 KiB/s | 32 | 5 014 ms |
+
+4 KiB never reaches the stall and runs at 6.84 KiB/s — identical to the upload
+direction (6.85 KiB/s), so the BLE link, the pump and the chunking are all
+capable of that rate. Every additional 4 KiB costs one 5 s deadlock. That also
+explains the earlier puzzle of "3 gaps in a 16 KiB transfer": 16 KiB / 4 KiB =
+4 bursts, 3 boundaries.
+
 Control experiment: the same 16 KiB pulled straight over NCM (no BLE) takes
 **0.040 s (375 KiB/s)** in 1448-B segments, so the target and the NCM path are
-fine. Therefore the ~5 s silence is the device *not asking for more*, not the
-target refusing to send: the transfer is paced by the TCP window the device
-advertises (`free_chunks * 200`, floored at 244 B), which collapses while a
-burst occupies the TX queue, and reopens either through the pump's window
-update (`g_tcp_win_update_conn`) or when the target's own RTO/persist timer
-fires. `0x19` (below) is the frame that measures that valve directly.
+fine.
 
 ## Cost
 
