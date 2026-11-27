@@ -141,16 +141,34 @@ EOF
 sudo udevadm control --reload-rules && sudo udevadm trigger
 ```
 
-### Flashing with the Dev Kit control board on macOS
+### Flashing with the Dev Kit control board
 
-`tools/ctrl_board.py` drives the control board, but it looks the port up with
-`udevadm`, confirms ISP/run state with `lsusb`, and calls a hardcoded
-`/home/bbot/.cargo/bin/wchisp`. None of those exist on macOS, so it fails before
-sending its first frame. `wchisp` itself is fine here — there are no udev rules to
-install — so only the BOOT/power sequencing has to be reproduced by hand.
+The control board is a small USB CDC device (`1a86:fe0c`, product
+"Openterface control") wired to the target's BOOT pin and power rail, so the
+BOOT+replug dance can be scripted. `tools/ctrl_board.py` runs on macOS and
+Linux: it finds the port by USB product string, confirms ISP/run state through
+`ioreg` on macOS and `lsusb` on Linux, and **verifies the ACK** for every frame.
 
-The control board accepts the same 7-byte frames over its own USB CDC port
-(`/dev/cu.usbmodem*`, 460800 baud):
+```sh
+python3 tools/ctrl_board.py status          # devices + which port it picked
+python3 tools/ctrl_board.py isp on          # power OFF → BOOT HIGH → power ON
+python3 tools/ctrl_board.py isp off         # BOOT LOW → power cycle → wait for run
+python3 tools/ctrl_board.py flash output/openterface-km-firmware-keymod-plus-beta.bin
+```
+
+`flash` is the whole cycle: enter ISP, `wchisp flash`, exit ISP, wait for
+"Openterface Host". Measured on the bench board with pyserial installed:
+6/6 cycles entered ISP on the first attempt, ~3 s for an enter/inspect/exit
+cycle, and the one-command flash ran end to end (229 sectors, Verify OK, target
+back in run mode).
+
+Every frame is answered, so failures are detectable instead of silent:
+`57 AB 00 <cmd|0x80> 01 <state> <sum>`, e.g. BOOT LOW answers
+`57 AB 00 99 01 00 9C`. One detail that used to produce false confidence — the
+board listens at **460800** baud; at 115200 it ignores frames without any
+error, which is why the old script printed its step labels and changed nothing.
+
+The frames, if you ever need to drive it by hand (7 bytes, 460800 baud):
 
 | Step | Frame | Meaning |
 |---|---|---|
@@ -159,22 +177,10 @@ The control board accepts the same 7-byte frames over its own USB CDC port
 | power on | `57 AB 00 1A 01 01 1E` | PWR high |
 | BOOT low | `57 AB 00 19 01 00 1C` | release BOOT (run mode) |
 
-A full cycle is: power off, BOOT high, power on, wait ~3 s, `wchisp flash <bin>`,
-then BOOT low, power off, power on, wait ~5 s. Each frame is a plain seven-byte
-write:
-
-```python
-import serial, time
-with serial.Serial("/dev/cu.usbmodem211101", 460800, timeout=1) as s:
-    s.reset_input_buffer()
-    s.write(bytes.fromhex("57AB001A01001D"))   # power off
-    time.sleep(0.4)
-```
-
-There is no `lsusb` to confirm the state, so use `system_profiler SPUSBDataType`
-instead: in ISP mode the CH32V208 shows up as `1a86:55e0` (or `4348:55e0`), and
-after the final power-on the running image appears as USB product
-"Openterface Host". Flashing erases the BLE bond — see
+In ISP mode the CH32V208 enumerates as `55e0` (`1a86:55e0` or `4348:55e0` — the
+bootloader shows both depending on how it was entered), and after the final
+power-on the running image appears as USB product "Openterface Host". Flashing
+erases the BLE bond — see
 [ble-eth-ssh-usage.md](ble-eth-ssh-usage.md#common-failures) before reconnecting
 over BLE.
 

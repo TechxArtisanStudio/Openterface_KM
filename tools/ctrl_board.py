@@ -3,8 +3,9 @@
 Control Board Tool for Openterface KM Dev Kit.
 
 Controls the target's BOOT pin and power via the control board (USB Serial).
-Uses 460800 baud serial commands. Linux only: port discovery uses udevadm and
-state checks use lsusb (see docs/build-on-mac.md for the macOS equivalent).
+Uses 460800 baud serial commands. Runs on Linux (udevadm/lsusb) and macOS
+(ioreg); the board acknowledges every frame, so each command is verified
+instead of assumed.
 
 Usage:
     python3 tools/ctrl_board.py power off
@@ -19,6 +20,11 @@ Usage:
 """
 
 import argparse
+import glob
+import os
+import platform
+import re
+import shutil
 import subprocess
 import sys
 import time
@@ -28,6 +34,8 @@ try:
 except ImportError:
     print("Error: pyserial not installed. Run: pip3 install pyserial", file=sys.stderr)
     sys.exit(1)
+
+IS_MAC = platform.system() == "Darwin"
 
 
 # ── Command frames ──────────────────────────────────────────────────────────
@@ -46,7 +54,18 @@ BAUD = 460800
 
 def find_control_port():
     """Find the control board serial port by model name."""
-    import glob
+    if IS_MAC:
+        # macOS: no udevadm. pyserial's IOKit backend reports the USB product
+        # string, and the control board enumerates as "Openterface control".
+        # The target itself exposes NCM (not a tty), so there is normally just
+        # one USB serial port on the bus.
+        from serial.tools import list_ports
+        usb = [p for p in list_ports.comports() if (p.hwid or "").startswith("USB VID:PID")]
+        for p in usb:
+            if "control" in (p.product or p.description or "").lower():
+                return p.device
+        return usb[0].device if len(usb) == 1 else None
+
     for dev in sorted(glob.glob("/dev/ttyACM*")):
         try:
             result = subprocess.run(
@@ -62,35 +81,83 @@ def find_control_port():
     return None
 
 
-def send_cmd(port, cmd, label="", read_resp=True):
-    """Send a command frame to the control board."""
-    with serial.Serial(port, BAUD, timeout=1) as ser:
-        ser.reset_input_buffer()
-        ser.reset_output_buffer()
-        ser.write(cmd)
-        if label:
-            print(f"  {label}")
-        if read_resp:
-            time.sleep(0.5)
-            if ser.in_waiting:
-                resp = ser.read(ser.in_waiting)
-                return resp
+def send_cmd(port, cmd, label="", retries=3):
+    """Send a command frame and require the board's ACK.
+
+    The board answers `57 AB 00 <cmd|0x80> 01 <state> <sum>`, so silence and a
+    garbled frame are both detectable. Earlier versions wrote the frame and
+    printed the label unconditionally: at the wrong baud rate the board simply
+    ignores the frame and the tool still reported success.
+    """
+    if label:
+        print(f"  {label}")
+    for attempt in range(1, retries + 1):
+        resp = b""
+        try:
+            with serial.Serial(port, BAUD, timeout=0.3) as ser:
+                ser.reset_input_buffer()
+                ser.reset_output_buffer()
+                ser.write(cmd)
+                ser.flush()
+                deadline = time.monotonic() + 0.6
+                while time.monotonic() < deadline:
+                    chunk = ser.read(ser.in_waiting or 1)
+                    if chunk:
+                        resp += chunk
+                    if len(resp) >= 7:
+                        break
+        except Exception as exc:                      # port lost / re-enumerated
+            print(f"    serial error: {exc}")
+            time.sleep(0.3)
+            continue
+
+        ok = (len(resp) >= 7 and resp[0] == 0x57 and resp[1] == 0xAB
+              and resp[3] == (cmd[3] | 0x80) and (sum(resp[:6]) & 0xFF) == resp[6])
+        if ok:
+            print(f"    ack {resp[:7].hex().upper()}")
+            return resp
+        print(f"    no ack (attempt {attempt}, got {resp.hex().upper() or '-'})")
+        time.sleep(0.2)
     return None
 
 
-def lsusb_filter(patterns):
-    """Return lsusb lines matching any of the patterns."""
+def usb_devices():
+    """[(vid, pid, product, serial)] -- ioreg on macOS, lsusb on Linux."""
+    devs = []
+    if IS_MAC:
+        out = subprocess.run(["ioreg", "-p", "IOUSB", "-w0", "-l"],
+                             capture_output=True, text=True).stdout
+        for block in out.split("+-o ")[1:]:
+            vid = re.search(r'"idVendor" = "?(\d+)', block)
+            pid = re.search(r'"idProduct" = "?(\d+)', block)
+            if not (vid and pid):
+                continue
+            name = re.search(r'"USB Product Name" = "([^"]*)"', block)
+            serial = re.search(r'"USB Serial Number" = "([^"]*)"', block)
+            devs.append((int(vid.group(1)), int(pid.group(1)),
+                         name.group(1) if name else "",
+                         serial.group(1) if serial else ""))
+        return devs
+
     try:
         out = subprocess.check_output(["lsusb"], text=True)
-        matches = []
-        for line in out.splitlines():
-            for p in patterns:
-                if p.lower() in line.lower():
-                    matches.append(line.strip())
-                    break
-        return matches
     except Exception:
-        return []
+        return devs
+    for line in out.splitlines():
+        m = re.search(r"ID ([0-9a-f]{4}):([0-9a-f]{4})\s*(.*)", line)
+        if m:
+            devs.append((int(m.group(1), 16), int(m.group(2), 16), m.group(3).strip(), ""))
+    return devs
+
+
+def usb_filter(patterns):
+    """Return printable lines for devices matching any substring."""
+    hits = []
+    for vid, pid, name, serial in usb_devices():
+        line = ("%04x:%04x %s %s" % (vid, pid, name, serial)).strip()
+        if any(p.lower() in line.lower() for p in patterns):
+            hits.append(line)
+    return hits
 
 
 # ── Commands ────────────────────────────────────────────────────────────────
@@ -98,89 +165,90 @@ def lsusb_filter(patterns):
 def cmd_power(port, state):
     """Power the target on or off."""
     if state == "on":
-        send_cmd(port, CMD_POWER_ON, "Power ON")
-    else:
-        send_cmd(port, CMD_POWER_OFF, "Power OFF")
+        return bool(send_cmd(port, CMD_POWER_ON, "Power ON"))
+    return bool(send_cmd(port, CMD_POWER_OFF, "Power OFF"))
 
 
 def cmd_boot(port, state):
     """Set BOOT pin high or low."""
     if state == "high":
-        send_cmd(port, CMD_BOOT_HIGH, "BOOT → HIGH")
-    else:
-        send_cmd(port, CMD_BOOT_LOW, "BOOT → LOW")
+        return bool(send_cmd(port, CMD_BOOT_HIGH, "BOOT → HIGH"))
+    return bool(send_cmd(port, CMD_BOOT_LOW, "BOOT → LOW"))
+
+
+def _wait_usb(patterns, timeout):
+    """Poll for a matching USB device; return its line or None."""
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        hits = usb_filter(patterns)
+        if hits:
+            return hits[0]
+        time.sleep(0.4)
+    return None
 
 
 def cmd_isp_on(port):
-    """Enter ISP mode: BOOT HIGH → power ON."""
+    """Enter ISP mode: power OFF → BOOT HIGH → power ON."""
     print("Entering ISP mode...")
-    send_cmd(port, CMD_POWER_OFF, "1. Power OFF")
+    ok = bool(send_cmd(port, CMD_POWER_OFF, "1. Power OFF"))
     time.sleep(1)
-    send_cmd(port, CMD_BOOT_HIGH, "2. BOOT → HIGH")
-    time.sleep(1)
-    send_cmd(port, CMD_POWER_ON, "3. Power ON")
-    time.sleep(3)
+    ok = bool(send_cmd(port, CMD_BOOT_HIGH, "2. BOOT → HIGH")) and ok
+    ok = bool(send_cmd(port, CMD_POWER_ON, "3. Power ON")) and ok
 
-    devs = lsusb_filter(["55e0"])
-    if devs:
-        print(f"  ✓ ISP device found: {devs[0]}")
-    else:
-        print("  ✗ ISP device NOT found")
-        print("  Current USB devices:")
-        for d in lsusb_filter(["1a86", "4348"]):
-            print(f"    {d}")
-        return False
-    return True
+    dev = _wait_usb(["55e0"], 8)
+    if dev:
+        print(f"  ✓ ISP device found: {dev}")
+        return ok
+    print("  ✗ ISP device NOT found")
+    print("  Current USB devices:")
+    for d in usb_filter(["1a86", "4348"]):
+        print(f"    {d}")
+    return False
 
 
 def cmd_isp_off(port):
     """Exit ISP mode: BOOT LOW → power cycle."""
     print("Exiting ISP mode...")
-    send_cmd(port, CMD_BOOT_LOW, "1. BOOT → LOW")
+    ok = bool(send_cmd(port, CMD_BOOT_LOW, "1. BOOT → LOW"))
     time.sleep(1)
-    send_cmd(port, CMD_POWER_OFF, "2. Power OFF")
+    ok = bool(send_cmd(port, CMD_POWER_OFF, "2. Power OFF")) and ok
     time.sleep(1)
-    send_cmd(port, CMD_POWER_ON, "3. Power ON")
-    time.sleep(5)
+    ok = bool(send_cmd(port, CMD_POWER_ON, "3. Power ON")) and ok
 
-    devs = lsusb_filter(["fe00"])
-    if devs:
-        print(f"  ✓ Target running: {devs[0]}")
-    else:
-        print("  ✗ Target NOT found")
-        for d in lsusb_filter(["1a86", "4348"]):
-            print(f"    {d}")
+    # NCM builds report 0xfe0c, the HID-only build 0xfe00; the product string
+    # is the same in both, and is what distinguishes the target from the
+    # control board (which also uses 1a86:fe0c).
+    dev = _wait_usb(["Openterface Host", "fe00"], 10)
+    if dev:
+        print(f"  ✓ Target running: {dev}")
+        return ok
+    print("  ✗ Target NOT found")
+    for d in usb_filter(["1a86", "4348"]):
+        print(f"    {d}")
+    return False
 
 
 def verify_firmware():
     """Verify firmware is running by checking USB device descriptors."""
-    # Check for Openterface Target device
-    devs = lsusb_filter(["fe00"])
-    if not devs:
+    dev = _wait_usb(["Openterface Host", "fe00"], 2)
+    if not dev:
         print("  ✗ Openterface Target not found")
         return False
+    print(f"  ✓ Target device found: {dev}")
 
-    print(f"  ✓ Target device found: {devs[0]}")
-
-    # Get device descriptors for firmware version info
-    try:
-        result = subprocess.run(
-            ["lsusb", "-d", "1a86:fe00", "-v"],
-            capture_output=True, text=True, timeout=5,
-        )
-        for line in result.stdout.splitlines():
-            line = line.strip()
-            if "bcdDevice" in line:
-                # bcdDevice 4.00 = firmware version 4.0.0
-                print(f"  Firmware version: {line.split()[-1]}")
-            elif "iProduct" in line:
-                print(f"  Product: {line.split(maxsplit=2)[-1]}")
-            elif "iManufacturer" in line:
-                print(f"  Manufacturer: {line.split(maxsplit=2)[-1]}")
-            elif "iSerial" in line:
-                print(f"  Serial: {line.split(maxsplit=2)[-1]}")
-    except Exception:
-        pass
+    # bcdDevice carries the firmware version; only lsusb -v exposes it.
+    if not IS_MAC:
+        try:
+            result = subprocess.run(
+                ["lsusb", "-d", "1a86:fe00", "-v"],
+                capture_output=True, text=True, timeout=5,
+            )
+            for line in result.stdout.splitlines():
+                line = line.strip()
+                if "bcdDevice" in line:
+                    print(f"  Firmware version: {line.split()[-1]}")
+        except Exception:
+            pass
 
     return True
 
@@ -196,17 +264,18 @@ def cmd_flash(port, firmware):
 
     # Step 2: flash
     print("\nFlashing...")
+    wchisp = shutil.which("wchisp") or os.path.expanduser("~/.cargo/bin/wchisp")
     try:
         result = subprocess.run(
-            ["/home/bbot/.cargo/bin/wchisp", "flash", firmware],
-            capture_output=True, text=True, timeout=60,
+            [wchisp, "flash", firmware],
+            capture_output=True, text=True, timeout=120,
         )
         print(result.stdout)
         if result.returncode != 0:
             print(f"wchisp failed: {result.stderr}", file=sys.stderr)
             return False
     except FileNotFoundError:
-        print("Error: wchisp not found at ~/.cargo/bin/wchisp", file=sys.stderr)
+        print("Error: wchisp not found in PATH or ~/.cargo/bin", file=sys.stderr)
         return False
 
     # Step 3: exit ISP
@@ -214,22 +283,25 @@ def cmd_flash(port, firmware):
 
     # Step 4: verify firmware is running
     print("\nVerifying firmware...")
-    if verify_firmware():
-        print("  ✓ Firmware is running")
-    else:
-        print("  ✗ Firmware verification failed")
-
-    return True
+    ok = verify_firmware()
+    print("  ✓ Firmware is running" if ok else "  ✗ Firmware verification failed")
+    return ok
 
 
 def cmd_status():
     """Show current USB device status."""
     print("USB devices:")
-    for d in lsusb_filter(["1a86", "4348"]):
+    for d in usb_filter(["1a86", "4348"]):
         print(f"  {d}")
 
     print("\nSerial ports:")
-    import glob
+    if IS_MAC:
+        from serial.tools import list_ports
+        for p in list_ports.comports():
+            if (p.hwid or "").startswith("USB VID:PID"):
+                print(f"  {p.device} -> {p.product or p.description}")
+        return
+
     for dev in sorted(glob.glob("/dev/ttyACM*")):
         try:
             result = subprocess.run(
@@ -310,14 +382,12 @@ def main():
     print(f"Control board: {port}")
 
     if args.command == "power":
-        cmd_power(port, args.state)
+        sys.exit(0 if cmd_power(port, args.state) else 1)
     elif args.command == "boot":
-        cmd_boot(port, args.state)
+        sys.exit(0 if cmd_boot(port, args.state) else 1)
     elif args.command == "isp":
-        if args.action == "on":
-            cmd_isp_on(port)
-        else:
-            cmd_isp_off(port)
+        ok = cmd_isp_on(port) if args.action == "on" else cmd_isp_off(port)
+        sys.exit(0 if ok else 1)
     elif args.command == "flash":
         ok = cmd_flash(port, args.firmware)
         sys.exit(0 if ok else 1)

@@ -210,9 +210,9 @@ make all USB_WORK_MODE=hid_ecm_bridge
 | `WCHISP_BIN` | wchisp executable path |
 | `WCHISPTOOL_CMD` | WCHISPTool_CMD executable path |
 
-## Linux Dev Kit: Control Board Tool
+## Dev Kit: Control Board Tool
 
-For Linux users with the Openterface Dev Kit (which includes a control board that manages BOOT/power pins), the `tools/ctrl_board.py` tool provides fully automated flashing:
+The Openterface Dev Kit includes a control board that manages the target's BOOT and power pins, so `tools/ctrl_board.py` provides fully automated flashing on Linux **and** macOS (it locates the port, checks ISP/run state, and verifies the board's ACK for every frame):
 
 ```bash
 # From project root
