@@ -346,6 +346,102 @@ static void txstat_note_pump(void)
     if (q == 0 && g_ack_queue.count == 0) g_txstats.pump_empty++;
 }
 
+/* ---------------- TCP window instrumentation (0x33/0x19) ------------------
+ *
+ * The TX counters say whether the queue is backed up; they cannot say why the
+ * target is slow to hand over the next segment. The answer is the receive
+ * window the device advertises on every segment it sends: it is derived from
+ * the *instantaneous* free TX chunks (free * 200 B, floored at one chunk), so
+ * a burst that fills the queue collapses the window to 244 B and the target
+ * may then only keep one small segment in flight. Nothing is lost and no
+ * push fails -- the transfer is paced.
+ *
+ * win_*       - last / min / max advertised window, and the sum for an average
+ * adverts     - segments sent to the target (each one carries a window)
+ * pure_acks   - of those, ACK-only segments: the window refresh rate the
+ *               target actually sees
+ * lt_mss      - adverts advertising less than one full MSS: from that
+ *               moment the target cannot send a full segment
+ * floor_hits  - adverts clamped to the 244 B floor (free chunks == 0)
+ * throttled   - time spent with win < MSS, total and longest span
+ * free_*      - free chunks at the last advert / minimum seen
+ *
+ * The throttle spans need a clock; they are timed in TMOS ticks (1600 Hz) and
+ * converted to ms only at the two transitions, so the hot path (every segment
+ * sent to the target) costs no 64-bit divide. */
+
+typedef struct {
+    volatile uint16_t adverts;
+    volatile uint16_t pure_acks;
+    volatile uint16_t lt_mss;
+    volatile uint16_t floor_hits;
+    volatile uint16_t win_now;
+    volatile uint16_t win_min;
+    volatile uint16_t win_max;
+    volatile uint16_t thr_max_ms;
+    volatile uint32_t thr_sum_ms;
+    volatile uint32_t win_sum;
+    volatile uint32_t thr_start_tick;
+    volatile uint8_t  free_now;
+    volatile uint8_t  free_min;
+    volatile uint8_t  throttled;
+    volatile uint8_t  have_sample;
+} ble_eth_winstats_t;
+
+static ble_eth_winstats_t g_winstats;
+
+#ifdef ENABLE_BLE
+static inline uint32_t wins_now_tick(void)
+{
+    return TMOS_GetSystemClock();
+}
+#else
+static inline uint32_t wins_now_tick(void)
+{
+    return 0;
+}
+#endif
+
+static inline uint32_t wins_ticks_to_ms(uint32_t ticks)
+{
+    return (uint32_t)((uint64_t)ticks * 625U / 1000U);
+}
+
+/* One advertised window. Runs inside send_tcp_frame's txq_lock section, so it
+ * must not take the lock again and must stay cheap. */
+static void wins_note_advert(uint16_t win, uint16_t free_chunks,
+                             uint8_t tcp_flags, uint16_t payload_len)
+{
+    g_winstats.adverts++;
+    if (payload_len == 0 && (tcp_flags & 0x10u)) g_winstats.pure_acks++;
+    if (!g_winstats.have_sample) {
+        g_winstats.win_min = win;
+        g_winstats.free_min = (uint8_t)free_chunks;
+        g_winstats.have_sample = 1U;
+    }
+    g_winstats.win_now = win;
+    if (win < g_winstats.win_min) g_winstats.win_min = win;
+    if (win > g_winstats.win_max) g_winstats.win_max = win;
+    g_winstats.win_sum += win;
+    if (free_chunks < g_winstats.free_min) g_winstats.free_min = (uint8_t)free_chunks;
+    g_winstats.free_now = (uint8_t)free_chunks;
+    if (win < BLE_ETH_TCP_MSS) g_winstats.lt_mss++;
+    if (free_chunks == 0) g_winstats.floor_hits++;
+
+    if (win < BLE_ETH_TCP_MSS) {
+        if (!g_winstats.throttled) {
+            g_winstats.throttled = 1U;
+            g_winstats.thr_start_tick = wins_now_tick();
+        }
+    } else if (g_winstats.throttled) {
+        uint32_t span = wins_ticks_to_ms(wins_now_tick() - g_winstats.thr_start_tick);
+        uint16_t span16 = (span > 0xFFFFu) ? 0xFFFFu : (uint16_t)span;
+        g_winstats.throttled = 0U;
+        g_winstats.thr_sum_ms += span;
+        if (span16 > g_winstats.thr_max_ms) g_winstats.thr_max_ms = span16;
+    }
+}
+
 typedef struct {
     bool    valid;
     uint8_t conn_id;
@@ -1670,6 +1766,62 @@ void BLE_Eth_GetTxTimingHist(uint8_t *out, uint16_t max_len, uint16_t *out_len)
     *out_len = i;
 }
 
+/* TCP window snapshots for the 0x33/0x19 frame (32 bytes):
+ *   [0] version (1)          [1] flags: b0 throttled now, b1 update armed,
+ *                                   b2 have_sample
+ *   [2] g_tcp_win_update_conn (0xFF = none)   [3] free chunks at last advert
+ *   [4] win_now      [6] win_min      [8] win_max          (u16)
+ *   [10] adverts     [12] pure_acks   [14] lt_mss
+ *   [16] floor_hits  [18] updates     [20] thr_max_ms      (u16)
+ *   [22] free_min (u8)                [23] reserved
+ *   [24] thr_sum_ms (u32)   [28] win_sum (u32; average = win_sum / adverts)
+ */
+void BLE_Eth_GetTcpWindowStats(uint8_t *out, uint16_t max_len, uint16_t *out_len)
+{
+    uint16_t i = 0;
+#define WPUT8(v)  do { if (i < max_len) out[i] = (uint8_t)(v); i++; } while (0)
+#define WPUT16(v) do { if ((i + 1) < max_len) { out[i] = (uint8_t)(v); \
+                          out[i + 1] = (uint8_t)((uint16_t)(v) >> 8); } i += 2; } while (0)
+#define WPUT32(v) do { WPUT16((uint16_t)((v) & 0xFFFFu)); \
+                       WPUT16((uint16_t)((uint32_t)(v) >> 16)); } while (0)
+
+    /* An episode that is still running has not been added to the totals yet. */
+    uint32_t thr_sum = g_winstats.thr_sum_ms;
+    uint16_t thr_max = g_winstats.thr_max_ms;
+    if (g_winstats.throttled) {
+        uint32_t span = wins_ticks_to_ms(wins_now_tick() - g_winstats.thr_start_tick);
+        uint16_t span16 = (span > 0xFFFFu) ? 0xFFFFu : (uint16_t)span;
+        thr_sum += span;
+        if (span16 > thr_max) thr_max = span16;
+    }
+
+    WPUT8(1u);
+    WPUT8((uint8_t)((g_winstats.throttled ? 0x01u : 0u) |
+                    (g_tcp_win_update_conn >= 0 ? 0x02u : 0u) |
+                    (g_winstats.have_sample ? 0x04u : 0u)));
+    WPUT8((g_tcp_win_update_conn < 0) ? 0xFFu : (uint8_t)g_tcp_win_update_conn);
+    WPUT8(g_winstats.free_now);
+    WPUT16(g_winstats.win_now);
+    WPUT16(g_winstats.win_min);
+    WPUT16(g_winstats.win_max);
+    WPUT16(g_winstats.adverts);
+    WPUT16(g_winstats.pure_acks);
+    WPUT16(g_winstats.lt_mss);
+    WPUT16(g_winstats.floor_hits);
+    WPUT16(g_dbg_tcp_win_update);
+    WPUT16(thr_max);
+    WPUT8(g_winstats.free_min);
+    WPUT8(0u);
+    WPUT32(thr_sum);
+    WPUT32(g_winstats.win_sum);
+
+    if (i > max_len) i = max_len;
+    *out_len = i;
+#undef WPUT8
+#undef WPUT16
+#undef WPUT32
+}
+
 void BLE_Eth_ResetTxTimingStats(void)
 {
     uint32_t irq = txq_lock();
@@ -1680,6 +1832,7 @@ void BLE_Eth_ResetTxTimingStats(void)
     for (uint8_t s = 0; s < BLE_ETH_TX_QUEUE_DEPTH; s++) {
         g_tx_enq_ms[s] = BLE_ETH_TXSTAT_CONTROL;
     }
+    memset(&g_winstats, 0, sizeof(g_winstats));
 
     txq_unlock(irq);
 }
@@ -2261,6 +2414,7 @@ static uint8_t send_tcp_frame(uint8_t conn_id, uint16_t tcp_flags,
         uint16_t win = (uint16_t)(free_chunks * 200U);
         if (win < BLE_ETH_TX_CHUNK_SIZE) win = BLE_ETH_TX_CHUNK_SIZE;
         ecm_put_be16(&buf[off + 14], win); /* window */
+        wins_note_advert(win, free_chunks, (uint8_t)tcp_flags, payload_len);
     }
     ecm_put_be16(&buf[off + 16], 0);      /* checksum placeholder */
     buf[off + 18] = 0; buf[off + 19] = 0; /* urgent pointer */

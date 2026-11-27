@@ -631,6 +631,14 @@ void BLE_Eth_GetTxTimingHist(uint8_t *out, uint16_t max_len, uint16_t *out_len);
 void BLE_Eth_ResetTxTimingStats(void);
 
 /**
+ * @brief TCP receive window the device advertises to the target (0x33/0x19,
+ *        32 B): last/min/max window, advert and ACK counts, how many adverts
+ *        were below one MSS or clamped to the floor, and the total/longest
+ *        span spent throttled. Cleared by 0x33/0x18 with the TX counters.
+ */
+void BLE_Eth_GetTcpWindowStats(uint8_t *out, uint16_t max_len, uint16_t *out_len);
+
+/**
  * @brief Reset protocol reliability counters.
  */
 void BLE_Eth_ResetReliabilityStats(void);
@@ -672,6 +680,7 @@ void BLE_Eth_ResetReliabilityStats(void);
 #define BLE_Eth_GetTxTimingStats(out, max, len)     ((void)0)
 #define BLE_Eth_GetTxTimingHist(out, max, len)      ((void)0)
 #define BLE_Eth_ResetTxTimingStats()                ((void)0)
+#define BLE_Eth_GetTcpWindowStats(out, max, len)    ((void)0)
 
 #endif /* USB_WORK_MODE_BRIDGE_TUNNEL */
 

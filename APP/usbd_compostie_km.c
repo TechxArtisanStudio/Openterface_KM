@@ -593,6 +593,21 @@ void CH9329_DispatchCommand(uint8_t addr, uint8_t cmd_code, uint8_t* pdata, uint
                     BLE_Eth_ResetTxTimingStats();
                     break;
 
+                case 0x19:  // TCP window advertised to the target (32 bytes)
+                {
+                    uint8_t wstats[58];
+                    uint16_t wstats_len = 0;
+                    BLE_Eth_GetTcpWindowStats(wstats, sizeof(wstats), &wstats_len);
+
+                    if (wstats_len == 0) {
+                        uint8_t err = STATUS_ERR_PARAM;
+                        CH9329_SendResponse(addr, cmd_code, &err, 1, 1);
+                    } else {
+                        CH9329_SendResponse(addr, cmd_code, wstats, (uint8_t)wstats_len, 1);
+                    }
+                }
+                break;
+
                 default:
                     printf("Unknown ISP_DEBUG sub_cmd: 0x%02X\r\n", sub_cmd);
                     status = STATUS_ERR_PARAM;
@@ -602,7 +617,8 @@ void CH9329_DispatchCommand(uint8_t addr, uint8_t cmd_code, uint8_t* pdata, uint
             // Send response (except for the sub-commands that already sent
             // their own diagnostic payload)
             if (sub_cmd != 0x01 && sub_cmd != 0x10 && sub_cmd != 0x13 &&
-                sub_cmd != 0x14 && sub_cmd != 0x16 && sub_cmd != 0x17) {
+                sub_cmd != 0x14 && sub_cmd != 0x16 && sub_cmd != 0x17 &&
+                sub_cmd != 0x19) {
                 CH9329_SendResponse(addr, cmd_code, &status, 1, 1);
             }
         }

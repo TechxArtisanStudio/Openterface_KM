@@ -1,4 +1,4 @@
-# BLE TX timing counters (0x33/0x16, 0x33/0x17, 0x33/0x18)
+# BLE TX timing counters (0x33/0x16, 0x33/0x17, 0x33/0x18) and TCP window (0x33/0x19)
 
 Status: diagnostic instrumentation, bench builds
 Applies to: `APP/ble_eth_protocol.c`, `APP/peripheral.c`, `APP/usbd_compostie_km.c`
@@ -10,6 +10,10 @@ starved source and a blocked sink look the same: a long gap between
 notifications. This instrumentation separates them **without a UART** — the
 device stores differences between timestamps, never timestamps themselves, and
 exposes the result through the existing CH9329 diagnostics dispatcher.
+
+`0x16`/`0x17` cover the tunnel's own queue. `0x19` covers the other half of the
+story: the TCP receive window the device advertises to the target, which is
+derived from the same queue and is what actually paces the sender.
 
 ## What is measured
 
@@ -78,7 +82,51 @@ scalars in `0x16` stay exact.
 
 Zeroes the counters and the per-slot enqueue times. Chunks already queued at
 the moment of the reset are excluded from residence (their slot is marked
-"control"), so call it before a run, not in the middle of one.
+"control"), so call it before a run, not in the middle of one. It clears the
+`0x19` window counters in the same critical section.
+
+### `0x33/0x19` — TCP window, 32 bytes, every field little-endian
+
+Every segment the device sends to the target carries a receive window
+(`free TX chunks * 200 B`, floored at one chunk = 244 B). That window is the
+pacing valve for the download direction: when a burst fills the queue the
+window collapses to 244 B and the target may keep only one small segment in
+flight until the next ACK refreshes it.
+
+| Off | Size | Field | Meaning |
+|---|---|---|---|
+| 0 | 1 | version | 1 |
+| 1 | 1 | flags | b0 throttled right now (win < MSS), b1 update armed, b2 have_sample |
+| 2 | 1 | upd_conn | `g_tcp_win_update_conn`, `0xFF` = none armed |
+| 3 | 1 | free_now | free TX chunks at the last advert |
+| 4 | 2 | win_now | window on the last segment sent |
+| 6 | 2 | win_min | smallest window advertised since reset |
+| 8 | 2 | win_max | largest |
+| 10 | 2 | adverts | segments sent to the target (each carries a window) |
+| 12 | 2 | pure_acks | of those, ACK-only: the window refresh rate the target sees |
+| 14 | 2 | lt_mss | adverts below one MSS (1460 B) |
+| 16 | 2 | floor_hits | adverts clamped to the 244 B floor (free chunks 0) |
+| 18 | 2 | updates | pure-ACK window updates sent by the pump |
+| 20 | 2 | thr_max_ms | longest continuous span with win < MSS |
+| 22 | 1 | free_min | fewest free chunks seen at an advert |
+| 23 | 1 | — | reserved |
+| 24 | 4 | thr_sum_ms | total time spent with win < MSS |
+| 28 | 4 | win_sum | sum of advertised windows (average = `win_sum / adverts`) |
+
+Timing notes: throttle spans are timed in TMOS ticks and converted to ms only
+at the two transitions, so the per-segment hot path costs no 64-bit divide. A
+span that is still running is added by the getter, so `thr_sum_ms` is correct
+mid-episode.
+
+Reading it:
+
+| Pattern | Reading |
+|---|---|
+| `lt_mss` high, `thr_sum_ms` ≈ the whole transfer | the window is the limiter for the whole run |
+| `floor_hits` > 0 | the queue did fill to the point where the floor applied |
+| `updates` ≈ 0 while `lt_mss` > 0 | the flow reopens only through the target's own ACK/RTO cadence, not through the pump |
+| `win_max` ≈ 2800 (14 chunks × 200) | the queue is normally empty; only bursts depress the window |
+| `adverts` ≫ `pure_acks` | most segments carry data; the window is refreshed by them |
 
 ## Reading it
 
@@ -90,11 +138,14 @@ dispatcher rejects `0x33` with `57 AB 00 F3 01 E3` (`0xE3` =
 `STATUS_ERR_CMD`) -- that port is a different, reduced command surface, so
 **BLE is the way in**.
 
-Every `0x33` sub-command answers under the same `0xB3`, so the payload length
-is the only thing that tells `0x16` (32 B) from `0x13` (39 B). Readers must
-check it: a `0x13` reply decoded as `0x16` yields plausible-looking nonsense
-(`depth=1`, `fill_now=101`). `tools/ble_tx_timing.py` rejects anything that is
-not exactly 32/38 bytes.
+Every `0x33` sub-command answers under the same `0xB3`, and `0x16` and `0x19`
+are both 32 B, so neither the command byte nor the length identifies the reply
+on its own. Readers must also check a content discriminator: `0x16` carries
+the queue depth (16) at `[1]`, while `[1]` in `0x19` is a 3-bit flag mask.
+`tools/ble_tx_timing.py` enforces exactly that (`decode_stats` wants
+`[1] >= 8`, `decode_win` wants `[1] & 0xF8 == 0`) plus exact lengths, because
+a `0x13` reply (39 B) decoded as `0x16` yields plausible-looking nonsense
+(`depth=1`, `fill_now=101`).
 
 Each sample costs one 7-byte write and one 32–38 byte notification. At 1 Hz
 that is ~32 B/s against a link carrying ~1 KiB/s, i.e. about 3 % — noticeable
@@ -103,13 +154,15 @@ but not the dominant effect. A `0x16` sample does not touch the tunnel queue
 
 Sampling mid-transfer does not desynchronise the tunnel: both protocols use
 `57 AB` as their magic and carry an explicit length, so the host parser reads
-the whole `57 AB 00 F3 20 ...` frame and drops it as an unknown command
-(`0xF3`) without losing byte alignment. The one thing to avoid is a *partial*
+the whole `57 AB 00 B3 20 ...` frame and drops it as an unknown command
+(`0xB3`) without losing byte alignment. The one thing to avoid is a *partial*
 read — do not interrupt a request halfway.
 
 ```sh
 python3 tools/ble_tx_timing.py --device KeyMod --reset --watch
 python3 tools/ble_tx_timing.py --device KeyMod --watch --hist
+python3 tools/ble_tx_timing.py --device KeyMod --watch --win     # + 0x19 per sample
+python3 tools/ble_tx_timing.py --device KeyMod --win             # one window snapshot
 python3 tools/ble_tx_timing.py --device KeyMod --watch --json > run.jsonl
 ```
 
@@ -158,21 +211,22 @@ target refusing to send: the transfer is paced by the TCP window the device
 advertises (`free_chunks * 200`, floored at 244 B), which collapses while a
 burst occupies the TX queue, and reopens either through the pump's window
 update (`g_tcp_win_update_conn`) or when the target's own RTO/persist timer
-fires. What the counters do not yet expose is the window value itself -- that
-is the next thing to instrument if the download rate is to be fixed rather
-than explained.
+fires. `0x19` (below) is the frame that measures that valve directly.
 
 ## Cost
 
 | | |
 |---|---|
-| flash | +1 028 B (231 324 → 232 352 B) |
-| `.bss` | +136 B (`g_txstats` 68 B, `g_tx_enq_ms` 64 B, `g_ble_tx_budget_hit` 2 B, plus alignment) |
-| malloc arena | 3 496 → 3 360 B (`.bss` end `0x2000EA58` → `0x2000EAE0`) |
-| hot path | one `uint32_t` store per enqueued chunk, one 64-bit multiply/divide per push and per shipped chunk |
+| flash | +1 784 B (231 324 → 233 108 B): +1 028 for `0x16`/`0x17`, +756 for `0x19` |
+| `.bss` | +168 B: `g_txstats` 68, `g_tx_enq_ms` 64, `g_ble_tx_budget_hit` 2, `g_winstats` 32, alignment |
+| malloc arena | 3 496 → 3 328 B (`.bss` end `0x2000EA58` → `0x2000EB00`) |
+| RAM | 62 204 / 65 536 B = 94.9 % (1 340 `.data` + 58 816 `.bss` + 2 048 stack) |
+| hot path | `0x16`: one `uint32_t` store per enqueued chunk, one 64-bit multiply/divide per push and per shipped chunk. `0x19`: one add/compare per segment sent to the target; the clock is read only when the throttle state flips |
 
-To remove it: delete the block marked *BLE TX timing instrumentation* in
-`APP/ble_eth_protocol.c` (plus `g_tx_enq_ms[...] =` assignments in the three
-enqueue paths, `txstat_note_ship(...)` in `ConsumeTxChunk`, `txstat_note_pump()`
-in `PumpTick`), the three declarations in the header, and cases `0x16`–`0x18`
-in `CH9329_DispatchCommand`.
+To remove it: delete the blocks marked *BLE TX timing instrumentation* and
+*TCP window instrumentation* in `APP/ble_eth_protocol.c` (plus
+`g_tx_enq_ms[...] =` assignments in the three enqueue paths,
+`txstat_note_ship(...)` in `ConsumeTxChunk`, `txstat_note_pump()` in
+`PumpTick`, `wins_note_advert(...)` in `send_tcp_frame`), the four
+declarations in the header, and cases `0x16`–`0x19` in
+`CH9329_DispatchCommand`.

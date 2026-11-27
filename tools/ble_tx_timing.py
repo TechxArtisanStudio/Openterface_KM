@@ -8,6 +8,8 @@ and no UART is involved. Two CH9329 sub-commands expose them:
     0x33/0x16   32-byte scalar snapshot
     0x33/0x17   38-byte histograms (12 buckets x 3 series)
     0x33/0x18   zero the counters
+    0x33/0x19   32-byte TCP window snapshot (what we advertise to the target,
+                how often it fell below one MSS, and for how long)
 
 All three travel over the normal CH9329 dispatcher, so the BLE control channel
 (FFF2 write / FFF1 notify) is enough. One sample costs one 7-byte write and
@@ -53,6 +55,7 @@ CMD_ISP_DEBUG = 0x33
 SUB_TXSTAT = 0x16
 SUB_TXSTAT_HIST = 0x17
 SUB_TXSTAT_RESET = 0x18
+SUB_WINSTAT = 0x19
 
 BUCKET_EDGES = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024]
 FLAG_BITS = [
@@ -110,9 +113,10 @@ def u32(b, o):
 
 
 def decode_stats(p):
-    # Exact length: a 0x13 reply is 39 B and also arrives under cmd 0xB3, so
-    # ">= 32" would happily decode the NCM diagnostics as TX timing.
-    if p is None or len(p) != 32 or p[0] != 1:
+    # Exact length plus a content check: 0x16 and 0x19 are both 32 B and both
+    # answer under 0xB3, so a stale reply can be confused for the other one.
+    # [1] is the queue depth here (16) and a 3-bit flag mask in 0x19.
+    if p is None or len(p) != 32 or p[0] != 1 or p[1] < 8:
         return None
     return {
         "ver": p[0],
@@ -150,6 +154,51 @@ def decode_hist(p):
     }
 
 
+def decode_win(p):
+    """0x33/0x19: the TCP window this device advertises to the target."""
+    if p is None or len(p) != 32 or p[0] != 1 or (p[1] & 0xF8):
+        return None
+    upd_conn = p[2]
+    return {
+        "flags": p[1],
+        "throttled_now": bool(p[1] & 0x01),
+        "update_armed": bool(p[1] & 0x02),
+        "have_sample": bool(p[1] & 0x04),
+        "upd_conn": None if upd_conn == 0xFF else upd_conn,
+        "free_now": p[3],
+        "win_now": u16(p, 4),
+        "win_min": u16(p, 6),
+        "win_max": u16(p, 8),
+        "adverts": u16(p, 10),
+        "pure_acks": u16(p, 12),
+        "lt_mss": u16(p, 14),
+        "floor_hits": u16(p, 16),
+        "updates": u16(p, 18),
+        "thr_max_ms": u16(p, 20),
+        "free_min": p[22],
+        "thr_sum_ms": u32(p, 24),
+        "win_sum": u32(p, 28),
+    }
+
+
+def print_win(w):
+    adverts = w["adverts"] or 1
+    avg = w["win_sum"] / adverts
+    print(
+        "  window: now=%d min=%d max=%d avg=%.0f B  adverts=%d (pure ACK %d)  "
+        "free chunks=%d (min %d)"
+        % (w["win_now"], w["win_min"], w["win_max"], avg, w["adverts"],
+           w["pure_acks"], w["free_now"], w["free_min"]))
+    print(
+        "  throttle: %d of %d adverts below one MSS (%d%%), %d clamped to the floor"
+        % (w["lt_mss"], w["adverts"], 100 * w["lt_mss"] / adverts, w["floor_hits"]))
+    print(
+        "  throttled: %.1f s total, longest %.1f s%s  |  window updates=%d%s"
+        % (w["thr_sum_ms"] / 1000.0, w["thr_max_ms"] / 1000.0,
+           "  (STILL THROTTLED)" if w["throttled_now"] else "",
+           w["updates"], "  (update armed)" if w["update_armed"] else ""))
+
+
 def bucket_label(i, n):
     """Bucket i counts samples with ms < edges[i]; ranges are half-open."""
     if i >= n - 1:
@@ -167,6 +216,25 @@ def delta(prev, cur, key):
     if prev is None:
         return 0
     return (cur[key] - prev[key]) & 0xFFFF
+
+
+def delta32(prev, cur, key):
+    if prev is None:
+        return 0
+    return (cur[key] - prev[key]) & 0xFFFFFFFF
+
+
+def print_win_delta(prev, cur):
+    """One line per window sample: what changed in this window."""
+    adverts = delta(prev, cur, "adverts")
+    lt = delta(prev, cur, "lt_mss")
+    floor = delta(prev, cur, "floor_hits")
+    print(
+        "  win since reset %d..%d (now %d)  advert+%d lt_mss+%d floor+%d  "
+        "free %d  thr+%.1fs%s"
+        % (cur["win_min"], cur["win_max"], cur["win_now"], adverts, lt, floor,
+           cur["free_now"], delta32(prev, cur, "thr_sum_ms") / 1000.0,
+           " [throttled]" if cur["throttled_now"] else ""))
 
 
 def print_sample(st, prev, elapsed):
@@ -279,7 +347,17 @@ async def run(args):
             if not args.watch:
                 return
 
+        if args.win:
+            payload = await session.request(SUB_WINSTAT)
+            win = decode_win(payload) if payload else None
+            if not win:
+                sys.exit("no 0x19 response (firmware without TCP window counters?)")
+            print_win(win)
+            if not args.watch:
+                return
+
         prev = None
+        prev_win = None
         last = time.monotonic()
         samples = 0
         while True:
@@ -297,6 +375,13 @@ async def run(args):
             else:
                 print_sample(st, prev, elapsed)
 
+            if args.win:
+                p = await session.request(SUB_WINSTAT)
+                w = decode_win(p) if p else None
+                if w:
+                    print_win_delta(prev_win, w)
+                    prev_win = w
+
             prev = st
             samples += 1
             if not args.watch or (args.count and samples >= args.count):
@@ -313,6 +398,8 @@ def main():
     ap.add_argument("--count", type=int, default=0, help="stop after N samples (0 = forever)")
     ap.add_argument("--reset", action="store_true", help="zero the counters first (0x18)")
     ap.add_argument("--hist", action="store_true", help="also print 0x17 histograms")
+    ap.add_argument("--win", action="store_true",
+                    help="also read 0x19 (TCP window advertised to the target)")
     ap.add_argument("--json", action="store_true", help="one JSON object per sample")
     args = ap.parse_args()
     try:

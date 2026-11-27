@@ -85,7 +85,8 @@ which is what the 20 KB inflation was eating, and the bench image now links:
 
 ```bash
 # links locally on 2026-11-27 (GCC 15.2 via the ~/tools/wch-wrappers shim, Apple Silicon):
-# 232 352 B flash, 60 124 B of .data+.bss, plus the 2 048 B stack
+# links locally on 2026-11-27 (GCC 15.2 via the ~/tools/wch-wrappers shim, Apple Silicon):
+# 233 108 B flash, 60 156 B of .data+.bss, plus the 2 048 B stack
 ./build.sh --make-arg USB_WORK_MODE=hid_ncm_bridge keymod-plus-beta
 ```
 
@@ -93,10 +94,10 @@ That is `keymod-plus-beta` because the bench board is a beta dev kit: `BOARD_VER
 internal RC oscillator, which is what `ENABLE_OSCILLATOR=0` selects (`CLK_OSC32K=1`, LSI).
 `keymod-plus` is the same board revision with the external 32 kHz crystal fitted (`CLK_OSC32K=0`,
 LSE); flashing one where the other belongs leaves the 32 kHz source unconfigured. 1 340 B
-`.data` plus 58 784 B `.bss` leave 3 360 B of malloc arena between the end of `.bss`
-(`0x2000EAE0`) and the stack at `0x2000F800`, and the 2 048 B stack brings RAM to 62 172 B
-(94.9 %). The 0x16/0x17 timing counters documented in
-[`ble-tx-timing-stats.md`](ble-tx-timing-stats.md) cost 1 028 B of that flash and 136 B of that
+`.data` plus 58 816 B `.bss` leave 3 328 B of malloc arena between the end of `.bss`
+(`0x2000EB00`) and the stack at `0x2000F800`, and the 2 048 B stack brings RAM to 62 204 B
+(94.9 %). The 0x16/0x17 timing counters and the 0x19 window counter documented in
+[`ble-tx-timing-stats.md`](ble-tx-timing-stats.md) cost 1 784 B of that flash and 168 B of that
 `.bss`; without them the same tree links at 231 324 B with `.bss` ending at `0x2000EA58`
 (3 496 B arena).
 
