@@ -346,6 +346,9 @@ and the window collapses to 0 as soon as both are in flight. `win_max` is now
 (0.93–1.27 s, was 0.84–1.45 s), so the link spends 14 % less airtime on the
 same payload.
 
+The full change record — wire format, window mapping, risks and rollback — is
+in [ble-eth-changelog-2026-11-27-mss-window.md](ble-eth-changelog-2026-11-27-mss-window.md).
+
 ## Cost
 
 | | |

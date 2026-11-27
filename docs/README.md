@@ -113,6 +113,7 @@ for the WCH MounRiver Studio flow.
 | [ble-eth-tunnel-examples.md](ble-eth-tunnel-examples.md) | Guide | worked tunnel examples |
 | [ble-eth-transport-plan.md](ble-eth-transport-plan.md) | Plan | transport improvements |
 | [ble-eth-changelog-2026-11-25-pipeline-flowcontrol.md](ble-eth-changelog-2026-11-25-pipeline-flowcontrol.md) | Record | pipelined sends, download flow control, idempotent retransmits |
+| [ble-eth-changelog-2026-11-27-mss-window.md](ble-eth-changelog-2026-11-27-mss-window.md) | Record | MSS option on the SYN, segment-aware receive window |
 | [ble-eth-tunnel-test-report-2026-11-24.md](ble-eth-tunnel-test-report-2026-11-24.md) | Record | tunnel test report and fixes |
 | [ble-ip-tunnel-design.md](ble-ip-tunnel-design.md) | Design | generic IP-over-BLE tunnel |
 | [ble-pairing-design.md](ble-pairing-design.md) | Design | pairing and security model |
@@ -141,6 +142,7 @@ not for current behaviour — the canonical doc wins if they disagree.
 | [ncm-macos-enumeration-fix.md](ncm-macos-enumeration-fix.md) | 2026-11-26 | macOS created no NCM interface (`bInterfaceProtocol`, functional descriptor, request codes) |
 | [ble-eth-tunnel-test-report-2026-11-24.md](ble-eth-tunnel-test-report-2026-11-24.md) | 2026-11-24 | BLE tunnel throughput and reliability |
 | [ble-eth-changelog-2026-11-25-pipeline-flowcontrol.md](ble-eth-changelog-2026-11-25-pipeline-flowcontrol.md) | 2026-11-25 | pipeline + flow control changes |
+| [ble-eth-changelog-2026-11-27-mss-window.md](ble-eth-changelog-2026-11-27-mss-window.md) | 2026-11-27 | MSS 1460 + segment-aware window (download 15.3 s → 0.93 s) |
 | [target-usb-error-71-fix.md](target-usb-error-71-fix.md) | — | target suspend/resume `error -71` |
 | [target-usb-host-esp32-flash.md](target-usb-host-esp32-flash.md) | — | flashing an ESP32 through the target port |
 
