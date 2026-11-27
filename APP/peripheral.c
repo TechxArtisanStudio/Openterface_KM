@@ -22,6 +22,10 @@
  * (0 without BLE, where the increment sites below are compiled out). */
 volatile uint16_t g_ble_notify_ok_cum;
 volatile uint16_t g_ble_notify_fail_cum;
+/* Passes that stopped with chunks still queued because the per-pass budget
+ * (BLE_ETH_TX_CHUNKS_PER_PASS) was spent. Reported in 0x33/0x16: a high count
+ * means the pump, not the link, is pacing the tunnel. */
+volatile uint16_t g_ble_tx_budget_hit;
 
 #ifdef ENABLE_BLE
 #include <ch32v20x_usbfs_device.h>
@@ -894,6 +898,7 @@ uint16_t Peripheral_ProcessEvent(uint8_t task_id, uint16_t events)
                 /* Budget spent: hand the CPU back and finish on the next
                  * tick. Re-arming wins over the ACK hold below, which would
                  * otherwise defer the rest of the queue by 10 ms. */
+                g_ble_tx_budget_hit++;
                 tmos_start_task(Peripheral_TaskID, SBP_PROCESS_BLEETH_TX_EVT, 1);
                 return (events ^ SBP_PROCESS_BLEETH_TX_EVT);
             }

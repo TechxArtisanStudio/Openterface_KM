@@ -1,0 +1,325 @@
+#!/usr/bin/env python3
+"""Read the BLE-Eth TX timing counters from a KeyMod / KVM-GO unit.
+
+The firmware measures the download path (target -> device -> BLE notify) as a
+set of *differences* between two events; no timestamp ever leaves the device
+and no UART is involved. Two CH9329 sub-commands expose them:
+
+    0x33/0x16   32-byte scalar snapshot
+    0x33/0x17   38-byte histograms (12 buckets x 3 series)
+    0x33/0x18   zero the counters
+
+All three travel over the normal CH9329 dispatcher, so the BLE control channel
+(FFF2 write / FFF1 notify) is enough. One sample costs one 7-byte write and
+one 32-byte notification, which is small enough to leave running during a
+transfer.
+
+Usage:
+    python3 tools/ble_tx_timing.py --device KeyMod            # one sample
+    python3 tools/ble_tx_timing.py --device KeyMod --watch    # 1 Hz deltas
+    python3 tools/ble_tx_timing.py --device KeyMod --reset    # zero, then exit
+    python3 tools/ble_tx_timing.py --device KeyMod --hist     # histograms
+    python3 tools/ble_tx_timing.py --device KeyMod --watch --json > run.jsonl
+
+Reading both counters before and after a run gives the window statistics; the
+residency/ship-gap maxima are since the last reset, so reset first when the
+previous run pollutes the picture.
+
+Interpreting the result:
+    push_gap max in the seconds + residence near 0   -> the source is starved
+        (the NCM side hands us data in bursts).
+    residence growing, fill_max at the queue depth   -> the notify path is
+        the limit (BLE pool/listener backpressure).
+    budget_hit high, fill_max at the depth           -> the 4-chunks-per-pass
+        pump budget is pacing the tunnel.
+"""
+
+import argparse
+import asyncio
+import json
+import sys
+import time
+
+try:
+    from bleak import BleakClient, BleakScanner
+except ImportError:  # pragma: no cover
+    sys.exit("bleak is required: pip install bleak")
+
+SERVICE_UUID = "0000fff0-0000-1000-8000-00805f9b34fb"
+NOTIFY_UUID = "0000fff1-0000-1000-8000-00805f9b34fb"   # device -> host
+WRITE_UUID = "0000fff2-0000-1000-8000-00805f9b34fb"    # host -> device
+
+CMD_ISP_DEBUG = 0x33
+SUB_TXSTAT = 0x16
+SUB_TXSTAT_HIST = 0x17
+SUB_TXSTAT_RESET = 0x18
+
+BUCKET_EDGES = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024]
+FLAG_BITS = [
+    (0x01, "ack_hold"),
+    (0x02, "head_partial"),
+    (0x04, "have_push"),
+    (0x08, "have_ship"),
+]
+
+
+def build_frame(cmd, payload=b""):
+    body = bytes([0x57, 0xAB, 0x00, cmd, len(payload)]) + payload
+    return body + bytes([sum(body) & 0xFF])
+
+
+def diag_frame(sub):
+    return build_frame(CMD_ISP_DEBUG, bytes([sub]))
+
+
+def parse_response(buf):
+    """Return the payload of the first 0x33 reply in buf, or None.
+
+    Replies carry ``cmd | 0x80`` (0xB3 for 0x33); failures carry ``| 0xC0``
+    (0xF3). Every 0x33 sub-command shares 0xB3, so a reply to another
+    sub-command looks perfectly valid here -- callers must validate the
+    payload length (see decode_stats/decode_hist).
+    """
+    i = 0
+    while i + 6 <= len(buf):
+        if buf[i] == 0x57 and buf[i + 1] == 0xAB and buf[i + 2] == 0x00:
+            ln = buf[i + 4]
+            if i + 5 + ln + 1 > len(buf):
+                return None
+            frame = buf[i:i + 6 + ln]
+            if sum(frame[:-1]) & 0xFF != frame[-1]:
+                i += 1
+                continue
+            if buf[i + 3] == (CMD_ISP_DEBUG | 0xC0):
+                sys.exit("device rejected the request: status 0x%02X"
+                         % (frame[5] if ln else 0xFF))
+            if buf[i + 3] != (CMD_ISP_DEBUG | 0x80):
+                i += 1
+                continue
+            return frame[5:5 + ln]
+        i += 1
+    return None
+
+
+def u16(b, o):
+    return b[o] | (b[o + 1] << 8)
+
+
+def u32(b, o):
+    return u16(b, o) | (u16(b, o + 2) << 16)
+
+
+def decode_stats(p):
+    # Exact length: a 0x13 reply is 39 B and also arrives under cmd 0xB3, so
+    # ">= 32" would happily decode the NCM diagnostics as TX timing.
+    if p is None or len(p) != 32 or p[0] != 1:
+        return None
+    return {
+        "ver": p[0],
+        "depth": p[1],
+        "fill_now": p[2],
+        "fill_max": p[3],
+        "pump_calls": u16(p, 4),
+        "pump_empty": u16(p, 6),
+        "push_calls": u16(p, 8),
+        "push_fail": u16(p, 10),
+        "chunks_out": u16(p, 12),
+        "push_gap_max_ms": u16(p, 14),
+        "residence_max_ms": u16(p, 16),
+        "ship_gap_max_ms": u16(p, 18),
+        "residence_sum_ms": u32(p, 20),
+        "last_push_age_ms": u16(p, 24),
+        "budget_hit": u16(p, 26),
+        "dev_ms": u16(p, 28),
+        "flags": p[30],
+        "ack_q": p[31],
+    }
+
+
+def decode_hist(p):
+    if p is None or len(p) != 38 or p[0] != 1:
+        return None
+    n = p[1]
+    if n != 12 or len(p) != 2 + 3 * n:
+        return None
+    return {
+        "buckets": n,
+        "push_gap": list(p[2:2 + n]),
+        "residence": list(p[2 + n:2 + 2 * n]),
+        "ship_gap": list(p[2 + 2 * n:2 + 3 * n]),
+    }
+
+
+def bucket_label(i, n):
+    """Bucket i counts samples with ms < edges[i]; ranges are half-open."""
+    if i >= n - 1:
+        return ">= %d ms" % BUCKET_EDGES[-1]
+    return "[%d,%d) ms" % (0 if i == 0 else BUCKET_EDGES[i - 1], BUCKET_EDGES[i])
+
+
+def flag_text(v):
+    on = [name for bit, name in FLAG_BITS if v & bit]
+    return ",".join(on) if on else "-"
+
+
+def delta(prev, cur, key):
+    """16-bit wrapping delta."""
+    if prev is None:
+        return 0
+    return (cur[key] - prev[key]) & 0xFFFF
+
+
+def print_sample(st, prev, elapsed):
+    d_pump = delta(prev, st, "pump_calls")
+    d_push = delta(prev, st, "push_calls")
+    d_chunks = delta(prev, st, "chunks_out")
+    d_budget = delta(prev, st, "budget_hit")
+    d_res = (st["residence_sum_ms"] - prev["residence_sum_ms"]) & 0xFFFFFFFF if prev else 0
+    avg_res = (d_res / d_chunks) if d_chunks else 0.0
+    per_pass = (d_chunks / d_pump) if d_pump else 0.0
+
+    print(
+        "  window %.1fs  chunks=%d (%.1f/s)  pushes=%d (%.1f/s)  "
+        "avg_res=%.1fms  chunks/pass=%.2f  budget_hit=%d"
+        % (elapsed, d_chunks, d_chunks / elapsed if elapsed else 0,
+           d_push, d_push / elapsed if elapsed else 0,
+           avg_res, per_pass, d_budget)
+    )
+    print(
+        "  now: fill=%d/%d (max %d)  ack_q=%d  flags=%s  "
+        "empty_passes=%d/%d"
+        % (st["fill_now"], st["depth"], st["fill_max"], st["ack_q"],
+           flag_text(st["flags"]),
+           delta(prev, st, "pump_empty"), d_pump)
+    )
+    print(
+        "  extremes since reset: push_gap=%dms  residence=%dms  ship_gap=%dms  "
+        "push_fail=%d  last_push_age=%dms"
+        % (st["push_gap_max_ms"], st["residence_max_ms"], st["ship_gap_max_ms"],
+           st["push_fail"], st["last_push_age_ms"])
+    )
+
+
+def print_hist(hist):
+    n = hist["buckets"]
+    series = [("push_gap", hist["push_gap"]), ("residence", hist["residence"]),
+              ("ship_gap", hist["ship_gap"])]
+    print("  %-12s %s" % ("bucket", "  ".join("%-8s" % name for name, _ in series)))
+    for i in range(n):
+        print("  %-12s %s" % (bucket_label(i, n),
+                              "  ".join("%-8d" % s[i] for _, s in series)))
+    print("  (u8 saturating at 255: use a <=64 KiB sample, or read twice and subtract)")
+
+
+class Session:
+    def __init__(self, client):
+        self.client = client
+        self.buf = bytearray()
+        self.event = asyncio.Event()
+
+    def _on_notify(self, _char, data):
+        self.buf.extend(data)
+        self.event.set()
+
+    async def start(self):
+        await self.client.start_notify(NOTIFY_UUID, self._on_notify)
+
+    async def request(self, sub, timeout=2.0):
+        self.buf.clear()
+        self.event.clear()
+        await self.client.write_gatt_char(WRITE_UUID, diag_frame(sub), response=False)
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            remaining = deadline - time.monotonic()
+            try:
+                await asyncio.wait_for(self.event.wait(), timeout=max(0.01, remaining))
+            except asyncio.TimeoutError:
+                break
+            self.event.clear()
+            payload = parse_response(self.buf)
+            if payload is not None:
+                return payload
+        return None
+
+
+async def find(name):
+    devices = await BleakScanner.discover(timeout=5.0)
+    for d in devices:
+        if d.address.lower() == name.lower():
+            return d
+        if d.name and name.lower() in d.name.lower():
+            return d
+    return None
+
+
+async def run(args):
+    target = await find(args.device)
+    if target is None:
+        sys.exit("device '%s' not found" % args.device)
+    print("target: %s (%s)" % (target.name, target.address))
+
+    async with BleakClient(target, timeout=15.0) as client:
+        session = Session(client)
+        await session.start()
+
+        if args.reset:
+            payload = await session.request(SUB_TXSTAT_RESET)
+            if payload is None:
+                sys.exit("no reset acknowledgement (0x33/0x18)")
+            print("counters reset")
+            if not args.watch and not args.hist:
+                return
+
+        if args.hist:
+            payload = await session.request(SUB_TXSTAT_HIST)
+            hist = decode_hist(payload) if payload else None
+            if not hist:
+                sys.exit("no histogram response")
+            print_hist(hist)
+            if not args.watch:
+                return
+
+        prev = None
+        last = time.monotonic()
+        samples = 0
+        while True:
+            payload = await session.request(SUB_TXSTAT)
+            st = decode_stats(payload) if payload else None
+            if st is None:
+                print("no 0x16 response (firmware without TX timing counters?)")
+                return
+            now = time.monotonic()
+            elapsed = max(1e-3, now - last)
+            last = now
+
+            if args.json:
+                print(json.dumps(st))
+            else:
+                print_sample(st, prev, elapsed)
+
+            prev = st
+            samples += 1
+            if not args.watch or (args.count and samples >= args.count):
+                return
+            await asyncio.sleep(max(0.0, args.interval - (time.monotonic() - now)))
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--device", default="KeyMod", help="BLE name or address")
+    ap.add_argument("--watch", action="store_true", help="sample until Ctrl-C")
+    ap.add_argument("--interval", type=float, default=1.0, help="seconds between samples")
+    ap.add_argument("--count", type=int, default=0, help="stop after N samples (0 = forever)")
+    ap.add_argument("--reset", action="store_true", help="zero the counters first (0x18)")
+    ap.add_argument("--hist", action="store_true", help="also print 0x17 histograms")
+    ap.add_argument("--json", action="store_true", help="one JSON object per sample")
+    args = ap.parse_args()
+    try:
+        asyncio.run(run(args))
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()

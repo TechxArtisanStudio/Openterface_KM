@@ -621,6 +621,16 @@ void BLE_Eth_GetDebugStats(uint8_t *out, uint16_t max_len, uint16_t *out_len);
 void BLE_Eth_GetConnSnapshot(uint8_t *out, uint16_t max_len, uint16_t *out_len);
 
 /**
+ * @brief TX timing snapshot (0x33/0x16, 32 B) and its histograms (0x33/0x17,
+ *        38 B). Everything is measured on the device as a difference between
+ *        two events -- there is no UART output and no raw timestamp in the
+ *        frame. 0x33/0x18 calls BLE_Eth_ResetTxTimingStats().
+ */
+void BLE_Eth_GetTxTimingStats(uint8_t *out, uint16_t max_len, uint16_t *out_len);
+void BLE_Eth_GetTxTimingHist(uint8_t *out, uint16_t max_len, uint16_t *out_len);
+void BLE_Eth_ResetTxTimingStats(void);
+
+/**
  * @brief Reset protocol reliability counters.
  */
 void BLE_Eth_ResetReliabilityStats(void);
@@ -659,6 +669,9 @@ void BLE_Eth_ResetReliabilityStats(void);
 #define BLE_Eth_ResetReliabilityStats()             ((void)0)
 #define BLE_Eth_GetDebugStats(out, max, len)        ((void)0)
 #define BLE_Eth_GetConnSnapshot(out, max, len)      ((void)0)
+#define BLE_Eth_GetTxTimingStats(out, max, len)     ((void)0)
+#define BLE_Eth_GetTxTimingHist(out, max, len)      ((void)0)
+#define BLE_Eth_ResetTxTimingStats()                ((void)0)
 
 #endif /* USB_WORK_MODE_BRIDGE_TUNNEL */
 

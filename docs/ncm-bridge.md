@@ -33,10 +33,15 @@ Two flags are load-bearing:
   any NCM work mode, the same value `build.yml` passes, and prints a note when
   it does; pass `--make-arg USB_WORK_MODE_RUNTIME_PROFILES=1` to opt out.
 
-With both, the image is 231 324 B of flash, `.bss` ends at `0x2000C110`, and
-the malloc arena is 14 064 B (`0x2000C110`–`0x2000F800`). This is the image CI
-builds and the one flashed for the measurements below: `sha256
-ab5c07c07796eeadbbc91ba9a1169e9f17532ae0b29be924087c28c6d520768b`.
+With both, the image is 231 324 B of flash and `.bss` ends at `0x2000EA58`, leaving a 3 496 B
+malloc arena below the stack at `0x2000F800`. Read those numbers off
+`build/openterface-km-firmware.elf`: the `obj/` copy is stale and reports a `.bss` end 10.5 KB
+lower, which is where an earlier 14 064 B arena figure came from. This is the image CI builds
+and the one flashed for the measurements below: `sha256
+ab5c07c07796eeadbbc91ba9a1169e9f17532ae0b29be924087c28c6d520768b`. The TX timing build that
+adds the 0x16/0x17 counters (`docs/ble-tx-timing-stats.md`) costs 1 028 B of flash and 136 B of
+`.bss` -- 232 352 B, `.bss` ending `0x2000EAE0`, 3 360 B arena -- so it hashes differently and is
+not the image behind the numbers below.
 
 The board presents two CDC functions with different descriptors and is easy to
 misread: the NCM/host port enumerates as `1a86:fe0c` / bcdDevice 1.04 /

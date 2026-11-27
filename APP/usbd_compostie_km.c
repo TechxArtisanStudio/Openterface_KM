@@ -19,8 +19,9 @@
 #include "include/acm_bridge.h"
 #include "include/flash_isp_debug.h"
 #include "include/ncm_bridge.h"
-/* 0x33/0x11 and 0x33/0x12 diagnostics call BLE_Eth_GetDebugStats /
- * BLE_Eth_GetConnSnapshot. Without this include those were implicit
+/* 0x33/0x11, 0x33/0x12, 0x33/0x16 and 0x33/0x17 diagnostics call
+ * BLE_Eth_GetDebugStats / BLE_Eth_GetConnSnapshot / BLE_Eth_GetTxTimingStats /
+ * BLE_Eth_GetTxTimingHist. Without this include those were implicit
  * declarations: the MRS GCC treats them as warnings so the build passed and
  * linking succeeded (BRIDGE_TUNNEL keeps the symbols alive), but any GCC
  * new enough to make implicit declarations an error breaks the build. The
@@ -558,6 +559,40 @@ void CH9329_DispatchCommand(uint8_t addr, uint8_t cmd_code, uint8_t* pdata, uint
                 }
                 break;
 
+                case 0x16:  // BLE-Eth TX timing snapshot (32 bytes)
+                {
+                    uint8_t tstats[58];
+                    uint16_t tstats_len = 0;
+                    BLE_Eth_GetTxTimingStats(tstats, sizeof(tstats), &tstats_len);
+
+                    if (tstats_len == 0) {
+                        uint8_t err = STATUS_ERR_PARAM;
+                        CH9329_SendResponse(addr, cmd_code, &err, 1, 1);
+                    } else {
+                        CH9329_SendResponse(addr, cmd_code, tstats, (uint8_t)tstats_len, 1);
+                    }
+                }
+                break;
+
+                case 0x17:  // BLE-Eth TX timing histograms (38 bytes)
+                {
+                    uint8_t thist[58];
+                    uint16_t thist_len = 0;
+                    BLE_Eth_GetTxTimingHist(thist, sizeof(thist), &thist_len);
+
+                    if (thist_len == 0) {
+                        uint8_t err = STATUS_ERR_PARAM;
+                        CH9329_SendResponse(addr, cmd_code, &err, 1, 1);
+                    } else {
+                        CH9329_SendResponse(addr, cmd_code, thist, (uint8_t)thist_len, 1);
+                    }
+                }
+                break;
+
+                case 0x18:  // Reset BLE-Eth TX timing counters
+                    BLE_Eth_ResetTxTimingStats();
+                    break;
+
                 default:
                     printf("Unknown ISP_DEBUG sub_cmd: 0x%02X\r\n", sub_cmd);
                     status = STATUS_ERR_PARAM;
@@ -567,7 +602,7 @@ void CH9329_DispatchCommand(uint8_t addr, uint8_t cmd_code, uint8_t* pdata, uint
             // Send response (except for the sub-commands that already sent
             // their own diagnostic payload)
             if (sub_cmd != 0x01 && sub_cmd != 0x10 && sub_cmd != 0x13 &&
-                sub_cmd != 0x14) {
+                sub_cmd != 0x14 && sub_cmd != 0x16 && sub_cmd != 0x17) {
                 CH9329_SendResponse(addr, cmd_code, &status, 1, 1);
             }
         }

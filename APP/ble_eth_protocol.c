@@ -204,6 +204,147 @@ volatile uint16_t g_dbg_tcp_win_update;
 /* Notify pump counters, defined in peripheral.c */
 extern volatile uint16_t g_ble_notify_ok_cum;
 extern volatile uint16_t g_ble_notify_fail_cum;
+/* Passes that stopped at BLE_ETH_TX_CHUNKS_PER_PASS with work left. A high
+ * count means the sink is capped by the pump budget rather than by the link. */
+extern volatile uint16_t g_ble_tx_budget_hit;
+
+/* ---------------- BLE TX timing instrumentation (0x33/0x16, 0x33/0x17) ----
+ *
+ * The download direction (target -> device -> BLE notification) has two
+ * candidate bottlenecks that look identical from the host:
+ *
+ *   source: the NCM path hands us a TCP segment only when the target's
+ *           window allows it, so data may arrive in bursts.
+ *   sink:   the notify pump is capped at BLE_ETH_TX_CHUNKS_PER_PASS chunks
+ *           per TMOS pass and can be refused by the BLE TX pool.
+ *
+ * These counters separate them. Everything is stored as a *difference*
+ * between two events, so no timestamp is ever printed or serialised:
+ *
+ *   push_gap   - ms between two consecutive PushTargetData() calls. A
+ *                tail-heavy histogram with a multi-second max means the
+ *                source is starved (data arrives in bursts).
+ *   residence  - ms from enqueue to the chunk being fully notified. Stays
+ *                small under source starvation, grows when the sink is the
+ *                limit.
+ *   ship_gap   - ms between two successful notifications, i.e. exactly what
+ *                the host sees between packets.
+ *
+ * The scalars are exact modulo 32-bit wrap; the histograms are 12 saturating
+ * u8 buckets, sized for a short sample (tens of KiB), not for an 8 MiB run.
+ * Read them with 0x33/0x16 (scalars) and 0x33/0x17 (histograms); 0x33/0x18
+ * zeroes them. All three travel over the existing CH9329 dispatcher, so they
+ * work over USB and over the BLE control channel without a UART. */
+
+#define BLE_ETH_TXSTAT_BUCKETS   12U
+#define BLE_ETH_TXSTAT_CONTROL   0xFFFFFFFFu  /* slot holds a control frame */
+
+static const uint16_t k_txstat_edges[BLE_ETH_TXSTAT_BUCKETS - 1U] = {
+    1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024
+};
+
+typedef struct {
+    volatile uint16_t pump_calls;
+    volatile uint16_t pump_empty;
+    volatile uint16_t push_calls;
+    volatile uint16_t push_fail;
+    volatile uint16_t chunks_out;
+    volatile uint16_t push_gap_max_ms;
+    volatile uint16_t residence_max_ms;
+    volatile uint16_t ship_gap_max_ms;
+    volatile uint32_t residence_sum_ms;
+    volatile uint32_t last_push_ms;
+    volatile uint32_t last_ship_ms;
+    volatile uint8_t  fill_max;
+    volatile uint8_t  have_push;
+    volatile uint8_t  have_ship;
+    uint8_t hist_push[BLE_ETH_TXSTAT_BUCKETS];
+    uint8_t hist_res[BLE_ETH_TXSTAT_BUCKETS];
+    uint8_t hist_ship[BLE_ETH_TXSTAT_BUCKETS];
+} ble_eth_txstats_t;
+
+static ble_eth_txstats_t g_txstats;
+/* Enqueue timestamp per TX queue slot, indexed like g_tx_queue.chunks[].
+ * BLE_ETH_TXSTAT_CONTROL marks a slot filled with a control frame, which is
+ * excluded from the data-path statistics. */
+static uint32_t g_tx_enq_ms[BLE_ETH_TX_QUEUE_DEPTH];
+
+#ifdef ENABLE_BLE
+/* Same symbol peripheral.c calls; TMOS ticks are 625 us, so ms = ticks*5/8.
+ * The 64-bit intermediate keeps a 32-bit ticks*5 (wrap every ~6.4 days) from
+ * producing one bogus multi-day gap. */
+extern uint32_t TMOS_GetSystemClock(void);
+static inline uint32_t txstat_now_ms(void)
+{
+    return (uint32_t)((uint64_t)TMOS_GetSystemClock() * 625U / 1000U);
+}
+#else
+static inline uint32_t txstat_now_ms(void)
+{
+    return 0;
+}
+#endif
+
+static inline uint8_t txstat_bucket(uint32_t ms)
+{
+    for (uint8_t i = 0; i < (uint8_t)(BLE_ETH_TXSTAT_BUCKETS - 1U); i++) {
+        if (ms < k_txstat_edges[i]) return i;
+    }
+    return (uint8_t)(BLE_ETH_TXSTAT_BUCKETS - 1U);
+}
+
+static inline void txstat_hist_inc(uint8_t *hist, uint32_t ms)
+{
+    uint8_t b = txstat_bucket(ms);
+    if (hist[b] < 255U) hist[b]++;   /* saturate: u8 is a shape, not a total */
+}
+
+static void txstat_note_push(uint32_t now)
+{
+    if (g_txstats.have_push) {
+        uint32_t gap = now - g_txstats.last_push_ms;
+        uint16_t gap16 = (gap > 0xFFFFu) ? 0xFFFFu : (uint16_t)gap;
+        txstat_hist_inc(g_txstats.hist_push, gap);
+        if (gap16 > g_txstats.push_gap_max_ms) g_txstats.push_gap_max_ms = gap16;
+    }
+    g_txstats.have_push = 1U;
+    g_txstats.last_push_ms = now;
+    g_txstats.push_calls++;
+}
+
+/* Called once per fully transmitted data chunk with its enqueue timestamp. */
+static void txstat_note_ship(uint32_t enq_ms)
+{
+    if (enq_ms == BLE_ETH_TXSTAT_CONTROL) return;  /* control frame, not data */
+
+    uint32_t now = txstat_now_ms();
+    uint32_t res = now - enq_ms;
+    uint16_t res16 = (res > 0xFFFFu) ? 0xFFFFu : (uint16_t)res;
+
+    txstat_hist_inc(g_txstats.hist_res, res);
+    if (res16 > g_txstats.residence_max_ms) g_txstats.residence_max_ms = res16;
+    g_txstats.residence_sum_ms += res;
+    g_txstats.chunks_out++;
+
+    if (g_txstats.have_ship) {
+        uint32_t gap = now - g_txstats.last_ship_ms;
+        uint16_t gap16 = (gap > 0xFFFFu) ? 0xFFFFu : (uint16_t)gap;
+        txstat_hist_inc(g_txstats.hist_ship, gap);
+        if (gap16 > g_txstats.ship_gap_max_ms) g_txstats.ship_gap_max_ms = gap16;
+    }
+    g_txstats.have_ship = 1U;
+    g_txstats.last_ship_ms = now;
+}
+
+/* Occupancy snapshot at the top of every pump pass. */
+static void txstat_note_pump(void)
+{
+    uint8_t q = g_tx_queue.count;
+
+    g_txstats.pump_calls++;
+    if (q > g_txstats.fill_max) g_txstats.fill_max = q;
+    if (q == 0 && g_ack_queue.count == 0) g_txstats.pump_empty++;
+}
 
 typedef struct {
     bool    valid;
@@ -496,6 +637,7 @@ static bool tx_queue_push(const uint8_t *data, uint16_t len)
         memcpy(g_tx_queue.chunks[g_tx_queue.wr].data, data + offset, copy_len);
         normalize_frame_checksum(g_tx_queue.chunks[g_tx_queue.wr].data, copy_len);
         g_tx_queue.chunks[g_tx_queue.wr].len = copy_len;
+        g_tx_enq_ms[g_tx_queue.wr] = BLE_ETH_TXSTAT_CONTROL;
 
         g_tx_queue.wr++;
         if (g_tx_queue.wr >= BLE_ETH_TX_QUEUE_DEPTH) g_tx_queue.wr = 0;
@@ -534,6 +676,7 @@ static bool tx_queue_push_front(const uint8_t *data, uint16_t len)
         memcpy(g_tx_queue.chunks[g_tx_queue.wr].data, data, len);
         normalize_frame_checksum(g_tx_queue.chunks[g_tx_queue.wr].data, len);
         g_tx_queue.chunks[g_tx_queue.wr].len = len;
+        g_tx_enq_ms[g_tx_queue.wr] = BLE_ETH_TXSTAT_CONTROL;
         g_tx_queue.wr++;
         if (g_tx_queue.wr >= BLE_ETH_TX_QUEUE_DEPTH) g_tx_queue.wr = 0;
         g_tx_queue.count++;
@@ -548,6 +691,7 @@ static bool tx_queue_push_front(const uint8_t *data, uint16_t len)
         memcpy(g_tx_queue.chunks[g_tx_queue.rd].data, data, len);
         normalize_frame_checksum(g_tx_queue.chunks[g_tx_queue.rd].data, len);
         g_tx_queue.chunks[g_tx_queue.rd].len = len;
+        g_tx_enq_ms[g_tx_queue.rd] = BLE_ETH_TXSTAT_CONTROL;
         g_tx_queue.count++;
     }
 
@@ -1443,6 +1587,103 @@ void BLE_Eth_GetConnSnapshot(uint8_t *out, uint16_t max_len, uint16_t *out_len)
 #undef P16
 }
 
+/* Timing snapshot for the 0x33/0x16 diagnostics frame (32 bytes). Every
+ * value is a difference between two events measured on the device; nothing
+ * here is a raw timestamp, and nothing is printed. Read it twice and
+ * subtract to get a window; 0x33/0x18 zeroes the counters.
+ *
+ *   [0]  version (1)          [1]  queue depth
+ *   [2]  fill_now             [3]  fill_max
+ *   [4]  pump_calls           [6]  pump_empty
+ *   [8]  push_calls           [10] push_fail
+ *   [12] chunks_out           [14] push_gap_max_ms
+ *   [16] residence_max_ms     [18] ship_gap_max_ms
+ *   [20] residence_sum_ms (u32, wraps)
+ *   [24] age of last push (ms, 0xFFFF = no push yet)
+ *   [26] pump passes that hit the per-pass chunk budget
+ *   [28] device time now (ms, low 16)
+ *   [30] flags: b0 ack_hold, b1 head_partial, b2 have_push, b3 have_ship
+ *   [31] ack_queue.count
+ */
+void BLE_Eth_GetTxTimingStats(uint8_t *out, uint16_t max_len, uint16_t *out_len)
+{
+    uint16_t i = 0;
+#define TPUT8(v)  do { if (i < max_len) out[i] = (uint8_t)(v); i++; } while (0)
+#define TPUT16(v) do { if ((i + 1) < max_len) { out[i] = (uint8_t)(v); \
+                          out[i + 1] = (uint8_t)((uint16_t)(v) >> 8); } i += 2; } while (0)
+#define TPUT32(v) do { TPUT16((uint16_t)((v) & 0xFFFFu)); \
+                       TPUT16((uint16_t)((uint32_t)(v) >> 16)); } while (0)
+
+    uint32_t now = txstat_now_ms();
+    uint32_t age = g_txstats.have_push ? (now - g_txstats.last_push_ms) : 0xFFFFFFFFu;
+    uint32_t res_sum = g_txstats.residence_sum_ms;  /* single read: volatile */
+    uint8_t flags = (uint8_t)((g_ack_hold_active ? 0x01u : 0u) |
+                              (g_tx_head_partial ? 0x02u : 0u) |
+                              (g_txstats.have_push ? 0x04u : 0u) |
+                              (g_txstats.have_ship ? 0x08u : 0u));
+
+    TPUT8(1u);
+    TPUT8(BLE_ETH_TX_QUEUE_DEPTH);
+    TPUT8(g_tx_queue.count);
+    TPUT8(g_txstats.fill_max);
+    TPUT16(g_txstats.pump_calls);
+    TPUT16(g_txstats.pump_empty);
+    TPUT16(g_txstats.push_calls);
+    TPUT16(g_txstats.push_fail);
+    TPUT16(g_txstats.chunks_out);
+    TPUT16(g_txstats.push_gap_max_ms);
+    TPUT16(g_txstats.residence_max_ms);
+    TPUT16(g_txstats.ship_gap_max_ms);
+    TPUT32(res_sum);
+    TPUT16((age > 0xFFFFu) ? 0xFFFFu : (uint16_t)age);
+    TPUT16(g_ble_tx_budget_hit);
+    TPUT16(now & 0xFFFFu);
+    TPUT8(flags);
+    TPUT8(g_ack_queue.count);
+
+    if (i > max_len) i = max_len;
+    *out_len = i;
+#undef TPUT8
+#undef TPUT16
+#undef TPUT32
+}
+
+/* Histograms for the 0x33/0x17 frame (38 bytes). Twelve saturating u8
+ * buckets per series, edges 1,2,4,8,16,32,64,128,256,512,1024 ms:
+ * bucket k counts samples with ms < edge[k], the last bucket is ms >= 1024.
+ *   [0] version (1)   [1] bucket count (12)
+ *   [2..13]  push_gap    [14..25] residence    [26..37] ship_gap  */
+void BLE_Eth_GetTxTimingHist(uint8_t *out, uint16_t max_len, uint16_t *out_len)
+{
+    uint16_t i = 0;
+    if (max_len < 2u + 3u * BLE_ETH_TXSTAT_BUCKETS) {
+        *out_len = 0;
+        return;
+    }
+
+    out[i++] = 1u;
+    out[i++] = (uint8_t)BLE_ETH_TXSTAT_BUCKETS;
+    memcpy(&out[i], g_txstats.hist_push, BLE_ETH_TXSTAT_BUCKETS); i += BLE_ETH_TXSTAT_BUCKETS;
+    memcpy(&out[i], g_txstats.hist_res, BLE_ETH_TXSTAT_BUCKETS);  i += BLE_ETH_TXSTAT_BUCKETS;
+    memcpy(&out[i], g_txstats.hist_ship, BLE_ETH_TXSTAT_BUCKETS); i += BLE_ETH_TXSTAT_BUCKETS;
+
+    *out_len = i;
+}
+
+void BLE_Eth_ResetTxTimingStats(void)
+{
+    uint32_t irq = txq_lock();
+
+    memset(&g_txstats, 0, sizeof(g_txstats));
+    /* Not 0: a slot that is still queued must not report a residence of
+     * "now - 0". CONTROL is the "not a data chunk" marker. */
+    for (uint8_t s = 0; s < BLE_ETH_TX_QUEUE_DEPTH; s++) {
+        g_tx_enq_ms[s] = BLE_ETH_TXSTAT_CONTROL;
+    }
+
+    txq_unlock(irq);
+}
+
 uint16_t BLE_Eth_BuildConnect(uint8_t *buf, const uint8_t remote_ip[4], uint16_t remote_port)
 {
     uint8_t payload[BLE_ETH_CONNECT_PAYLOAD_LEN];
@@ -1648,6 +1889,11 @@ bool BLE_Eth_PushTargetData(uint8_t conn_id, const uint8_t *data, uint16_t len)
 {
     if (!data || len == 0) return false;
 
+    /* One timestamp per call: it is both the arrival gap sample and the
+     * enqueue time of every fragment built below. */
+    uint32_t now = txstat_now_ms();
+    txstat_note_push(now);
+
     /* Calculate fragmentation.  Keep every DATA_PUSH frame within one TX
      * chunk (244 B): 6 frame bytes + 3 fragment header + data, so one frame
      * == one notification and the host's 244 B reassembly line buffer never
@@ -1662,7 +1908,10 @@ bool BLE_Eth_PushTargetData(uint8_t conn_id, const uint8_t *data, uint16_t len)
      * frame has to fit one BLE notification. This only bounds what the target
      * side may hand us for transmission; the receive path is bounded by its
      * reassembly buffer instead. */
-    if (total_frags > 7U) return false;
+    if (total_frags > 7U) {
+        g_txstats.push_fail++;
+        return false;
+    }
 
     /* Enqueue fragments atomically. If we enqueue only a prefix of a TCP segment
      * but still ACK it at the TCP layer, the byte stream becomes corrupted.
@@ -1674,6 +1923,7 @@ bool BLE_Eth_PushTargetData(uint8_t conn_id, const uint8_t *data, uint16_t len)
     }
     if ((uint16_t)(g_tx_queue.count + total_frags) > depth_for_data) {
         g_reliability_stats.tx_queue_full_drop++;
+        g_txstats.push_fail++;
         txq_unlock(irq);
         return false;
     }
@@ -1712,6 +1962,7 @@ bool BLE_Eth_PushTargetData(uint8_t conn_id, const uint8_t *data, uint16_t len)
         memcpy(g_tx_queue.chunks[g_tx_queue.wr].data, full_buf, off);
         normalize_frame_checksum(g_tx_queue.chunks[g_tx_queue.wr].data, off);
         g_tx_queue.chunks[g_tx_queue.wr].len = off;
+        g_tx_enq_ms[g_tx_queue.wr] = now;
 
         g_tx_queue.wr++;
         if (g_tx_queue.wr >= BLE_ETH_TX_QUEUE_DEPTH) g_tx_queue.wr = 0;
@@ -1726,6 +1977,11 @@ bool BLE_Eth_PushTargetData(uint8_t conn_id, const uint8_t *data, uint16_t len)
 
 void BLE_Eth_PumpTick(uint32_t now_ms)
 {
+    /* Occupancy sample at the top of the pass: how much was waiting when the
+     * pump got to run. Taken before the ACK-hold logic so it reflects the
+     * state the pump actually found. */
+    txstat_note_pump();
+
     /* Window update for a throttled download: once a full MSS segment fits
      * the TX queue again, tell the target with a pure ACK. Without this the
      * target stays silent until its own RTO timer fires (300 ms+ on
@@ -1857,6 +2113,10 @@ void BLE_Eth_ConsumeTxChunk(uint16_t len)
         }
 
         len = (uint16_t)(len - chunk->len);
+
+        /* The chunk is fully out: timestamp the completion before the slot is
+         * recycled, so residence covers enqueue -> last notified byte. */
+        txstat_note_ship(g_tx_enq_ms[g_tx_queue.rd]);
 
         g_tx_queue.rd++;
         if (g_tx_queue.rd >= BLE_ETH_TX_QUEUE_DEPTH) g_tx_queue.rd = 0;
