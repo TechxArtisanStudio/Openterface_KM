@@ -13,9 +13,11 @@ python tests/run_regression.py --with-legacy            # + tests/test_tunnel_fu
 python tests/run_regression.py --list                   # what would run
 ```
 
-The entry point wraps pytest: it sets `KM_*` from the flags, writes a JSON
-report to `tests/logs/regression-<stamp>.json`, and prints a per-layer summary.
-pytest directly is fine too:
+The entry point wraps pytest: it sets `KM_*` from the flags, prints a per-layer
+summary, and writes two reports to `tests/logs/` — `regression-<stamp>.md` to
+read (§6), `regression-<stamp>.json` to diff. `--report` / `--report-md` put
+them elsewhere, `--no-report` keeps the run console-only. pytest directly is
+fine too:
 
 ```
 ./.venv/bin/pip install -r tests/requirements.txt
@@ -115,6 +117,8 @@ fixture, disconnect it, and re-establish it in a `finally`.
 
 ## 6. Reading a run
 
+The console gives one line per layer; the report has the detail.
+
 ```
 formula 13 passed   0 skipped   0 failed
 ble     23 passed   0 skipped   0 failed
@@ -122,17 +126,41 @@ ncm     14 passed   1 skipped   0 failed
   skip test_target_dhcp_identity: target bridge address is static here; see
        test_host_lease_* for the DHCP option set
 
-total 51  passed 50  skipped 1  failed 0  (135 s)
-report: tests/logs/regression-20261127-185137.json
+total 51  passed 50  skipped 1  failed 0  (153.5 s)
+report: tests/logs/regression-20261127-190151.md
+        tests/logs/regression-20261127-190151.json
 ```
+
+`regression-<stamp>.md` is the one to read, attach to a ticket, or paste into a
+review:
+
+| Section | What it is for |
+|---|---|
+| verdict | `PASS` / `FAIL`, the counts, and every parameter the run used — board address, target, pinned MSS, host versions. A report without those cannot be reproduced. |
+| Per layer | where the time went. `ble` is roughly two thirds of the run, and one test in it is the 50 s SYN window. |
+| Against the previous run | new failures, still failing, fixed, added, not run. "Did that change break anything" becomes a number instead of an impression. The baseline is the newest earlier report of the **same layer**: comparing an `ncm` run against an `all` run only reports the missing tests. A `-k` run skips this section, because a slice compared against a whole is noise. |
+| Failures | the assertion the test wrote, verbatim — the numbers the device reported, not a stack trace. |
+| Skips | each with its reason. |
+| Slowest | five tests. A sudden shift there is the bench or the radio, not the firmware. |
+| All tests | every name and outcome, so a report greps as well as reads. |
+| Reproduce | the exact command line. |
+
+The `.json` next to it carries the same facts as data — `tests`, each with
+`classname`, `name`, `status`, `time` and the full `detail` — which is what the
+delta section is computed from; anything else that wants to graph the bench can
+read it without importing pytest.
+
+Both land in `tests/logs/`, which is gitignored: a report is a per-run artefact,
+not history. Keep one by moving it, or write it outside the tree with
+`--report-md path` (and `--report path` for the JSON). `--no-report` keeps a
+quick iteration console-only.
 
 A skip is not a pass: the reasons above are bench configuration, and each one
 says which knob to turn. The one standing skip is the target-side DHCP check —
 the bench target is pinned static for the MSS experiments, so the option set is
 asserted from the host's own lease instead (see §1, `ncm` link). Failures print
 the device's own numbers in the assertion message (`win_max=…, expected …`), so
-`tests/logs/` can be diffed between runs instead of re-arguing what the counters
-said.
+two reports can be diffed instead of re-arguing what the counters said.
 
 ## 7. CI
 
