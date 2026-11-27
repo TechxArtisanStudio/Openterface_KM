@@ -271,6 +271,43 @@ Control experiment: the same 16 KiB pulled straight over NCM (no BLE) takes
 **0.040 s (375 KiB/s)** in 1448-B segments, so the target and the NCM path are
 fine.
 
+### After the fix: the same 16 KiB in about a second
+
+Image `ecf62363…daed43e` (commit `0375000`) arms the update whenever an advert
+leaves a sub-MSS window on the wire and sends it from
+`BLE_Eth_ConsumeTxChunk` at the moment the queue actually drains, because the
+pump only runs while chunks are still pending. Same source, same sampler:
+
+| Run | Time | Rate | `updates` (delta) | `push_gap_max` |
+|---|---|---|---|---|
+| 1 | 1.05 s | 15.20 KiB/s | 9 (9) | 313 ms |
+| 2 | 1.22 s | 13.13 KiB/s | 28 (9) | — |
+| 3 | 1.45 s | 11.01 KiB/s | 39 (11) | — |
+| 4 | 1.33 s | 12.05 KiB/s | 49 (10) | — |
+| 5 | 1.14 s | 14.01 KiB/s | 58 (9) | — |
+| re-flash | 0.84 s | 19.11 KiB/s | 10 (10) | — |
+
+`updates` is cumulative from boot (nothing resets it between transfers), so the
+delta column is what one 16 KiB transfer costs: **4–11 updates**, against 0
+before. Time spent below one MSS falls from 15.3 s per transfer to **0.6 s**
+(longest single span 0.1 s, was 5.0 s), and the size series flattens out:
+
+| Requested | Before | After |
+|---|---|---|
+| 4 KiB | 0.61 s / 6.84 KiB/s | 0.40 s / 10.54 KiB/s |
+| 8 KiB | 5.35 s / 1.51 KiB/s | 0.58 s / 14.47 KiB/s |
+| 16 KiB | 15.32 s / 1.04 KiB/s | 0.84–1.45 s / 11.0–19.1 KiB/s |
+
+The download direction is now faster than the upload direction (6.85 KiB/s),
+which is expected: notifications can be batched per connection event, while
+uploads pay one write per chunk.
+
+One side effect to expect: `push_fail` is no longer pinned at 0 (1 in 32 pushes
+on the first run). That is the same queue seen from the other side — the window
+is no longer the brake, so a burst can momentarily fill all 16 slots. Nothing
+is lost (`16384/16384` delivered, `residence_max` 218 ms) because the target
+retransmits the segment whose chunk was refused.
+
 ## Cost
 
 | | |
