@@ -113,6 +113,8 @@ Fix: the host restarts **the whole group from seq 0** (marked RETRANS). The devi
 
 The first version floored the window at MSS (1460 B): with 8-14 chunks free, the target saw a ≥MSS window and sent a full segment (1460 B = 7 chunks), the push failed → dup-ACK → RTO stall. Changed to **200 B per free chunk**: 200 × 7 = 1400 B, so any mix of ≤MSS segments fits without a push failure (the 200 B/chunk scale leaves margin for per-segment fragment rounding). Floor at one chunk (244 B): the device never emits unsolicited window updates (pure-ACK probes go unanswered), so advertising 0 could deadlock the flow; with ≥1 chunk always advertised the target keeps exactly one segment-sized, enqueueable segment in flight, and every received segment refreshes the window via its ACK.
 
+> **Superseded 2026-11-27.** The flat 200 B/chunk rate was calibrated against the wrong segment size: the SYN carried no MSS option, so the target used the RFC 1122 default of 536 B, whose segments deliver 179 B per chunk rather than 235. The device now advertises MSS 1460 in the SYN and converts chunks to bytes per segment (`win_for_free_chunks()`: 1460 B per 7 chunks, 235 B per leftover chunk), with no floor — a zero window is honest and the drain hook sends the owed update. See [`ble-tx-timing-stats.md`](ble-tx-timing-stats.md#the-push-failure-was-a-units-mismatch-and-the-mss-option-removed-it).
+
 ---
 
 ## 5. Verification

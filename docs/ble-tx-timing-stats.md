@@ -98,10 +98,10 @@ the moment of the reset are excluded from residence (their slot is marked
 ### `0x33/0x19` — TCP window, 32 bytes, every field little-endian
 
 Every segment the device sends to the target carries a receive window
-(`free TX chunks * 200 B`, floored at one chunk = 244 B). That window is the
-pacing valve for the download direction: when a burst fills the queue the
-window collapses to 244 B and the target may keep only one small segment in
-flight until the next ACK refreshes it.
+(`win_for_free_chunks()`: 1460 B per 7 free chunks, 235 B per leftover chunk).
+That window is the pacing valve for the download direction: when a burst fills
+the queue the window collapses and the target may keep only one small segment
+in flight until the next ACK or window update refreshes it.
 
 | Off | Size | Field | Meaning |
 |---|---|---|---|
@@ -115,7 +115,7 @@ flight until the next ACK refreshes it.
 | 10 | 2 | adverts | segments sent to the target (each carries a window) |
 | 12 | 2 | pure_acks | of those, ACK-only: the window refresh rate the target sees |
 | 14 | 2 | lt_mss | adverts below one MSS (1460 B) |
-| 16 | 2 | floor_hits | adverts clamped to the 244 B floor (free chunks 0) |
+| 16 | 2 | floor_hits | adverts left with no free chunk at all, i.e. a zero window |
 | 18 | 2 | updates | pure-ACK window updates sent by the pump |
 | 20 | 2 | thr_max_ms | longest continuous span with win < MSS |
 | 22 | 1 | free_min | fewest free chunks seen at an advert |
@@ -133,9 +133,9 @@ Reading it:
 | Pattern | Reading |
 |---|---|
 | `lt_mss` high, `thr_sum_ms` ≈ the whole transfer | the window is the limiter for the whole run |
-| `floor_hits` > 0 | the queue did fill to the point where the floor applied |
+| `floor_hits` > 0 | the queue filled to zero free chunks (a zero window was advertised) |
 | `updates` ≈ 0 while `lt_mss` > 0 | the flow reopens only through the target's own ACK/RTO cadence, not through the pump |
-| `win_max` ≈ 2800 (14 chunks × 200) | the queue is normally empty; only bursts depress the window |
+| `win_max` ≈ 2920 (2 × MSS) | the queue is normally empty; only bursts depress the window |
 | `adverts` ≫ `pure_acks` | most segments carry data; the window is refreshed by them |
 
 ## Reading it
@@ -190,7 +190,7 @@ python3 tools/ble_tx_timing.py --device KeyMod --watch --json > run.jsonl
 |---|---|
 | `push_gap_max` in the seconds, `residence_max` ≈ 0–10 ms, `fill_max` low | the **source** is starved: the NCM path delivers segments in bursts, the pump has nothing to send in between |
 | `residence_max` in the seconds, `fill_max` at 14–16, `push_fail` > 0 | the **sink** is the limit: the queue is full, the target is being throttled by the advertised window |
-| `push_gap_max` in the seconds, `residence_max` < 200 ms, `fill_max` high but `fill_now` 0 on every sample, `push_fail` 0 | **pacing**, not congestion: the burst fills the queue and drains before the next sample; the device is holding the target back with the TCP window it advertises (`free chunks x 200`, floored at 244 B) |
+| `push_gap_max` in the seconds, `residence_max` < 200 ms, `fill_max` high but `fill_now` 0 on every sample, `push_fail` 0 | **pacing**, not congestion: the burst fills the queue and drains before the next sample; the device is holding the target back with the TCP window it advertises (`win_for_free_chunks()`) |
 | `budget_hit` ≈ `pump_calls`, `chunks/pass` ≈ 4 | the pump **budget** (4 chunks per TMOS pass) is pacing the tunnel |
 | `pump_empty` ≈ `pump_calls` while `chunks_out` grows | pump passes are cheap no-ops; the work is arriving elsewhere |
 
@@ -308,6 +308,44 @@ is no longer the brake, so a burst can momentarily fill all 16 slots. Nothing
 is lost (`16384/16384` delivered, `residence_max` 218 ms) because the target
 retransmits the segment whose chunk was refused.
 
+### The push failure was a units mismatch, and the MSS option removed it
+
+That single `push_fail` was not noise. The device's SYN carried no MSS option,
+so the target used the RFC 1122 default of 536 B; a 536 B segment splits into
+fragments of 235 + 235 + 66, i.e. **179 B of payload per TX chunk** instead of
+the 235 the window formula assumed. `free * 200 B` then over-promised: 14 free
+chunks advertised 2 800 B, the target sent 5 full segments plus a 120 B tail
+(16 fragments) and the 16th had no slot.
+
+Two changes, both in `send_tcp_frame()`:
+
+- The SYN now carries `02 04 05 B4` (MSS 1460), so the target segments at the
+  size the fragmentation maths is built on: 1460 B = exactly **7 chunks** of
+  235 B. Only the SYN carries it, as RFC 879 requires, and the TCP header grows
+  to 24 B (data offset 0x60, `ip_total` 44) for that one frame.
+- The window is no longer a flat rate. `win_for_free_chunks()` charges 1460 B
+  per 7 chunks and 235 B per leftover chunk, which is exactly the largest byte
+  count whose worst-case segmentation fits the queue — segment boundaries
+  included, which a flat bytes-per-chunk rate cannot express.
+
+`16384 B` now costs 12 pushes and 79 chunks (`11 × 7 + 2`), against 31 pushes
+and 92 chunks before, and `push_fail` is back to 0 on every run:
+
+| Run | Time | Rate | `push_calls` | `chunks_out` | `push_fail` | `win_max` | `updates` |
+|---|---|---|---|---|---|---|---|
+| 1 | 1.09 s | 14.64 KiB/s | 12 | 79 | 0 | 2 920 | 9 |
+| 2 | 0.93 s | 17.11 KiB/s | 12 | 79 | 0 | 2 920 | 19 |
+| 3 | 1.27 s | 12.58 KiB/s | 12 | 79 | 0 | 2 920 | 28 |
+| 4 | 1.25 s | 12.76 KiB/s | 12 | 79 | 0 | 2 920 | 38 |
+
+`updates` is still cumulative; the deltas are 9–10 per transfer, one window
+update per segment, because a 14-slot queue holds exactly two 7-chunk segments
+and the window collapses to 0 as soon as both are in flight. `win_max` is now
+2 × 1460 = 2 920 B. The gain is in notification count, not peak speed:
+**207 B per notification against 179** for the same wall-clock range
+(0.93–1.27 s, was 0.84–1.45 s), so the link spends 14 % less airtime on the
+same payload.
+
 ## Cost
 
 | | |
@@ -325,3 +363,8 @@ To remove it: delete the blocks marked *BLE TX timing instrumentation* and
 `PumpTick`, `wins_note_advert(...)` in `send_tcp_frame`), the four
 declarations in the header, and cases `0x16`–`0x19` in
 `CH9329_DispatchCommand`.
+
+The image that carries the MSS option and the segment-aware window
+(`02 04 05 B4` in the SYN) links at 231 960 B of text and 60 864 B of
+`.data + .bss` with the instrumentation still in, i.e. the same order as the
+figures above.

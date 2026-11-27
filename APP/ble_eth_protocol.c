@@ -44,9 +44,18 @@ static ble_eth_event_cb_t   g_event_cb;
 #define BLE_ETH_TX_ACK_RESERVE  2U
 
 /* Full TCP segment we will send toward the target (1514 - 14 Eth - 20 IPv4
- * - 20 TCP). Also floors the advertised receive window so the target always
- * keeps at least one segment in flight. */
+ * - 20 TCP). Advertised as an RFC 879 MSS option in the SYN: without it the
+ * target falls back to the RFC 1122 default of 536 B, whose segments split
+ * into 3 fragments of 235/235/66 B -- 179 B of payload per TX chunk instead of
+ * the 209 B a 1460 B segment achieves, and a segment count the advertised
+ * window cannot predict from its chunk budget. */
 #define BLE_ETH_TCP_MSS         1460U
+
+/* TCP payload one fragment can carry: one frame (6 B header + 3 B fragment
+ * header + data + 1 B checksum) has to fit a single 244 B notification. */
+#define BLE_ETH_TX_FRAG_DATA    (BLE_ETH_TX_CHUNK_SIZE - BLE_ETH_FRAME_MIN_LEN - BLE_ETH_FRAG_HEADER_LEN)
+/* Fragments a full MSS segment occupies: ceil(1460 / 235) = 7. */
+#define BLE_ETH_TX_FRAGS_PER_MSS ((BLE_ETH_TCP_MSS + BLE_ETH_TX_FRAG_DATA - 1U) / BLE_ETH_TX_FRAG_DATA)
 
 /* ACK queue: DATA ACKs bypass the data ring. Queued behind a DATA_PUSH
  * backlog, ACKs arrive too late and the host's flow window collapses, so the
@@ -351,10 +360,10 @@ static void txstat_note_pump(void)
  * The TX counters say whether the queue is backed up; they cannot say why the
  * target is slow to hand over the next segment. The answer is the receive
  * window the device advertises on every segment it sends: it is derived from
- * the *instantaneous* free TX chunks (free * 200 B, floored at one chunk), so
- * a burst that fills the queue collapses the window to 244 B and the target
- * may then only keep one small segment in flight. Nothing is lost and no
- * push fails -- the transfer is paced.
+ * the *instantaneous* free TX chunks (win_for_free_chunks(): 1460 B per 7
+ * chunks, 235 B per leftover chunk), so a burst that fills the queue collapses
+ * the window and the target may then only keep one small segment in flight.
+ * Nothing is lost and no push fails -- the transfer is paced.
  *
  * win_*       - last / min / max advertised window, and the sum for an average
  * adverts     - segments sent to the target (each one carries a window)
@@ -362,7 +371,7 @@ static void txstat_note_pump(void)
  *               target actually sees
  * lt_mss      - adverts advertising less than one full MSS: from that
  *               moment the target cannot send a full segment
- * floor_hits  - adverts clamped to the 244 B floor (free chunks == 0)
+ * floor_hits  - adverts left with no free chunk at all (zero window)
  * throttled   - time spent with win < MSS, total and longest span
  * free_*      - free chunks at the last advert / minimum seen
  *
@@ -2051,7 +2060,7 @@ bool BLE_Eth_PushTargetData(uint8_t conn_id, const uint8_t *data, uint16_t len)
      * chunk (244 B): 6 frame bytes + 3 fragment header + data, so one frame
      * == one notification and the host's 244 B reassembly line buffer never
      * overflows. 235 B x 7 fragments covers a full MSS 1460 segment. */
-    uint16_t max_frag_data = BLE_ETH_TX_CHUNK_SIZE - BLE_ETH_FRAME_MIN_LEN - BLE_ETH_FRAG_HEADER_LEN;
+    uint16_t max_frag_data = BLE_ETH_TX_FRAG_DATA;
     if (max_frag_data > BLE_ETH_MAX_PAYLOAD_LEN - BLE_ETH_FRAG_HEADER_LEN) {
         max_frag_data = BLE_ETH_MAX_PAYLOAD_LEN - BLE_ETH_FRAG_HEADER_LEN;
     }
@@ -2061,7 +2070,7 @@ bool BLE_Eth_PushTargetData(uint8_t conn_id, const uint8_t *data, uint16_t len)
      * frame has to fit one BLE notification. This only bounds what the target
      * side may hand us for transmission; the receive path is bounded by its
      * reassembly buffer instead. */
-    if (total_frags > 7U) {
+    if (total_frags > BLE_ETH_TX_FRAGS_PER_MSS) {
         g_txstats.push_fail++;
         return false;
     }
@@ -2128,6 +2137,38 @@ bool BLE_Eth_PushTargetData(uint8_t conn_id, const uint8_t *data, uint16_t len)
     return true;
 }
 
+/* Receive window that `free_chunks` TX slots can actually hold.
+ *
+ * The window is a promise: whatever the target sends inside it must fit the
+ * TX queue, or PushTargetData refuses a fragment and the segment has to be
+ * retransmitted. Bytes are therefore converted at the fragment granularity,
+ * not at a flat per-chunk rate, because the target sends segments of at most
+ * one MSS and the last fragment of a segment is partial.
+ *
+ * Cost of a full segment: 7 chunks. What remains after whole segments is
+ * charged 235 B (one fragment) per chunk, so the sum is exactly the largest
+ * byte count whose worst-case segmentation fits: n full segments plus a tail
+ * of <= 6 fragments. Rounding down to whole segments instead would waste up
+ * to 6 chunks (43 % of the queue) on every advert; a flat bytes-per-chunk
+ * rate over-promises at the segment boundary (free * 200 B allowed a 536 B
+ * sender -- 3-fragment segments -- to overrun 14 slots, which is the single
+ * push_fail measured on 2026-11-27).
+ *
+ * free = 0 advertises a zero window, which is honest and recoverable: the
+ * drain hook sends the owed update as soon as a segment fits again. The old
+ * 244 B floor could not be honoured with no free chunk at all.
+ */
+static uint16_t win_for_free_chunks(uint16_t free_chunks)
+{
+    uint16_t full = (uint16_t)(free_chunks / BLE_ETH_TX_FRAGS_PER_MSS);
+    uint16_t rem  = (uint16_t)(free_chunks % BLE_ETH_TX_FRAGS_PER_MSS);
+    uint32_t win  = (uint32_t)full * BLE_ETH_TCP_MSS
+                    + (uint32_t)rem * BLE_ETH_TX_FRAG_DATA;
+
+    if (win > 0xFFFFU) win = 0xFFFFU;   /* never reached with a 16-slot queue */
+    return (uint16_t)win;
+}
+
 /* Send the deferred window update, if one is owed and a full MSS now fits.
  *
  * RFC 1122 4.2.3.3: having advertised a window below one MSS, the receiver
@@ -2137,8 +2178,8 @@ bool BLE_Eth_PushTargetData(uint8_t conn_id, const uint8_t *data, uint16_t len)
  *
  * Two things had to change for this to work, and the second is the one that
  * matters. Arming used to happen only on a failed PushTargetData, which the
- * window formula (free * 200, floored at 244) makes impossible by design. And
- * even when armed, the update was only attempted from BLE_Eth_PumpTick, which
+ * old window formula made impossible by design. And even when armed, the
+ * update was only attempted from BLE_Eth_PumpTick, which
  * runs from the TX event -- an event that is only scheduled while there are
  * chunks to send. At the moment the queue drains there is nothing left to
  * send, so the pass that drains it is also the last pass: the deferred update
@@ -2160,15 +2201,15 @@ static void win_send_pending_update(void)
     if (!c->active || c->tcp_state != BLE_ETH_TCP_ESTABLISHED) return;
 
     uint32_t irq = txq_lock();
-    uint32_t free_bytes = ((uint32_t)(BLE_ETH_TX_QUEUE_DEPTH - BLE_ETH_TX_ACK_RESERVE)
-                           - g_tx_queue.count) * 200U;
+    uint16_t free_chunks = (uint16_t)((BLE_ETH_TX_QUEUE_DEPTH - BLE_ETH_TX_ACK_RESERVE)
+                                      - g_tx_queue.count);
     txq_unlock(irq);
 
-    /* Same 200 B/chunk scale the advert uses, not the 244 B chunk size: the
-     * point of the update is that the *advertised* window reaches one MSS.
-     * Using 244 would fire while the window is still sub-MSS and the sender
-     * would ignore the update, leaving the flag cleared and the flow stuck. */
-    if (free_bytes < BLE_ETH_TCP_MSS) return;
+    /* Ask the same function the advert uses, not a second estimate: the point
+     * of the update is that the *advertised* window reaches one MSS. A window
+     * still below MSS would be ignored by the sender, the flag would stay
+     * cleared and the flow would sit until its persist timer. */
+    if (win_for_free_chunks(free_chunks) < BLE_ETH_TCP_MSS) return;
 
     g_tcp_win_update_conn = -1;
     if (send_tcp_frame(conn, 0x10, NULL, 0)) {
@@ -2399,8 +2440,17 @@ static uint8_t send_tcp_frame(uint8_t conn_id, uint16_t tcp_flags,
     ble_eth_conn_t *c = &g_connections[conn_id];
     if (!c->active) return 0;
 
-    /* Build frame: 14 Eth + 20 IPv4 + 20 TCP + payload */
-    uint16_t total = 14 + 20 + 20 + payload_len;
+    /* The SYN carries the MSS option (RFC 879) and it must be on the SYN only:
+     * the value is fixed for the connection, so repeating it later is at best
+     * ignored. 1460 is what the Ethernet path allows (1514 - 14 Eth - 20 IPv4
+     * - 20 TCP). Without the option the target assumes the RFC 1122 default of
+     * 536 B, whose 3-fragment segments waste 24 % of every chunk and make the
+     * segment count impossible to predict from the chunk budget. */
+    uint16_t tcp_hdr_len = 20;
+    if (tcp_flags & 0x02) tcp_hdr_len = 24;
+
+    /* Build frame: 14 Eth + 20 IPv4 + 20/24 TCP + payload */
+    uint16_t total = 14 + 20 + tcp_hdr_len + payload_len;
     if (total > 1514) return 0;
 
     /* The static frame buffer is shared with the USBFS ISR ACK path. Keep
@@ -2417,7 +2467,7 @@ static uint8_t send_tcp_frame(uint8_t conn_id, uint16_t tcp_flags,
     ecm_put_be16(&buf[off], 0x0800); off += 2;   /* EtherType = IPv4 */
 
     /* IPv4 header */
-    uint16_t ip_total = 20 + 20 + payload_len;
+    uint16_t ip_total = 20 + tcp_hdr_len + payload_len;
     buf[off + 0] = 0x45;              /* v4, IHL=5 */
     buf[off + 1] = 0x00;              /* DSCP */
     ecm_put_be16(&buf[off + 2], ip_total);
@@ -2437,25 +2487,17 @@ static uint8_t send_tcp_frame(uint8_t conn_id, uint16_t tcp_flags,
     ecm_put_be16(&buf[off + 2], c->remote_port);  /* dst port */
     ecm_put_be32(&buf[off + 4], c->local_seq);    /* seq */
     ecm_put_be32(&buf[off + 8], c->local_ack);    /* ack */
-    buf[off + 12] = 0x50;             /* data offset = 5 (20 bytes) */
+    buf[off + 12] = (uint8_t)((tcp_hdr_len / 4U) << 4);  /* data offset, 32-bit words */
     buf[off + 13] = tcp_flags;        /* flags */
-    /* Advertised receive window = free TX queue space (this function runs
-     * inside the txq_lock critical section, so read the count directly).
-     * Scale: a full-MSS segment costs 7 TX chunks (235 B fragments), so 200 B
-     * of window per free chunk guarantees any mix of <=MSS segments fits
-     * without a PushTargetData failure (a failed push dup-ACKs the segment
-     * and the target would sit on its RTO timer for ~300 ms). Floored at one
-     * chunk: the device never emits unsolicited window updates for a
-     * zero-window target (pure-ACK probes go unanswered), so a 0 window could
-     * deadlock the flow; with >=1 chunk always advertised the target keeps
-     * exactly one small segment in flight and every received segment refreshes
-     * the window via its ACK. The pump-driven update (g_tcp_win_update_conn)
-     * reopens the flow once a full segment fits again. */
+    /* Advertised receive window = byte count the free TX slots can absorb (this
+     * function runs inside the txq_lock critical section, so read the count
+     * directly). win_for_free_chunks() does the segment-aware conversion: the
+     * window must never promise more than the queue can hold, because a
+     * refused fragment prices the whole segment at one retransmission. */
     {
         uint16_t free_chunks = (uint16_t)(BLE_ETH_TX_QUEUE_DEPTH - BLE_ETH_TX_ACK_RESERVE)
                                - g_tx_queue.count;
-        uint16_t win = (uint16_t)(free_chunks * 200U);
-        if (win < BLE_ETH_TX_CHUNK_SIZE) win = BLE_ETH_TX_CHUNK_SIZE;
+        uint16_t win = win_for_free_chunks(free_chunks);
         ecm_put_be16(&buf[off + 14], win); /* window */
 
         /* Owe the sender an update: we are about to leave a sub-MSS window on
@@ -2474,15 +2516,22 @@ static uint8_t send_tcp_frame(uint8_t conn_id, uint16_t tcp_flags,
     ecm_put_be16(&buf[off + 16], 0);      /* checksum placeholder */
     buf[off + 18] = 0; buf[off + 19] = 0; /* urgent pointer */
 
-    if (payload && payload_len > 0) {
-        memcpy(&buf[off + 20], payload, payload_len);
+    /* Options (SYN only): kind 2, length 4, value 1460 -- MSS 02 04 05 B4. */
+    if (tcp_hdr_len > 20U) {
+        buf[off + 20] = 0x02;
+        buf[off + 21] = 0x04;
+        ecm_put_be16(&buf[off + 22], BLE_ETH_TCP_MSS);
     }
 
-    /* TCP checksum: pseudo-header + TCP header + payload */
-    uint16_t tcp_len = 20 + payload_len;
+    if (payload && payload_len > 0) {
+        memcpy(&buf[off + tcp_hdr_len], payload, payload_len);
+    }
+
+    /* TCP checksum: pseudo-header + TCP header (with options) + payload */
+    uint16_t tcp_len = (uint16_t)(tcp_hdr_len + payload_len);
     uint16_t tcp_chk = tcp_checksum(&buf[off], tcp_len, g_dev_ip, c->remote_ip);
     ecm_put_be16(&buf[off + 16], tcp_chk);
-    off += 20;
+    off += tcp_hdr_len;
 
     /* Payload */
     if (payload && payload_len > 0) {

@@ -78,6 +78,7 @@ Behavior notes:
 
 - The firmware reports **success only after the TCP handshake is established** (SYN+ACK received). This prevents the host from sending SSH bytes before the target-side TCP state exists.
 - The firmware retries TCP SYN a small number of times and returns a deterministic timeout (`0xE1`) instead of hanging without a response.
+- The SYN carries a **MSS option of 1460** (`02 04 05 B4`, TCP header 24 B, data offset `0x60`) and only the SYN does. Without it the target falls back to the RFC 1122 default of 536 B, whose segments cost 3 fragments of 235/235/66 B instead of 7 × 235 B — 179 B of payload per notification instead of 207, and a segment count the advertised window cannot predict. The advertised receive window is derived from that geometry: `win_for_free_chunks()` in `APP/ble_eth_protocol.c`.
 
 **Example:**
 

@@ -172,6 +172,9 @@ def decode_win(p):
         "adverts": u16(p, 10),
         "pure_acks": u16(p, 12),
         "lt_mss": u16(p, 14),
+        # offset 16: adverts with no free chunk at all, i.e. a zero window. It
+        # used to count the 244 B floor clamp; the field and its offset are
+        # unchanged, only the floor is gone (see win_for_free_chunks()).
         "floor_hits": u16(p, 16),
         "updates": u16(p, 18),
         "thr_max_ms": u16(p, 20),
@@ -190,7 +193,7 @@ def print_win(w):
         % (w["win_now"], w["win_min"], w["win_max"], avg, w["adverts"],
            w["pure_acks"], w["free_now"], w["free_min"]))
     print(
-        "  throttle: %d of %d adverts below one MSS (%d%%), %d clamped to the floor"
+        "  throttle: %d of %d adverts below one MSS (%d%%), %d advertising a zero window"
         % (w["lt_mss"], w["adverts"], 100 * w["lt_mss"] / adverts, w["floor_hits"]))
     print(
         "  throttled: %.1f s total, longest %.1f s%s  |  window updates=%d%s"
@@ -228,11 +231,11 @@ def print_win_delta(prev, cur):
     """One line per window sample: what changed in this window."""
     adverts = delta(prev, cur, "adverts")
     lt = delta(prev, cur, "lt_mss")
-    floor = delta(prev, cur, "floor_hits")
+    zero = delta(prev, cur, "floor_hits")
     print(
-        "  win since reset %d..%d (now %d)  advert+%d lt_mss+%d floor+%d  "
+        "  win since reset %d..%d (now %d)  advert+%d lt_mss+%d zero+%d  "
         "free %d  thr+%.1fs%s"
-        % (cur["win_min"], cur["win_max"], cur["win_now"], adverts, lt, floor,
+        % (cur["win_min"], cur["win_max"], cur["win_now"], adverts, lt, zero,
            cur["free_now"], delta32(prev, cur, "thr_sum_ms") / 1000.0,
            " [throttled]" if cur["throttled_now"] else ""))
 
