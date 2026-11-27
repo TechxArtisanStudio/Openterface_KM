@@ -33,10 +33,11 @@ pytest directly is fine too:
 | Layer | File | Tests | What it proves |
 |---|---|---|---|
 | `formula` | `test_window_tables.py` | 11 | `docs/ble-eth-receive-window.md` Tables A/B/C and `win_for_free_chunks()` agree at every free-chunk count and every segment size the bench has produced. No board, no ssh — runs in CI. |
+| `formula` | `test_ncm_link.py` (tail) | 2 | the DHCP lease parser: an option that *is* present is seen, one that is absent reads as absent. Keeps the "no gateway" assertion below from passing vacuously. |
 | `ble` A | `test_bleeth_link.py` | 5 | Control channel answers (`0x01 → 0x81`, checksum), `get_info()` round trip, no stale slots, three connect/disconnect cycles, and an unanswered CONNECT frees its slot. |
 | `ble` D | `test_bleeth_tunnel.py` | 10 | Byte-exact echo at 1 / 235 / 236 / 1 023 / 1 476 / 4 096 B, repeated tunnels, slot released on close, write-after-close does not wedge, 16 KiB round trip. |
 | `ble` E | `test_bleeth_mss_window.py` | 8 | The invariants that would have caught both fixes: snapshot MSS is the peer's, `win_max` prices the whole queue at *that* MSS, `(free_now, win_now)` re-derives from the formula, `push_fail`/`drop` stay 0, and a 3 × MSS send is not truncated. |
-| `ncm` link | `test_ncm_link.py` | 7 | Host `.1/24` up with a standard MTU, target `.2/24`, no default route over the bridge, DHCP identity, ICMP through the target, ARP resolves to the firmware MAC. |
+| `ncm` link | `test_ncm_link.py` | 12 | Host `.1/24` up with a standard MTU, target `.2/24`, no default route over the bridge, ICMP through the target, ARP resolves to the firmware MAC, and the host's DHCP lease (address `.1` from server `.3`, 1 h, /24, **no router option**) — the last four are the DHCP server's own contract, read from the client side because the bench target is pinned static. |
 | `ncm` data | `test_ncm_data.py` | 5 | Handshake latency, 1 MiB and 8 MiB echo integrity, MTU-sized segments not fragmented, 200 × 1 B writes neither coalesced nor lost. |
 | `legacy` | `test_bleeth_full_suite.py` | 1 | Runs `tests/test_tunnel_full.py` unchanged as a subprocess, so the behaviour suite from 2026-11-24 stays a single source of truth instead of being re-implemented. `--with-legacy` only. |
 
@@ -91,6 +92,7 @@ fails after a bench change should be checked against this list first.
 | Fact | Value | Consequence |
 |---|---|---|
 | Target interface MTU | 1 500 → peer MSS 1 460 | `win_max` = 2 920 B, exactly two segments. Lowering the target MTU to 576 is how the 536 B path is exercised (`KM_EXPECT_MSS=536`). |
+| Host lease | `.1` from server `.3`, 1 h, /24, no option 3 | Read with `ipconfig getpacket`; the target side is pinned static, so this is where the DHCP option set is actually tested. Target-side lease is 300 s from `.5` (docs/ncm-bridge.md §4). |
 | Connection slots | 2 (`BLE_ETH_MAX_CONNECTIONS`) | One stuck slot is half the device. Any test that leaves one breaks everything after it. |
 | SYN window | 5 retries × 10 s | A CONNECT nobody answers holds a slot for ~50 s, then reports TIMEOUT and frees it. That is why `test_unanswered_connect_times_out_and_frees_the_slot` is `slow`, and why the suite never opens a tunnel it does not close. |
 | Unbound target port | SYN **dropped**, not reset | Windows drops it even with an allow rule, so the RST-during-connect branch is not reachable from this bench. |
@@ -114,19 +116,23 @@ fixture, disconnect it, and re-establish it in a `finally`.
 ## 6. Reading a run
 
 ```
-formula 11 passed   0 skipped   0 failed
+formula 13 passed   0 skipped   0 failed
 ble     23 passed   0 skipped   0 failed
-ncm     11 passed   1 skipped   0 failed
-  skip test_target_dhcp_identity: target bridge address is static on this bench
+ncm     14 passed   1 skipped   0 failed
+  skip test_target_dhcp_identity: target bridge address is static here; see
+       test_host_lease_* for the DHCP option set
 
-total 46  passed 45  skipped 1  failed 0  (152.5 s)
-report: tests/logs/regression-20261127-183633.json
+total 51  passed 50  skipped 1  failed 0  (135 s)
+report: tests/logs/regression-20261127-185137.json
 ```
 
 A skip is not a pass: the reasons above are bench configuration, and each one
-says which knob to turn. Failures print the device's own numbers in the
-assertion message (`win_max=…, expected …`), so `tests/logs/` can be diffed
-between runs instead of re-arguing what the counters said.
+says which knob to turn. The one standing skip is the target-side DHCP check —
+the bench target is pinned static for the MSS experiments, so the option set is
+asserted from the host's own lease instead (see §1, `ncm` link). Failures print
+the device's own numbers in the assertion message (`win_max=…, expected …`), so
+`tests/logs/` can be diffed between runs instead of re-arguing what the counters
+said.
 
 ## 7. CI
 

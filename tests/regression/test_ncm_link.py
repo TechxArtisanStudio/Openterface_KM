@@ -25,7 +25,9 @@ pytestmark = [pytest.mark.ncm]
 SUBNET = "192.168.20.0/24"
 HOST_IP = "192.168.20.1"
 TARGET_IP = "192.168.20.2"
-TARGET_DEV_IP = "192.168.20.5"
+HOST_DEV_IP = "192.168.20.3"     # the firmware on the host-facing port
+TARGET_DEV_IP = "192.168.20.5"   # firmware on the target-facing port
+HOST_LEASE_S = 3600
 
 
 # --------------------------------------------------------------- host side
@@ -108,6 +110,103 @@ def test_host_mtu_is_standard(link):
     )
 
 
+# ----------------------------------------------------------- host DHCP lease
+#
+# The host side runs the same DHCP server code as the target side
+# (`handle_dhcp_packet()` vs `handle_target_dhcp_packet()`, docs/ncm-bridge.md
+# §4) and the host is *always* a DHCP client on this bench, while the target is
+# pinned static for the MSS experiments. Reading the lease from the client side
+# is therefore the only way to keep the DHCP option set under test on every run
+# -- and it is the path a real user takes: a laptop left on "obtain an address
+# automatically", with no manual configuration at all.
+
+
+def _parse_bootreply(text: str) -> dict:
+    """BOOTREPLY text from `ipconfig getpacket` -> {field: value}.
+
+    Every option line becomes a key, so an option that must *not* be there is
+    detectable by its absence (see `test_host_lease_carries_no_gateway` and the
+    two parser checks at the end of this file, which keep that assertion from
+    passing vacuously).
+    """
+    lease: dict = {}
+    for raw in text.splitlines():
+        line = raw.strip()
+        if " = " in line:                                # yiaddr = 192.168.20.1
+            key, _, value = line.partition(" = ")
+            lease[key.strip()] = value.strip()
+        elif "): " in line:                              # lease_time (uint32): 0xe10
+            key, _, value = line.partition("): ")
+            key, value = key.split(" (")[0], value.strip()
+            if key == "lease_time":
+                lease[key] = int(value, 16) if value.lower().startswith("0x") else int(value)
+            else:
+                lease[key] = value
+    return lease
+
+
+def _host_dhcp_lease(iface: str) -> dict:
+    """The lease the host holds on the NCM interface, or skip.
+
+    macOS `ipconfig getpacket` prints the BOOTREPLY the client accepted, i.e. the
+    option set the firmware actually sent — including the one it must not send.
+    """
+    if sys.platform != "darwin":
+        pytest.skip("lease parsing is implemented for macOS `ipconfig` only")
+    try:
+        proc = subprocess.run(["ipconfig", "getpacket", iface],
+                              capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        pytest.skip(f"`ipconfig getpacket {iface}` could not run: {exc}")
+    if proc.returncode != 0:
+        pytest.skip(
+            f"{iface} holds no DHCP lease "
+            f"({(proc.stdout or proc.stderr).strip()[:70]}); the firmware's DHCP "
+            f"server was not exercised by this run"
+        )
+    return _parse_bootreply(proc.stdout)
+
+
+@pytest.fixture(scope="module")
+def host_lease(link):
+    return _host_dhcp_lease(link["name"])
+
+
+def test_host_lease_is_served_by_the_firmware(host_lease):
+    """`yiaddr` is .1 and the server identifies itself as the firmware's .3."""
+    assert host_lease.get("yiaddr") == HOST_IP, (
+        f"lease address is {host_lease.get('yiaddr')!r}, address plan says {HOST_IP}"
+    )
+    assert host_lease.get("server_identifier") == HOST_DEV_IP, (
+        f"DHCP server id is {host_lease.get('server_identifier')!r}; the "
+        f"host-facing port identifies itself as {HOST_DEV_IP} (docs/ncm-bridge.md §4)"
+    )
+
+
+def test_host_lease_is_an_hour_with_a_24_mask(host_lease):
+    """1 h and /24: the host is not a transient guest, so it renews rarely."""
+    assert host_lease.get("lease_time") == HOST_LEASE_S, (
+        f"lease time is {host_lease.get('lease_time')!r} s, expected {HOST_LEASE_S}"
+    )
+    assert host_lease.get("subnet_mask") == "255.255.255.0", (
+        f"mask is {host_lease.get('subnet_mask')!r}"
+    )
+
+
+def test_host_lease_carries_no_gateway(host_lease):
+    """Option 3 is never sent, on either port.
+
+    A gateway in this lease would make the host route its default traffic into
+    the dongle — the exact failure the address plan exists to prevent, and one
+    that only shows up as "the internet stopped working while the cable is
+    plugged in".
+    """
+    assert "router" not in host_lease, (
+        f"the firmware sent option 3 (router = {host_lease['router']}); "
+        f"the host must have no default route on this link"
+    )
+
+
 # --------------------------------------------------------------- target side
 
 
@@ -143,13 +242,23 @@ def test_target_has_no_default_route_on_the_bridge(bench):
 
 
 def test_target_dhcp_identity(bench):
-    """When DHCP is in use, the lease names .5 and does not outlive 300 s."""
+    """When the target is a DHCP client, the lease names .5.
+
+    Skips on this bench, where the target's bridge address is pinned static for
+    the MSS experiments — the static case is covered by
+    `test_target_holds_the_planned_address` and
+    `test_target_has_no_default_route_on_the_bridge`, and the DHCP option set
+    itself is covered from the host side by the three `test_host_lease_*` checks
+    above, which run on every run. Keep this for a target left on DHCP, which is
+    what a fresh machine looks like.
+    """
     enabled = _ps(bench,
                   f"(Get-NetAdapter -InterfaceIndex "
                   f"(Get-NetIPAddress -IPAddress {TARGET_IP}).InterfaceIndex)"
                   ".Dhcp").strip()
     if enabled.lower() != "enabled":
-        pytest.skip("target bridge address is static on this bench")
+        pytest.skip("target bridge address is static here; see test_host_lease_* "
+                    "for the DHCP option set")
     server = _ps(bench,
                  f"Get-CimInstance Win32_NetworkAdapterConfiguration "
                  f"-Filter \"IPAddress like '%{TARGET_IP}%'\" "
@@ -196,3 +305,35 @@ def test_arp_resolves_to_the_firmware_mac(bench):
         f"peer MAC {mac} is not locally administered; the firmware's "
         f"iMACAddress-derived address is missing from the descriptor"
     )
+
+
+# ------------------------------------------------------------ lease parsing
+#
+# `test_host_lease_carries_no_gateway` can only fail if the parser would notice a
+# router option, and the bench never sends one — so the assertion is checked
+# against a synthetic packet that does. No hardware needed (marker `formula`).
+
+_SAMPLE = """op = BOOTREPLY
+yiaddr = 192.168.20.1
+options:
+dhcp_message_type (uint8): ACK 0x5
+server_identifier (ip): 192.168.20.3
+lease_time (uint32): 0xe10
+subnet_mask (ip): 255.255.255.0
+{extra}end (none): """
+
+
+@pytest.mark.formula
+def test_lease_parser_sees_every_option():
+    lease = _parse_bootreply(_SAMPLE.format(extra="router (ip): 192.168.20.3\n"))
+    assert lease["yiaddr"] == HOST_IP
+    assert lease["server_identifier"] == HOST_DEV_IP
+    assert lease["lease_time"] == HOST_LEASE_S
+    assert lease["subnet_mask"] == "255.255.255.0"
+    # The negative test above is only meaningful if this one can see the option.
+    assert lease["router"] == HOST_DEV_IP
+
+
+@pytest.mark.formula
+def test_lease_parser_reports_an_absent_option_as_absent():
+    assert "router" not in _parse_bootreply(_SAMPLE.format(extra=""))

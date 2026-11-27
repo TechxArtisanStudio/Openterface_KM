@@ -80,7 +80,10 @@ def parse_junit(path: pathlib.Path) -> list[dict]:
 def layer_of(entry: dict) -> str:
     # junitxml may leave `file` empty and only fill `classname`; use both.
     name = f"{entry['file']} {entry['classname']} {entry['name']}"
-    if "window_tables" in name:
+    # Grouped by what the test needs, not by which file it sits in: the DHCP
+    # lease-parser checks live with the NCM link tests but are `formula`-marked
+    # and run without hardware.
+    if "window_tables" in name or "lease_parser" in name:
         return "formula"
     if "ncm" in name:
         return "ncm"
