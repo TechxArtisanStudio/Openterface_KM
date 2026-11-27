@@ -605,29 +605,43 @@ Two caveats worth keeping in mind:
   saturation it would have been dropped instead, and drops reorder TCP far more
   violently than a two-frame slip, but this is still a reordering, not a free
   win. Only frames ≤ 128 B are affected.
-- Only the target→host queue reserves a slot. The reverse path has the same
-  shape and drops more: uploading 8 MiB to the target, 51 of 100 ICMP probes
-  were lost, `tq_overflow` rose by 659 while `small_used` did not move and the
-  host-facing queue kept `overflow=0`. All of it is the target TX queue, which
-  has no slot. A second slot would fix it for another 1516 bytes; it is not
-  added until that direction matters as much as reads do.
-
-  An earlier run reported ~0.09 MiB/s for this direction and 18–26 % loss.
-  That number was the sink, not the link: the only sinks available were `more`
-  and a PowerShell stdin reader behind `ssh`, and the latter cannot absorb
-  faster than that. A `TcpListener` that discards into a 256 KiB buffer
-  reaches **0.554 MiB/s** (8 MiB in 14.43 s), the same as the read path, and
-  receives exactly 8 388 608 bytes. So there is no throughput asymmetry
-  between the directions — only the missing slot. Getting that sink to accept
-  connections at all needed an inbound firewall rule for the listening
-  process; loopback worked without it, which is what made the first attempt
-  look like a link problem.
-
 RAM: bss ends at 0x2000E478, stack starts at 0x2000F800, so the malloc arena
 goes from 6 536 to 5 000 bytes.
 
 The slot is readable as payload byte 19 of `0x33/0x13`, which used to be
 padding: it saturates at 255.
+
+### The reverse direction, after the second slot (measured 2026-11-27)
+
+Reads were the only direction with a slot. Writes dropped far more: uploading
+8 MiB to the target lost 51 of 100 ICMP probes, `tq_overflow` rose by 659 while
+`small_used` did not move and the host-facing queue kept `hq_overflow=0`. All
+of the loss was the target TX queue, which had no slot.
+
+`g_target_tx_queue.small` fixes that, on the same terms as the host side: one
+1516-byte frame, reachable only when the ring is full, drained first, reported
+as payload byte 38 of `0x33/0x13`.
+
+| direction | before | after |
+|---|---|---|
+| target→host (8 MiB + 100 probes) | 0 % loss, 0.504 MiB/s | 0 % loss, 0.503 MiB/s |
+| host→target (8 MiB + 100 probes) | **51 % loss**, 0.554 MiB/s | **0 % loss**, 0.476 MiB/s |
+
+The sink received exactly 8 388 608 bytes in both runs. Writes give up ~16 % of
+bulk throughput to keep every probe: the slot serves the probes the queue used
+to drop, so the same 8 MiB now competes with 100 replies it previously
+discarded. That is the intended trade — a dropped 1514-byte segment costs a
+retransmission, a dropped ICMP reply costs the latency measurement.
+
+An earlier run reported ~0.09 MiB/s for this direction and 18–26 % loss. That
+number was the sink, not the link: the only sinks available were `more` and a
+PowerShell stdin reader behind `ssh`, and the latter cannot absorb faster than
+that. A `TcpListener` that discards into a 256 KiB buffer is what actually
+measures the link. Getting that sink to accept connections at all needed an
+inbound firewall rule for the listening process; loopback worked without it,
+which is what made the first attempt look like a link problem. The sink also
+dies with its `ssh` session, so it has to be started as a foreground command on
+a backgrounded session, not with `Start-Process … -WindowStyle Hidden`.
 
 To reproduce the comparison:
 

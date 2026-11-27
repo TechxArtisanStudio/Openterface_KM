@@ -48,6 +48,8 @@ show_help() {
     echo "Options:"
     echo "  --no-ble           Disable Bluetooth (saves ~14KB RAM)"
     echo "  --make-arg VAR=V   Override one build/makefile flag for this run"
+    echo "                     (NCM work modes default USB_WORK_MODE_RUNTIME_PROFILES=0,"
+    echo "                      same as CI; pass =1 explicitly to opt out)"
     echo "  --compiler PATH    Specify RISC-V compiler path"
     echo "  --help, -h         Show this help message"
     echo ""
@@ -116,6 +118,23 @@ build_firmware() {
     # PRODUCT is the single flag table (build/makefile). Extra make arguments
     # from the command line, e.g. --no-ble, override it.
     local make_args="PRODUCT=${target} ${EXTRA_MAKE_ARGS}"
+
+    # Mode 8 (hid_ncm_bridge) compiles every bridge descriptor into the image
+    # when USB_WORK_MODE_RUNTIME_PROFILES is on, and on BOARD_VERSION=3 that
+    # overflows RAM (bss runs into the stack). CI has pinned the flag to 0 since
+    # the mode-8 work; do the same here unless the caller asked for something
+    # else, so a local build matches the artifact that gets flashed.
+    if [[ " ${EXTRA_MAKE_ARGS} " != *" USB_WORK_MODE_RUNTIME_PROFILES="* ]]; then
+        local effective_mode
+        effective_mode=$(make --no-print-directory ${make_args} show-config 2>/dev/null \
+            | sed -n 's/.*USB_WORK_MODE=\([a-z0-9_]*\).*/\1/p')
+        case "${effective_mode}" in
+            *ncm*)
+                make_args="${make_args} USB_WORK_MODE_RUNTIME_PROFILES=0"
+                echo -e "${YELLOW}ℹ NCM mode: USB_WORK_MODE_RUNTIME_PROFILES=0 (matches CI; runtime profiles overflow RAM)${NC}"
+                ;;
+        esac
+    fi
 
     echo "  $(make --no-print-directory ${make_args} show-config)"
 

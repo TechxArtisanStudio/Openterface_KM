@@ -2,12 +2,48 @@
 
 Status: **canonical** (replaces the scattered notes listed at the end)
 Applies to: `USB_WORK_MODE=hid_ncm_bridge` (mode 8), `PRODUCT=keymod-plus`
-Last verified: 2026-11-26, firmware commit `5b3aff4`, on KeyMod Plus hardware
-plus a Windows 11 target.
+Last verified: 2026-11-27, firmware commit `bcb4395`, on KeyMod Plus **beta**
+hardware (`keymod-plus-beta`, `BOARD_VERSION=3`, internal RC oscillator) plus a
+Windows 11 target.
 
 This document describes *what the firmware does* on the NCM link and *why*.
 If you are looking for "how do I reach the files from the target PC", read
 [portal-and-file-access.md](portal-and-file-access.md) instead.
+
+### Bench image
+
+The bench board is a KeyMod Plus beta dev kit. Build exactly this, or the
+measurements are not comparable:
+
+```sh
+./build.sh --compiler ~/tools/wch-wrappers keymod-plus-beta \
+  --make-arg USB_WORK_MODE=hid_ncm_bridge
+```
+
+Two flags are load-bearing:
+
+- The product, not just the mode. `BOARD_VERSION` also selects which GPIO code
+  compiles: `version == 1` drives PA1 low for the first 20 s and reads PB8 as
+  the SD-card selector, while `version == 3` adds the BOOT-button factory
+  reset, the PC7 PWM status LED and the `KeyMod` BLE name. A v1 image on v3
+  silicon drives pins that belong to something else.
+- `USB_WORK_MODE_RUNTIME_PROFILES=0`. Leaving it at 1 compiles every bridge's
+  descriptors into the image and overflows RAM at link time (`.bss` reaches
+  `0x2001394F` against a `0x2000F800` stack). `build.sh` now forces it to 0 for
+  any NCM work mode, the same value `build.yml` passes, and prints a note when
+  it does; pass `--make-arg USB_WORK_MODE_RUNTIME_PROFILES=1` to opt out.
+
+With both, the image is 231 324 B of flash, `.bss` ends at `0x2000C110`, and
+the malloc arena is 14 064 B (`0x2000C110`–`0x2000F800`). This is the image CI
+builds and the one flashed for the measurements below: `sha256
+ab5c07c07796eeadbbc91ba9a1169e9f17532ae0b29be924087c28c6d520768b`.
+
+The board presents two CDC functions with different descriptors and is easy to
+misread: the NCM/host port enumerates as `1a86:fe0c` / bcdDevice 1.04 /
+serial derived from the UID (`USBD_DeviceDescriptor` in
+`APP/USBLIB/CONFIG/usb_desc.c`), while `MyDevDescr` in `APP/usbd_desc.c` uses
+`1a86:fe00`. Seeing `fe0c` is normal and does not mean the wrong image is
+running — check the bcdDevice and the UID-derived serial instead.
 
 ---
 

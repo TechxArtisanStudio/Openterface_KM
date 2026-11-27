@@ -93,7 +93,7 @@ Two flags matter:
 
 | Flag | Why |
 |---|---|
-| `USB_WORK_MODE_RUNTIME_PROFILES=0` | with `1` (the default) a stale mode record in flash wins over the compiled mode: the image enumerates but exposes the wrong function, e.g. no NIC |
+| `USB_WORK_MODE_RUNTIME_PROFILES=0` | with `1` (the makefile default) a stale mode record in flash wins over the compiled mode: the image enumerates but exposes the wrong function, e.g. no NIC. `build.sh` passes `0` by itself for any NCM work mode, so the flag above is belt-and-braces |
 | `--no-ble` | drops ~14 KB and leaves a lot more slack; use it when you only need to test the USB function, not the radio |
 
 Images built this way are for bring-up only. Ship builds must still come from the 8.2 toolchain:
