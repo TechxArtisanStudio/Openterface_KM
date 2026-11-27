@@ -18,10 +18,11 @@ export PATH="$HOME/tools/MRS-linux-x64/resources/app/resources/linux/components/
 riscv-none-embed-gcc --version
 # riscv-none-embed-gcc (xPack GNU RISC-V Embedded GCC, 64-bit) 8.2.0
 
-# 4. Build
+# 4. Build (keymod-plus-beta: the bench dev kit; add
+#    --make-arg USB_WORK_MODE=hid_ncm_bridge via build.sh for the mode 8 image)
 cd build
 make clean
-make PRODUCT=keymod-plus
+make PRODUCT=keymod-plus-beta
 
 # 5. Generate binary
 riscv-none-embed-objcopy -O binary openterface-km-firmware.elf openterface-km-firmware.bin
@@ -77,26 +78,36 @@ standard `interrupt` form otherwise. Use `WCH_IRQ_FAST` for any new handler; do 
 attribute literal.
 
 **2. `.bss` grows by roughly 20 KB.** GCC 15 gives each inlined copy of a block-scope `static`
-array its own storage, so a `mode 8` (NCM) + BLE image used to overflow the 64 KB RAM. It links
-now, at 58 956 B of RAM (89.96%) — the endpoint-buffer fix in
+array its own storage, so a `mode 8` (NCM) + BLE image used to overflow the 64 KB RAM. The
+endpoint-buffer fix in
 [`usb-endpoint-map-mode8.md`](usb-endpoint-map-mode8.md#23-buffer-layout) reclaimed 3968 B,
-which is what the 20 KB inflation was eating:
+which is what the 20 KB inflation was eating, and the bench image now links:
 
 ```bash
-# links locally on 2026-11-27 (GCC 15.2, Apple Silicon); runtime not re-verified from this
-# toolchain with BLE on — flash only for bring-up
-./build.sh --make-arg USB_WORK_MODE=hid_ncm_bridge \
-           --make-arg USB_WORK_MODE_RUNTIME_PROFILES=0 keymod-plus
+# links locally on 2026-11-27 (GCC 15.2 via the ~/tools/wch-wrappers shim, Apple Silicon):
+# 231 324 B flash, 51 468 B RAM (78.5 %)
+./build.sh --make-arg USB_WORK_MODE=hid_ncm_bridge keymod-plus-beta
 ```
 
-Two flags matter:
+That is `keymod-plus-beta` because the bench board is a beta dev kit: `BOARD_VERSION=3` with the
+internal RC oscillator, which is what `ENABLE_OSCILLATOR=0` selects (`CLK_OSC32K=1`, LSI).
+`keymod-plus` is the same board revision with the external 32 kHz crystal fitted (`CLK_OSC32K=0`,
+LSE); flashing one where the other belongs leaves the 32 kHz source unconfigured. 1 236 B
+`.data` plus 50 232 B `.bss` (which includes the 2 048 B stack) leave 14 064 B of malloc arena
+between the end of `.bss` (`0x2000C110`) and the stack (`0x2000F800`).
+
+One flag still matters:
 
 | Flag | Why |
 |---|---|
-| `USB_WORK_MODE_RUNTIME_PROFILES=0` | with `1` (the makefile default) a stale mode record in flash wins over the compiled mode: the image enumerates but exposes the wrong function, e.g. no NIC. `build.sh` passes `0` by itself for any NCM work mode, so the flag above is belt-and-braces |
 | `--no-ble` | drops ~14 KB and leaves a lot more slack; use it when you only need to test the USB function, not the radio |
 
-Images built this way are for bring-up only. Ship builds must still come from the 8.2 toolchain:
+`USB_WORK_MODE_RUNTIME_PROFILES=0` used to be a third: with `1` (the makefile default) a stale
+mode record in flash wins over the compiled mode, so the image enumerates but exposes the wrong
+function, e.g. no NIC. `build.sh` now passes `0` on its own for any NCM work mode, the same value
+`build.yml` uses; spelling it out is harmless but no longer needed.
+
+Images built this way are for the bench only. Ship builds must still come from the 8.2 toolchain:
 it is the only one that produces the fast-interrupt code the firmware was written for, and the
 only one whose RAM figures are meaningful.
 
