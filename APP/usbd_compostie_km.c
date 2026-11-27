@@ -510,9 +510,10 @@ void CH9329_DispatchCommand(uint8_t addr, uint8_t cmd_code, uint8_t* pdata, uint
                 }
                 break;
 
-                case 0x12:  // BLE-Eth conn-slot snapshot (2 slots x 14B = 28B)
+                case 0x12:  // BLE-Eth conn-slot snapshot (2 slots x 16B = 32B;
+                            // buffer sized for 8 in case MAX_CONNECTIONS grows)
                 {
-                    uint8_t snap[40];
+                    uint8_t snap[128];
                     uint16_t snap_len = 0;
                     BLE_Eth_GetConnSnapshot(snap, sizeof(snap), &snap_len);
 
@@ -608,6 +609,21 @@ void CH9329_DispatchCommand(uint8_t addr, uint8_t cmd_code, uint8_t* pdata, uint
                 }
                 break;
 
+                case 0x1A:  // Upload-direction counters (6 bytes)
+                {
+                    uint8_t ustats[8];
+                    uint16_t ustats_len = 0;
+                    BLE_Eth_GetUplinkStats(ustats, sizeof(ustats), &ustats_len);
+
+                    if (ustats_len == 0) {
+                        uint8_t err = STATUS_ERR_PARAM;
+                        CH9329_SendResponse(addr, cmd_code, &err, 1, 1);
+                    } else {
+                        CH9329_SendResponse(addr, cmd_code, ustats, (uint8_t)ustats_len, 1);
+                    }
+                }
+                break;
+
                 default:
                     printf("Unknown ISP_DEBUG sub_cmd: 0x%02X\r\n", sub_cmd);
                     status = STATUS_ERR_PARAM;
@@ -618,7 +634,7 @@ void CH9329_DispatchCommand(uint8_t addr, uint8_t cmd_code, uint8_t* pdata, uint
             // their own diagnostic payload)
             if (sub_cmd != 0x01 && sub_cmd != 0x10 && sub_cmd != 0x13 &&
                 sub_cmd != 0x14 && sub_cmd != 0x16 && sub_cmd != 0x17 &&
-                sub_cmd != 0x19) {
+                sub_cmd != 0x19 && sub_cmd != 0x1A) {
                 CH9329_SendResponse(addr, cmd_code, &status, 1, 1);
             }
         }

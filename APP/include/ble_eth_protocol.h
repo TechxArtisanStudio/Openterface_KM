@@ -290,6 +290,7 @@ typedef struct {
     uint32_t remote_seq;          /* next seq from target */
     uint32_t remote_ack;          /* ack we expect target to send */
     uint16_t local_port;          /* source port for ECM frames */
+    uint16_t remote_mss;          /* MSS the target advertised in its SYN-ACK */
     uint8_t  target_mac[6];       /* Resolved target MAC via ARP */
     uint16_t arp_timeout_ticks;   /* ARP resolution countdown */
     uint8_t  syn_retries_left;    /* TCP SYN retries before connect timeout */
@@ -619,6 +620,7 @@ bool BLE_Eth_PeriodicTick(void);
 void BLE_Eth_GetReliabilityStats(ble_eth_reliability_stats_t *out_stats);
 void BLE_Eth_GetDebugStats(uint8_t *out, uint16_t max_len, uint16_t *out_len);
 void BLE_Eth_GetConnSnapshot(uint8_t *out, uint16_t max_len, uint16_t *out_len);
+void BLE_Eth_GetUplinkStats(uint8_t *out, uint16_t max_len, uint16_t *out_len);
 
 /**
  * @brief TX timing snapshot (0x33/0x16, 32 B) and its histograms (0x33/0x17,
@@ -681,6 +683,7 @@ void BLE_Eth_ResetReliabilityStats(void);
 #define BLE_Eth_GetTxTimingHist(out, max, len)      ((void)0)
 #define BLE_Eth_ResetTxTimingStats()                ((void)0)
 #define BLE_Eth_GetTcpWindowStats(out, max, len)    ((void)0)
+#define BLE_Eth_GetUplinkStats(out, max, len)       ((void)0)
 
 #endif /* USB_WORK_MODE_BRIDGE_TUNNEL */
 

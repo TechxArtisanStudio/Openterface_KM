@@ -148,15 +148,16 @@ class Suite:
             print(f"  [TUN1-DIAG {tag}] 0x11: "
                   f"{self._fmt_stats11(await self._query_diag(0x11))}", flush=True)
             snap = await self._query_diag(0x12)
-            if len(snap) >= 28:
+            if len(snap) >= 32:
                 for si in range(2):
-                    b = snap[si*14:(si+1)*14]
+                    b = snap[si*16:(si+1)*16]
                     u16 = lambda i: b[i] | (b[i+1] << 8)
                     st = {0: "CLOSED", 1: "ARP_PEND", 2: "SYN_SENT", 3: "ESTAB"}.get(b[1], b[1])
                     print(f"  [TUN1-SNAP {tag}] slot{si}: {'ACTIVE' if b[0] else 'free'} "
                           f"state={st} lport={u16(2)} rport={u16(4)} "
                           f"lseq={u16(6):04x} lack={u16(8):04x} "
-                          f"rseq={u16(10):04x} rack={u16(12):04x}", flush=True)
+                          f"rseq={u16(10):04x} rack={u16(12):04x} "
+                          f"mss={u16(14)}", flush=True)
             else:
                 print(f"  [TUN1-SNAP {tag}] short: {snap.hex()}", flush=True)
             print(f"  [TUN1-DIAG {tag}] raw_responses={len(self.raw_responses)}", flush=True)

@@ -10,8 +10,10 @@ and no UART is involved. Two CH9329 sub-commands expose them:
     0x33/0x18   zero the counters
     0x33/0x19   32-byte TCP window snapshot (what we advertise to the target,
                 how often it fell below one MSS, and for how long)
+    0x33/0x1A   6-byte upload-direction counters (segments that had to wait
+                for the NCM endpoint, and segments dropped after the wait)
 
-All three travel over the normal CH9329 dispatcher, so the BLE control channel
+All of them travel over the normal CH9329 dispatcher, so the BLE control channel
 (FFF2 write / FFF1 notify) is enough. One sample costs one 7-byte write and
 one 32-byte notification, which is small enough to leave running during a
 transfer.
@@ -21,6 +23,7 @@ Usage:
     python3 tools/ble_tx_timing.py --device KeyMod --watch    # 1 Hz deltas
     python3 tools/ble_tx_timing.py --device KeyMod --reset    # zero, then exit
     python3 tools/ble_tx_timing.py --device KeyMod --hist     # histograms
+    python3 tools/ble_tx_timing.py --device KeyMod --uplink   # upload stalls
     python3 tools/ble_tx_timing.py --device KeyMod --watch --json > run.jsonl
 
 Reading both counters before and after a run gives the window statistics; the
@@ -56,6 +59,7 @@ SUB_TXSTAT = 0x16
 SUB_TXSTAT_HIST = 0x17
 SUB_TXSTAT_RESET = 0x18
 SUB_WINSTAT = 0x19
+SUB_UPLINK_STAT = 0x1A
 
 BUCKET_EDGES = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024]
 FLAG_BITS = [
@@ -200,6 +204,27 @@ def print_win(w):
         % (w["thr_sum_ms"] / 1000.0, w["thr_max_ms"] / 1000.0,
            "  (STILL THROTTLED)" if w["throttled_now"] else "",
            w["updates"], "  (update armed)" if w["update_armed"] else ""))
+
+
+def decode_uplink(p):
+    """0x33/0x1A: the upload path (host -> device -> target).
+
+    ``retry`` counts segments whose first hand-off to the NCM endpoint was
+    refused because the previous transfer was still in flight -- normal under
+    load. ``drop`` counts segments abandoned after the retries ran out: the
+    peer cannot detect those, because the sequence number only advances for
+    frames that were queued, so it sees a contiguous stream and never asks for
+    the missing bytes. ``drop`` must stay at zero.
+    """
+    if p is None or len(p) != 6 or p[0] != 1:
+        return None
+    return {"ver": p[0], "retry": u16(p, 2), "drop": u16(p, 4)}
+
+
+def print_uplink(u):
+    print("  uplink: retry=%d  drop=%d%s"
+          % (u["retry"], u["drop"],
+             "  (SEGMENTS LOST SILENTLY)" if u["drop"] else ""))
 
 
 def bucket_label(i, n):
@@ -359,8 +384,18 @@ async def run(args):
             if not args.watch:
                 return
 
+        if args.uplink:
+            payload = await session.request(SUB_UPLINK_STAT)
+            up = decode_uplink(payload) if payload else None
+            if not up:
+                sys.exit("no 0x1A response (firmware without upload counters?)")
+            print_uplink(up)
+            if not args.watch:
+                return
+
         prev = None
         prev_win = None
+        prev_up = None
         last = time.monotonic()
         samples = 0
         while True:
@@ -385,6 +420,18 @@ async def run(args):
                     print_win_delta(prev_win, w)
                     prev_win = w
 
+            if args.uplink:
+                p = await session.request(SUB_UPLINK_STAT)
+                u = decode_uplink(p) if p else None
+                if u:
+                    if prev_up is None:
+                        print_uplink(u)
+                    else:
+                        print("  uplink since reset: retry+%d drop+%d"
+                              % (delta(prev_up, u, "retry"),
+                                 delta(prev_up, u, "drop")))
+                    prev_up = u
+
             prev = st
             samples += 1
             if not args.watch or (args.count and samples >= args.count):
@@ -403,6 +450,8 @@ def main():
     ap.add_argument("--hist", action="store_true", help="also print 0x17 histograms")
     ap.add_argument("--win", action="store_true",
                     help="also read 0x19 (TCP window advertised to the target)")
+    ap.add_argument("--uplink", action="store_true",
+                    help="also read 0x1A (upload segments that stalled or were dropped)")
     ap.add_argument("--json", action="store_true", help="one JSON object per sample")
     args = ap.parse_args()
     try:
