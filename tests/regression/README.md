@@ -98,7 +98,7 @@ fails after a bench change should be checked against this list first.
 | Connection slots | 2 (`BLE_ETH_MAX_CONNECTIONS`) | One stuck slot is half the device. Any test that leaves one breaks everything after it. |
 | SYN window | 5 retries × 10 s | A CONNECT nobody answers holds a slot for ~50 s, then reports TIMEOUT and frees it. That is why `test_unanswered_connect_times_out_and_frees_the_slot` is `slow`, and why the suite never opens a tunnel it does not close. |
 | Unbound target port | SYN **dropped**, not reset | Windows drops it even with an allow rule, so the RST-during-connect branch is not reachable from this bench. |
-| USB full-speed ceiling | 19 × 64 B/ms ≈ 0.61 MB/s one way | An echo pays both directions, so ~0.3 MB/s of echoed payload is the hardware limit. `MIN_THROUGHPUT_MBPS = 0.2` is a floor against regression, not a target. |
+| USB full-speed bus ceiling | 19 packets × 64 B/ms ≈ 1.22 MB/s one way (NCM) | The bus is *not* the limit: measured one way is ~0.53 MiB/s, roughly half of it, and an echo pays both directions so it lands near 0.3 MB/s. `MIN_THROUGHPUT_MBPS = 0.2` is a floor against a bridge that stopped aggregating or fell back to 32 B packets, not a target. ECM's 32 B MPS is the one that halves the ceiling (docs/cdc-ecm-vs-cdc-ncm.md §4.4). |
 | Host `/24` | `192.168.20.1` on `en23` | NCM link tests parse `ifconfig` for the interface holding it. |
 
 ## 5. Two rules that are not style

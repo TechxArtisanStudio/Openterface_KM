@@ -7,11 +7,11 @@ this passing is a BLE-side problem.
 Baselines on the bench, both measured and documented:
 
   * RTT ~2 ms (ICMP);
-  * one direction tops out at ~0.55 MiB/s because the target-side link is USB
-    full speed and the NCM function moves 19 x 64 B per 1 ms frame
-    (docs/ncm-bridge.md, docs/cdc-ecm-vs-cdc-ncm.md §4.4). An echo runs both
-    directions at once, so ~0.3 MB/s of echoed payload is the ceiling, not a
-    bug;
+  * one direction carries ~0.53 MiB/s -- about half of the 19 x 64 B per 1 ms
+    frame bus ceiling (~1.22 MB/s) that a USB full-speed NCM function allows
+    (docs/ncm-bridge.md, docs/cdc-ecm-vs-cdc-ncm.md §4.4), so the bus is not
+    what limits this link. An echo runs both directions at once and lands near
+    0.3 MB/s of echoed payload;
   * 8 MiB end to end takes ~28 s at that rate.
 
 The floors below sit under those numbers: they catch a bridge that stopped
@@ -29,7 +29,9 @@ from benchkit import ECHO_BANNER, pattern
 
 pytestmark = [pytest.mark.ncm]
 
-# Half the one-way ceiling (~0.55 MiB/s): an echo pays both directions.
+# An echo pays both directions, so ~0.3 MB/s is what the bench sustains; the
+# floor sits at two thirds of that, where a link that fell back to 32 B packets
+# would land.
 MIN_THROUGHPUT_MBPS = 0.2
 RTT_LIMIT_MS = 50.0
 
