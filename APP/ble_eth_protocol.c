@@ -2128,6 +2128,56 @@ bool BLE_Eth_PushTargetData(uint8_t conn_id, const uint8_t *data, uint16_t len)
     return true;
 }
 
+/* Send the deferred window update, if one is owed and a full MSS now fits.
+ *
+ * RFC 1122 4.2.3.3: having advertised a window below one MSS, the receiver
+ * owes the sender an update once the window grows by a full MSS again. This
+ * device violated that and the cost was ~5 s per 4 KiB: the sender applied
+ * its own small-window avoidance and waited for a timer instead of sending.
+ *
+ * Two things had to change for this to work, and the second is the one that
+ * matters. Arming used to happen only on a failed PushTargetData, which the
+ * window formula (free * 200, floored at 244) makes impossible by design. And
+ * even when armed, the update was only attempted from BLE_Eth_PumpTick, which
+ * runs from the TX event -- an event that is only scheduled while there are
+ * chunks to send. At the moment the queue drains there is nothing left to
+ * send, so the pass that drains it is also the last pass: the deferred update
+ * would wait for a pump tick that never comes. Hence the call from
+ * BLE_Eth_ConsumeTxChunk below, where the room actually appears.
+ *
+ * Never called from inside txq_lock (send_tcp_frame takes it itself).
+ * Returns nothing: if the TX path is momentarily busy the flag stays armed.
+ */
+static void win_send_pending_update(void)
+{
+    if (g_tcp_win_update_conn < 0 || g_tcp_win_update_conn >= BLE_ETH_MAX_CONNECTIONS) {
+        return;
+    }
+
+    uint8_t conn = (uint8_t)g_tcp_win_update_conn;
+    ble_eth_conn_t *c = &g_connections[conn];
+
+    if (!c->active || c->tcp_state != BLE_ETH_TCP_ESTABLISHED) return;
+
+    uint32_t irq = txq_lock();
+    uint32_t free_bytes = ((uint32_t)(BLE_ETH_TX_QUEUE_DEPTH - BLE_ETH_TX_ACK_RESERVE)
+                           - g_tx_queue.count) * 200U;
+    txq_unlock(irq);
+
+    /* Same 200 B/chunk scale the advert uses, not the 244 B chunk size: the
+     * point of the update is that the *advertised* window reaches one MSS.
+     * Using 244 would fire while the window is still sub-MSS and the sender
+     * would ignore the update, leaving the flag cleared and the flow stuck. */
+    if (free_bytes < BLE_ETH_TCP_MSS) return;
+
+    g_tcp_win_update_conn = -1;
+    if (send_tcp_frame(conn, 0x10, NULL, 0)) {
+        g_dbg_tcp_win_update++;
+    } else {
+        g_tcp_win_update_conn = (int8_t)conn;   /* not queued: retry next time */
+    }
+}
+
 void BLE_Eth_PumpTick(uint32_t now_ms)
 {
     /* Occupancy sample at the top of the pass: how much was waiting when the
@@ -2137,24 +2187,9 @@ void BLE_Eth_PumpTick(uint32_t now_ms)
 
     /* Window update for a throttled download: once a full MSS segment fits
      * the TX queue again, tell the target with a pure ACK. Without this the
-     * target stays silent until its own RTO timer fires (300 ms+ on
-     * Windows), pacing the download direction at retransmission speed. */
-    if (g_tcp_win_update_conn >= 0 && g_tcp_win_update_conn < BLE_ETH_MAX_CONNECTIONS) {
-        uint8_t conn = (uint8_t)g_tcp_win_update_conn;
-        ble_eth_conn_t *c = &g_connections[conn];
-        bool drained = false;
-        uint32_t irq = txq_lock();
-        uint16_t free_chunks = (uint16_t)(BLE_ETH_TX_QUEUE_DEPTH - BLE_ETH_TX_ACK_RESERVE)
-                               - g_tx_queue.count;
-        drained = ((uint32_t)free_chunks * BLE_ETH_TX_CHUNK_SIZE) >= BLE_ETH_TCP_MSS;
-        txq_unlock(irq);
-
-        if (drained && c->active && c->tcp_state == BLE_ETH_TCP_ESTABLISHED) {
-            g_tcp_win_update_conn = -1;
-            send_tcp_frame(conn, 0x10, NULL, 0);
-            g_dbg_tcp_win_update++;
-        }
-    }
+     * target stays silent until its own RTO/persist timer fires, pacing the
+     * download direction at retransmission speed. */
+    win_send_pending_update();
 
     if (!g_ack_hold_active) return;
 
@@ -2277,7 +2312,15 @@ void BLE_Eth_ConsumeTxChunk(uint16_t len)
         g_tx_head_partial = false;
     }
 
+    bool drained = (g_tx_queue.count == 0);
     txq_unlock(irq);
+
+    /* The pass that empties the queue is also the last pass that will run
+     * until something new is queued (the TX event is only scheduled while
+     * chunks are pending), so an owed window update has to leave now -- a
+     * later pump tick is not guaranteed to happen. If more chunks are still
+     * queued the pump will get its chance; no need to look here. */
+    if (drained) win_send_pending_update();
 }
 
 /* ======================== ECM TCP frame generation ======================= */
@@ -2414,6 +2457,18 @@ static uint8_t send_tcp_frame(uint8_t conn_id, uint16_t tcp_flags,
         uint16_t win = (uint16_t)(free_chunks * 200U);
         if (win < BLE_ETH_TX_CHUNK_SIZE) win = BLE_ETH_TX_CHUNK_SIZE;
         ecm_put_be16(&buf[off + 14], win); /* window */
+
+        /* Owe the sender an update: we are about to leave a sub-MSS window on
+         * the wire, and RFC 1122 4.2.3.3 says a receiver must send a new one
+         * once a full MSS fits again. Arming here rather than only on a failed
+         * push is essential -- the window is sized so a push never fails, so
+         * the failure path alone never arms anything (updates stayed at 0 for
+         * every transfer measured). win_send_pending_update() clears the flag
+         * and sends. */
+        if (win < BLE_ETH_TCP_MSS && c->tcp_state == BLE_ETH_TCP_ESTABLISHED) {
+            g_tcp_win_update_conn = (int8_t)conn_id;
+        }
+
         wins_note_advert(win, free_chunks, (uint8_t)tcp_flags, payload_len);
     }
     ecm_put_be16(&buf[off + 16], 0);      /* checksum placeholder */
