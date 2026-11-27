@@ -1,4 +1,4 @@
-# BLE TX timing counters (0x33/0x16, 0x33/0x17, 0x33/0x18) and TCP window (0x33/0x19)
+# BLE TX timing (0x33/0x16, 0x33/0x17, 0x33/0x18), TCP window (0x33/0x19) and upload (0x33/0x1A)
 
 Status: diagnostic instrumentation, bench builds
 Applies to: `APP/ble_eth_protocol.c`, `APP/peripheral.c`, `APP/usbd_compostie_km.c`
@@ -13,7 +13,9 @@ exposes the result through the existing CH9329 diagnostics dispatcher.
 
 `0x16`/`0x17` cover the tunnel's own queue. `0x19` covers the other half of the
 story: the TCP receive window the device advertises to the target, which is
-derived from the same queue and is what actually paces the sender.
+derived from the same queue and is what actually paces the sender. `0x1A` covers
+the opposite direction, where a segment that finds the USB endpoint busy used to
+be dropped without the peer ever noticing.
 
 Answer, as of the 2026-11-27 measurement: **the window**. Neither the queue
 (`push_fail` 0, `residence` max 412 ms) nor the pump (4 KiB runs at 6.84 KiB/s)
@@ -98,15 +100,17 @@ the moment of the reset are excluded from residence (their slot is marked
 ### `0x33/0x19` — TCP window, 32 bytes, every field little-endian
 
 Every segment the device sends to the target carries a receive window
-(`win_for_free_chunks()`: 1460 B per 7 free chunks, 235 B per leftover chunk).
-That window is the pacing valve for the download direction: when a burst fills
-the queue the window collapses and the target may keep only one small segment
-in flight until the next ACK or window update refreshes it.
+(`win_for_free_chunks()`: one segment's worth of chunks per segment, 235 B per
+leftover chunk, where "one segment" is the MSS the target advertised in its
+SYN-ACK — 2 920 B from 14 free chunks for a 1460-byte peer, 2 614 B for a
+536-byte one). That window is the pacing valve for the download direction: when
+a burst fills the queue the window collapses and the target may keep only one
+small segment in flight until the next ACK or window update refreshes it.
 
 | Off | Size | Field | Meaning |
 |---|---|---|---|
 | 0 | 1 | version | 1 |
-| 1 | 1 | flags | b0 throttled right now (win < MSS), b1 update armed, b2 have_sample |
+| 1 | 1 | flags | b0 throttled right now (win < one segment), b1 update armed, b2 have_sample |
 | 2 | 1 | upd_conn | `g_tcp_win_update_conn`, `0xFF` = none armed |
 | 3 | 1 | free_now | free TX chunks at the last advert |
 | 4 | 2 | win_now | window on the last segment sent |
@@ -114,13 +118,13 @@ in flight until the next ACK or window update refreshes it.
 | 8 | 2 | win_max | largest |
 | 10 | 2 | adverts | segments sent to the target (each carries a window) |
 | 12 | 2 | pure_acks | of those, ACK-only: the window refresh rate the target sees |
-| 14 | 2 | lt_mss | adverts below one MSS (1460 B) |
+| 14 | 2 | lt_mss | adverts below one segment (the peer's MSS, not the device's 1460) |
 | 16 | 2 | floor_hits | adverts left with no free chunk at all, i.e. a zero window |
 | 18 | 2 | updates | pure-ACK window updates sent by the pump |
-| 20 | 2 | thr_max_ms | longest continuous span with win < MSS |
+| 20 | 2 | thr_max_ms | longest continuous span with win < one segment |
 | 22 | 1 | free_min | fewest free chunks seen at an advert |
 | 23 | 1 | — | reserved |
-| 24 | 4 | thr_sum_ms | total time spent with win < MSS |
+| 24 | 4 | thr_sum_ms | total time spent with win < one segment |
 | 28 | 4 | win_sum | sum of advertised windows (average = `win_sum / adverts`) |
 
 Timing notes: throttle spans are timed in TMOS ticks and converted to ms only
@@ -135,8 +139,38 @@ Reading it:
 | `lt_mss` high, `thr_sum_ms` ≈ the whole transfer | the window is the limiter for the whole run |
 | `floor_hits` > 0 | the queue filled to zero free chunks (a zero window was advertised) |
 | `updates` ≈ 0 while `lt_mss` > 0 | the flow reopens only through the target's own ACK/RTO cadence, not through the pump |
-| `win_max` ≈ 2920 (2 × MSS) | the queue is normally empty; only bursts depress the window |
+| `win_max` ≈ 2 920 (2 × MSS at 1460) | the queue is normally empty; only bursts depress the window |
+| `win_max` ≈ 2 614 at a 536-byte peer | the same, priced at the peer's MSS — not a regression |
 | `adverts` ≫ `pure_acks` | most segments carry data; the window is refreshed by them |
+
+### `0x33/0x1A` — upload direction, 6 bytes, every field little-endian
+
+The mirror image: `0x11` payload → Ethernet/IPv4/TCP → NCM is segmented at the
+peer's MSS, and each segment has to be handed to an endpoint that is often still
+busy with the previous one.
+
+| Off | Size | Field | Meaning |
+|---|---|---|---|
+| 0 | 1 | version | 1 |
+| 1 | 1 | — | reserved |
+| 2 | 2 | retry | segments whose first hand-off was refused because EP7 was busy |
+| 4 | 2 | drop | segments abandoned after the retries ran out (**must be 0**) |
+
+`retry` is normal: 4–18 per 16 KiB round trip on the bench, because a burst
+outruns the two-slot NCM ring by design. `drop` is the one to watch — a dropped
+segment advances no sequence number, so the peer sees a contiguous stream of
+the bytes that did make it and never asks for the rest. That failure mode is
+silent at the TCP layer and shows up only as a truncated transfer, which is why
+the counter exists.
+
+Why a separate sub-command: `0x11` builds 61 B and `CH9329_SendResponse()`
+clamps a reply at 58 B (64 − 6 header/checksum), so appending these fields there
+would have made them unreadable rather than merely crowded.
+
+`0x33/0x12` also grew: two slots × **16 B** (was 14 × 2 = 28 B), with the MSS in
+force for that connection at `[14]` as a `u16` — 536 means "no MSS option seen,
+RFC 1122 default", 1460 the shipping case. `tests/test_tunnel_full.py` decodes
+the new stride.
 
 ## Reading it
 
@@ -181,6 +215,8 @@ python3 tools/ble_tx_timing.py --device KeyMod --reset --watch
 python3 tools/ble_tx_timing.py --device KeyMod --watch --hist
 python3 tools/ble_tx_timing.py --device KeyMod --watch --win     # + 0x19 per sample
 python3 tools/ble_tx_timing.py --device KeyMod --win             # one window snapshot
+python3 tools/ble_tx_timing.py --device KeyMod --uplink          # one 0x1A sample
+python3 tools/ble_tx_timing.py --device KeyMod --watch --uplink  # + 0x1A deltas
 python3 tools/ble_tx_timing.py --device KeyMod --watch --json > run.jsonl
 ```
 
@@ -371,3 +407,7 @@ The image that carries the MSS option and the segment-aware window
 (`02 04 05 B4` in the SYN) links at 231 960 B of text and 60 864 B of
 `.data + .bss` with the instrumentation still in, i.e. the same order as the
 figures above.
+
+`0x1A` is not part of that recipe: it costs two `uint16_t` in `.bss` and six
+bytes of builder, and `drop` is the only counter that reports actual data loss,
+so it is worth keeping even after the timing instrumentation is retired.

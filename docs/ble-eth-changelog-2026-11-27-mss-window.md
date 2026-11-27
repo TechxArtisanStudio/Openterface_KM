@@ -127,6 +127,12 @@ granularity and then charging 235 B per leftover chunk yields **exactly the
 largest byte count whose worst-case segmentation fits the queue** — the segment
 boundary included, which a flat bytes-per-chunk rate cannot express.
 
+> `0095ab7` (same day) turned the hard-coded 1460 in this function into a
+> `seg_size` parameter, fed from the MSS the target advertised in its SYN-ACK.
+> The table below is what it produces for a 1460-byte peer, i.e. still the
+> shipping case; for a 536-byte peer it advertises 2 614 B from the same 14
+> chunks. See [`ble-eth-changelog-2026-11-27-uplink-mss.md`](ble-eth-changelog-2026-11-27-uplink-mss.md).
+
 | free chunks | advertised window | worst case queued |
 |---|---|---|
 | 14 | 2 920 B (2 × MSS) | 7 + 7 = 14 chunks |
@@ -227,7 +233,7 @@ still cheaper than the 13 extra data notifications it replaced.
 | Target OS | Any stack that honours an MSS option; Windows, Linux and macOS all do. Only the SYN carries it, as RFC 879 requires. |
 | Fragmentation limit | A 1460 B segment is 7 fragments; `PushTargetData` already bounded at 7, now expressed as `BLE_ETH_TX_FRAGS_PER_MSS`. No change in the ceiling. |
 | Zero window | Now reachable. Recovery depends on the drain hook; if that regresses, a transfer stalls until the target's persist timer instead of failing loudly. `0x19` `updates` and `thr_max_ms` are the counters to watch. |
-| MSS is fixed in both directions | The device advertises 1460 unconditionally and — unchanged by this commit — does not adopt the target's MSS from its SYN: the upload path (`0x11` → `0x18`) still segments at a flat 1460. Fine on a 1500 B point-to-point link; the mirror image of this bug would matter on a target that advertises less (see §10). |
+| MSS in both directions | This commit made the device *advertise* 1460; the upload direction (which segments `0x11` payload into `0x18` frames) was still flat 1460 here. **Fixed the same day** in [`ble-eth-changelog-2026-11-27-uplink-mss.md`](ble-eth-changelog-2026-11-27-uplink-mss.md): the SYN-ACK's MSS is parsed into `ble_eth_conn_t.remote_mss` and both the upload segmentation and this window formula use it. |
 | Memory | text 231 960 B, data 1 340 B, bss 60 864 B. The instrumentation is still linked (~1.8 KB of flash); the removal recipe is at the end of `ble-tx-timing-stats.md`. |
 
 ---
@@ -264,12 +270,11 @@ SYN without options. The device still works in that configuration — it measure
 - **Queue depth against segment size.** 16 slots hold exactly two 1460 B
   segments, which is what drives the ~1 update per segment. A deeper data queue
   (or 8-chunk segments) would trade RAM for fewer control frames.
-- **Fix the upload direction the same way.** `0x11` payload is segmented at a
-  flat 1460 (`ble_eth_protocol.c`, the `seg_len > BLE_ETH_TCP_MSS` clamp) without
-  reading the MSS the target advertised in its SYN-ACK. It is the mirror image of
-  this bug: harmless while every peer advertises 1460, a 1460/536 mismatch the
-  moment one does not. Parsing the option (or defaulting to 536 until it is
-  seen) is a small change with the same rounding care as §5.
+- **Fix the upload direction the same way.** `0x11` payload was segmented at a flat 1460
+  (`ble_eth_protocol.c`, the `seg_len > BLE_ETH_TCP_MSS` clamp) without reading the MSS the target
+  advertised in its SYN-ACK — the mirror image of this bug. **Done in `0095ab7`**, which also found
+  that honouring the smaller MSS exposed a silent segment drop on the NCM ring; see
+  [`ble-eth-changelog-2026-11-27-uplink-mss.md`](ble-eth-changelog-2026-11-27-uplink-mss.md).
 - **Instrumentation retirement.** `0x16`/`0x17`/`0x19` cost +1 784 B flash; the
   removal recipe is at the end of `ble-tx-timing-stats.md` once the download
   path has been stable for a while.
