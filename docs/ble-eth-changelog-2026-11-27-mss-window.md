@@ -111,6 +111,11 @@ Notes on the implementation:
 
 ## 5. Change 2 — the window is charged per segment
 
+> The tables in this section are kept as the record of why the shape changed. The maintained
+> lookup tables — every free-chunk count, at 1 460 / 536 / 512-byte segments, plus the
+> sensitivity of a promised window to the peer's real segment size — live in
+> [`ble-eth-receive-window.md`](ble-eth-receive-window.md).
+
 ```c
 static uint16_t win_for_free_chunks(uint16_t free_chunks)
 {

@@ -103,7 +103,8 @@ Every segment the device sends to the target carries a receive window
 (`win_for_free_chunks()`: one segment's worth of chunks per segment, 235 B per
 leftover chunk, where "one segment" is the MSS the target advertised in its
 SYN-ACK — 2 920 B from 14 free chunks for a 1460-byte peer, 2 614 B for a
-536-byte one). That window is the pacing valve for the download direction: when
+536-byte one — the full mapping is in [`ble-eth-receive-window.md`](ble-eth-receive-window.md)).
+That window is the pacing valve for the download direction: when
 a burst fills the queue the window collapses and the target may keep only one
 small segment in flight until the next ACK or window update refreshes it.
 

@@ -167,6 +167,9 @@ therefore advertises room the queue does not have:
 The `1 608` and `1 542` rows are the two the bench actually produced (`0x19` `win_min`/`win_now`),
 so the formula and the wire agree in the middle of the range too, not only at the endpoints.
 
+The full lookup table (all 15 free-chunk counts, at 1 460 / 536 / 512-byte segments, with the
+fragment cost of each) is maintained in [`ble-eth-receive-window.md`](ble-eth-receive-window.md).
+
 `seg_size_for()` returns our own 1460 while the handshake is still in progress — the SYN is built
 before any SYN-ACK has been seen — and the peer's MSS only once the connection is established. The
 SYN still advertises 2 920 B, which is harmless: a conforming sender computes its segment size from

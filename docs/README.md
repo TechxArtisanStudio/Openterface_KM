@@ -20,6 +20,7 @@ Start with the document that matches your job, not with the folder listing.
 | check whether the dongle works on another OS, or whether a value is OS-bound | [cross-os-portability.md](cross-os-portability.md) |
 | touch the CH9329 / HID path | [ch9329-communication-protocol.md](ch9329-communication-protocol.md) |
 | work on BLE (tunnel, pairing, OTA) | [ble-eth-protocol.md](ble-eth-protocol.md), [ble-pairing-design.md](ble-pairing-design.md) |
+| understand or debug the TCP receive window (throughput, `0x16 push_fail`, `0x19`) | [ble-eth-receive-window.md](ble-eth-receive-window.md), then [ble-tx-timing-stats.md](ble-tx-timing-stats.md) |
 | know whether a fix is already in the tree | §4, *Fix records* |
 
 Two documents are **canonical** and supersede a pile of older notes:
@@ -109,6 +110,7 @@ for the WCH MounRiver Studio flow.
 | Document | Status | Covers |
 |---|---|---|
 | [ble-eth-protocol.md](ble-eth-protocol.md) | Reference | BLE-to-Ethernet tunnel protocol |
+| [ble-eth-receive-window.md](ble-eth-receive-window.md) | Reference | receive-window pricing tables (free chunks → advertised bytes, per segment size) |
 | [ble-eth-ssh-usage.md](ble-eth-ssh-usage.md) | Guide | running SSH over the tunnel |
 | [ble-eth-tunnel-examples.md](ble-eth-tunnel-examples.md) | Guide | worked tunnel examples |
 | [ble-eth-transport-plan.md](ble-eth-transport-plan.md) | Plan | transport improvements |
