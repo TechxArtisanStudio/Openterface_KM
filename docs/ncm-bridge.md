@@ -16,9 +16,11 @@ The bench board is a KeyMod Plus beta dev kit. Build exactly this, or the
 measurements are not comparable:
 
 ```sh
-./build.sh --compiler ~/tools/wch-wrappers keymod-plus-beta \
-  --make-arg USB_WORK_MODE=hid_ncm_bridge
+./build.sh --compiler ~/tools/wch-wrappers keymod-plus-beta
 ```
+
+CDC-NCM is the KeyMod default since 2026-11-28, so no mode flag is needed; `--ecm` selects the
+CDC-ECM composition instead.
 
 Two flags are load-bearing:
 
@@ -30,8 +32,9 @@ Two flags are load-bearing:
 - `USB_WORK_MODE_RUNTIME_PROFILES=0`. Leaving it at 1 compiles every bridge's
   descriptors into the image and overflows RAM at link time (`.bss` reaches
   `0x2001394F` against a `0x2000F800` stack). `build.sh` now forces it to 0 for
-  any NCM work mode, the same value `build.yml` passes, and prints a note when
-  it does; pass `--make-arg USB_WORK_MODE_RUNTIME_PROFILES=1` to opt out.
+  any bridge work mode — NCM and ECM both — the same value `build.yml` passes,
+  and prints a note when it does; pass
+  `--make-arg USB_WORK_MODE_RUNTIME_PROFILES=1` to opt out.
 
 With both, the image is 231 324 B of flash and `.bss` ends at `0x2000EA58`, leaving a 3 496 B
 malloc arena below the stack at `0x2000F800`. Read those numbers off

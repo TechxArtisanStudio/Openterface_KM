@@ -104,7 +104,7 @@ def layer_of(entry: dict) -> str:
     # Grouped by what the test needs, not by which file it sits in: the DHCP
     # lease-parser checks live with the NCM link tests but are `formula`-marked
     # and run without hardware.
-    if "window_tables" in name or "lease_parser" in name:
+    if "window_tables" in name or "lease_parser" in name or "build_config" in name:
         return "formula"
     if "ncm" in name:
         return "ncm"

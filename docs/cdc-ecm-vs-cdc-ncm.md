@@ -231,7 +231,11 @@ a prerequisite, not an optimisation.
    target with zero installation, and it is twice as fast on the same hardware.
 2. **Mode 7 stays as the compatibility build** for macOS and Linux hosts, where
    ECM is native and the 32-byte ceiling is acceptable for console traffic. It
-   needs no maintenance beyond keeping its descriptor in sync.
+   needs no maintenance beyond keeping its descriptor in sync. Since 2026-11-28
+   that build is a flag, not an edit: `./build.sh keymod-plus-beta` produces mode
+   8, `./build.sh --ecm keymod-plus-beta` produces mode 7 and writes
+   `...-keymod-plus-beta-ecm.bin`. `USB_TRANSPORT` in `build/makefile` is what
+   both read, so the local and CI images cannot diverge again.
 3. **Do not implement runtime switching unless a product requirement forces it.**
    If it is forced, the minimum work is: (a) union the two bridges' buffers,
    (b) let a runtime build honour `stored != compiled`, (c) add the host NCM

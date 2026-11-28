@@ -24,6 +24,23 @@ RM := rm -rf
 # Everything here is ?=, so a command-line override still wins:
 #   make PRODUCT=kvmgo ENABLE_BLE=1
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# USB transport for the KeyMod family (BOARD_VERSION=3 only).
+#   ncm (default) — mode 8: the host sees a CDC-NCM NIC, which Windows binds
+#                   with its in-box UsbNcm.sys. Mode 8 compiles no CDC-ACM
+#                   interface, so there is no host COM port.
+#   ecm           — mode 7/4: the host sees a CDC-ECM NIC and keeps the
+#                   CDC-ACM port (mode 7). Windows needs a driver for it.
+# kvmgo and minikvm are deliberately not affected: their ECM compositions are
+# what ships, and silently dropping the COM port of a released product to make
+# a local build look like the bench image is how entry points drift apart.
+# A command-line override still wins: make USB_TRANSPORT=ecm PRODUCT=keymod-plus
+# ---------------------------------------------------------------------------
+USB_TRANSPORT ?= ncm
+ifneq ($(filter $(USB_TRANSPORT),ncm ecm),$(USB_TRANSPORT))
+$(error USB_TRANSPORT must be ncm or ecm, got '$(USB_TRANSPORT)')
+endif
+
 PRODUCT ?=
 
 ifeq ($(PRODUCT),kvmgo)
@@ -41,19 +58,19 @@ BOARD_VERSION ?= 3
 ENABLE_BLE ?= 1
 USE_LTO ?= 1
 ENABLE_OSCILLATOR ?= 1
-USB_WORK_MODE ?= hid_acm_ecm_bridge
+USB_WORK_MODE ?= $(if $(filter ecm,$(USB_TRANSPORT)),hid_acm_ecm_bridge,hid_ncm_bridge)
 else ifeq ($(PRODUCT),keymod-mini)
 BOARD_VERSION ?= 3
 ENABLE_BLE ?= 1
 USE_LTO ?= 1
 ENABLE_OSCILLATOR ?= 0
-USB_WORK_MODE ?= hid_ecm_bridge
+USB_WORK_MODE ?= $(if $(filter ecm,$(USB_TRANSPORT)),hid_ecm_bridge,hid_ncm_bridge)
 else ifeq ($(PRODUCT),keymod-plus-beta)
 BOARD_VERSION ?= 3
 ENABLE_BLE ?= 1
 USE_LTO ?= 1
 ENABLE_OSCILLATOR ?= 0
-USB_WORK_MODE ?= hid_acm_ecm_bridge
+USB_WORK_MODE ?= $(if $(filter ecm,$(USB_TRANSPORT)),hid_acm_ecm_bridge,hid_ncm_bridge)
 else ifneq ($(PRODUCT),)
 $(error Unknown PRODUCT '$(PRODUCT)' — use kvmgo, minikvm, keymod-plus, keymod-plus-beta or keymod-mini)
 else
@@ -93,11 +110,11 @@ endif
 #   hid_acm             = target HID, host CDC ACM
 #   hid_uac_acm         = + UAC
 #   hid_acm_bridge      = target CDC ACM scaffold + host CDC ACM
-#   hid_ecm_bridge      = CDC ECM toward host and target, no CDC ACM  (keymod-mini)
+#   hid_ecm_bridge      = CDC ECM toward host and target, no CDC ACM  (keymod-mini, ECM)
 #   hid_uac_ecm         = ECM + UAC; no shipping product uses it
 #   hid_acm_ecm         = CDC ACM + CDC ECM                                   (minikvm)
-#   hid_acm_ecm_bridge  = CDC ACM + CDC ECM + target-side ECM bridge         (kvmgo, keymod-plus)
-#   hid_ncm_bridge      = CDC NCM toward host, target-side NCM bridge         (keymod-plus)
+#   hid_acm_ecm_bridge  = CDC ACM + CDC ECM + target-side ECM bridge         (kvmgo, keymod-plus ECM)
+#   hid_ncm_bridge      = CDC NCM toward host, target-side NCM bridge        (KeyMod default)
 USB_WORK_MODE ?= $(if $(filter 0,$(ENABLE_UAC)),hid_acm,hid_uac_acm)
 
 ifeq ($(USB_WORK_MODE),hid_acm)
@@ -212,7 +229,7 @@ all:
 # Print the flags a product resolves to. Entry points echo this instead of
 # restating the table, which is how build.sh and CI drifted from each other.
 show-config:
-	@echo "PRODUCT=$(PRODUCT) BOARD_VERSION=$(BOARD_VERSION) USB_WORK_MODE=$(USB_WORK_MODE) (mode $(USB_WORK_MODE_ID)) ENABLE_BLE=$(ENABLE_BLE) ENABLE_OSCILLATOR=$(ENABLE_OSCILLATOR) USE_LTO=$(USE_LTO) BLE_NAME=$(BLE_NAME) ENABLE_STYLUS=$(ENABLE_STYLUS)"
+	@echo "PRODUCT=$(PRODUCT) BOARD_VERSION=$(BOARD_VERSION) USB_WORK_MODE=$(USB_WORK_MODE) (mode $(USB_WORK_MODE_ID)) USB_TRANSPORT=$(USB_TRANSPORT) ENABLE_BLE=$(ENABLE_BLE) ENABLE_OSCILLATOR=$(ENABLE_OSCILLATOR) USE_LTO=$(USE_LTO) BLE_NAME=$(BLE_NAME) ENABLE_STYLUS=$(ENABLE_STYLUS)"
 
 # Board targets: convenience wrappers over the product table above, for the
 # MounRiver IDE and manual builds. They run cp/objcopy locally, so the CI

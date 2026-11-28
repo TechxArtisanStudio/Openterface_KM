@@ -45,6 +45,14 @@ show_help() {
     echo "  keymod-mini        KeyMod Mini (BOARD_VERSION=3, internal RC oscillator, BLE, no serial)"
     echo "  all                Build all versions"
     echo ""
+    echo "KeyMod USB transport (keymod-plus, keymod-plus-beta, keymod-mini):"
+    echo "  (default)          CDC-NCM, mode 8: Windows binds UsbNcm.sys in-box,"
+    echo "                     ~1.22 MB/s bus ceiling. No CDC-ACM port is compiled,"
+    echo "                     so keymod-plus loses its host COM port."
+    echo "  --ecm              CDC-ECM, mode 7/4: keeps the COM port, but Windows"
+    echo "                     needs a driver; ~0.61 MB/s bus ceiling."
+    echo "  --ncm              CDC-NCM, stated explicitly (same as the default)."
+    echo ""
     echo "Options:"
     echo "  --no-ble           Disable Bluetooth (saves ~14KB RAM)"
     echo "  --make-arg VAR=V   Override one build/makefile flag for this run"
@@ -55,10 +63,14 @@ show_help() {
     echo ""
     echo "Examples:"
     echo "  ./build.sh kvmgo                    # Build KVMGo firmware"
-    echo "  ./build.sh keymod-plus              # Build KeyMod Plus firmware"
+    echo "  ./build.sh keymod-plus              # KeyMod Plus, CDC-NCM (default)"
+    echo "  ./build.sh --ecm keymod-plus        # KeyMod Plus, CDC-ECM"
     echo "  ./build.sh --no-ble kvmgo           # Build KVMGo firmware without Bluetooth"
     echo "  ./build.sh all                      # Build all versions"
     echo "  ./build.sh --compiler /opt/risc-none-embed-gcc-8.2.0-3.1.1/bin kvmgo"
+    echo ""
+    echo "Output files: <product> keeps the bare name (the default transport); the"
+    echo "ECM KeyMod image is written as <product>-ecm so both can coexist."
     echo ""
     echo "Output directory: ${OUTPUT_DIR}/"
 }
@@ -102,6 +114,14 @@ create_output_dir() {
     mkdir -p "${OUTPUT_DIR}"
 }
 
+# Is this one of the KeyMod boards whose bridge has both transports?
+is_keymod() {
+    case "$1" in
+        keymod-plus|keymod-plus-beta|keymod-mini) return 0 ;;
+    esac
+    return 1
+}
+
 # Build firmware
 build_firmware() {
     local target=$1
@@ -118,25 +138,39 @@ build_firmware() {
     # PRODUCT is the single flag table (build/makefile). Extra make arguments
     # from the command line, e.g. --no-ble, override it.
     local make_args="PRODUCT=${target} ${EXTRA_MAKE_ARGS}"
+    local config effective_mode
 
-    # Mode 8 (hid_ncm_bridge) compiles every bridge descriptor into the image
-    # when USB_WORK_MODE_RUNTIME_PROFILES is on, and on BOARD_VERSION=3 that
+    config=$(make --no-print-directory ${make_args} show-config)
+    effective_mode=$(printf '%s\n' "${config}" \
+        | sed -n 's/.*USB_WORK_MODE=\([a-z0-9_]*\).*/\1/p')
+
+    # A bridge mode compiles every bridge descriptor into the image when
+    # USB_WORK_MODE_RUNTIME_PROFILES is on, and on BOARD_VERSION=3 that
     # overflows RAM (bss runs into the stack). CI has pinned the flag to 0 since
-    # the mode-8 work; do the same here unless the caller asked for something
-    # else, so a local build matches the artifact that gets flashed.
+    # the mode-8 work; do the same here for any bridge mode — ECM overflows just
+    # as mode 8 did — unless the caller asked for something else, so a local
+    # build matches the artifact that gets flashed.
     if [[ " ${EXTRA_MAKE_ARGS} " != *" USB_WORK_MODE_RUNTIME_PROFILES="* ]]; then
-        local effective_mode
-        effective_mode=$(make --no-print-directory ${make_args} show-config 2>/dev/null \
-            | sed -n 's/.*USB_WORK_MODE=\([a-z0-9_]*\).*/\1/p')
         case "${effective_mode}" in
-            *ncm*)
+            *_bridge)
                 make_args="${make_args} USB_WORK_MODE_RUNTIME_PROFILES=0"
-                echo -e "${YELLOW}ℹ NCM mode: USB_WORK_MODE_RUNTIME_PROFILES=0 (matches CI; runtime profiles overflow RAM)${NC}"
+                config=$(make --no-print-directory ${make_args} show-config)
+                echo -e "${YELLOW}ℹ Bridge mode: USB_WORK_MODE_RUNTIME_PROFILES=0 (matches CI; runtime profiles overflow RAM)${NC}"
                 ;;
         esac
     fi
 
-    echo "  $(make --no-print-directory ${make_args} show-config)"
+    echo "  ${config}"
+
+    # Mode 8 carries no CDC-ACM interface, so a KeyMod Plus image built for NCM
+    # enumerates without the host COM port that tools/kvmgo_tool.py and
+    # verify_firmware.py open. Say so here: it is a deliberate trade, not a bug
+    # discovered after flashing.
+    case "${target}:${effective_mode}" in
+        keymod-plus:hid_ncm_bridge|keymod-plus-beta:hid_ncm_bridge)
+            echo -e "${YELLOW}ℹ NCM: no CDC-ACM in mode 8 — the host COM port is absent; use --ecm to keep it${NC}"
+            ;;
+    esac
 
     # Compile
     echo -e "${YELLOW}Compiling...${NC}"
@@ -151,8 +185,18 @@ build_firmware() {
     # Get firmware size
     local size_info=$(riscv-none-embed-size --format=berkeley openterface-km-firmware.elf)
 
-    # Copy to output directory
-    local output_name="openterface-km-firmware-${target}"
+    # Copy to output directory. The KeyMod bridge has two transports on this
+    # branch, and one file name would make the second build overwrite the
+    # first — yet tools/flash.sh resolves "<product>.bin", so the default
+    # transport has to keep the bare name. ECM is the non-default one, so it
+    # carries a -ecm suffix and both images can sit side by side.
+    local suffix=""
+    if is_keymod "${target}"; then
+        case "${effective_mode}" in
+            hid_acm_ecm_bridge|hid_ecm_bridge) suffix="-ecm" ;;
+        esac
+    fi
+    local output_name="openterface-km-firmware-${target}${suffix}"
     cp "openterface-km-firmware.hex" "${OUTPUT_DIR}/${output_name}.hex"
     cp "openterface-km-firmware.bin" "${OUTPUT_DIR}/${output_name}.bin"
     cp "openterface-km-firmware.elf" "${OUTPUT_DIR}/${output_name}.elf"
@@ -170,11 +214,16 @@ build_firmware() {
 
 # Parse arguments
 TARGET=""
+TRANSPORT=""
 while [[ $# -gt 0 ]]; do
     case $1 in
         --help|-h)
             show_help
             exit 0
+            ;;
+        --ecm|--ncm)
+            TRANSPORT="${1#--}"
+            shift
             ;;
         --no-ble)
             EXTRA_MAKE_ARGS="${EXTRA_MAKE_ARGS} ENABLE_BLE=0"
@@ -208,6 +257,24 @@ if [ -z "${TARGET}" ]; then
     echo ""
     show_help
     exit 1
+fi
+
+# The transport switch only reaches the KeyMod PRODUCT entries. kvmgo and
+# minikvm have a single ECM composition — honouring --ncm for them would drop
+# the COM port of a released product from a build flag, so refuse instead of
+# pretending it worked.
+if [ -n "${TRANSPORT}" ]; then
+    case ${TARGET} in
+        kvmgo|minikvm)
+            echo -e "${RED}Error: --${TRANSPORT} does not apply to ${TARGET}${NC}"
+            echo "  ${TARGET} has one shipping composition (CDC-ECM). For the bench"
+            echo "  mode-8 image build it explicitly:"
+            echo "    ./build.sh --make-arg USB_WORK_MODE=hid_ncm_bridge ${TARGET}"
+            exit 1
+            ;;
+    esac
+    EXTRA_MAKE_ARGS="${EXTRA_MAKE_ARGS} USB_TRANSPORT=${TRANSPORT}"
+    echo -e "${BLUE}KeyMod USB transport: ${TRANSPORT}${NC}"
 fi
 
 # Start build

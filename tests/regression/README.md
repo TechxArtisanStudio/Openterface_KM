@@ -36,6 +36,7 @@ fine too:
 |---|---|---|---|
 | `formula` | `test_window_tables.py` | 11 | `docs/ble-eth-receive-window.md` Tables A/B/C and `win_for_free_chunks()` agree at every free-chunk count and every segment size the bench has produced. No board, no ssh — runs in CI. |
 | `formula` | `test_ncm_link.py` (tail) | 2 | the DHCP lease parser: an option that *is* present is seen, one that is absent reads as absent. Keeps the "no gateway" assertion below from passing vacuously. |
+| `formula` | `test_build_config.py` | 11 | the product table resolves the way the promise says: KeyMod defaults to CDC-NCM (mode 8), `USB_TRANSPORT=ecm` selects mode 7/4, kvmgo and minikvm ignore the switch, a typo is a hard error, and `build.sh` refuses the flag on shipping products. Static — `make show-config`, no compiler. |
 | `ble` A | `test_bleeth_link.py` | 5 | Control channel answers (`0x01 → 0x81`, checksum), `get_info()` round trip, no stale slots, three connect/disconnect cycles, and an unanswered CONNECT frees its slot. |
 | `ble` D | `test_bleeth_tunnel.py` | 10 | Byte-exact echo at 1 / 235 / 236 / 1 023 / 1 476 / 4 096 B, repeated tunnels, slot released on close, write-after-close does not wedge, 16 KiB round trip. |
 | `ble` E | `test_bleeth_mss_window.py` | 8 | The invariants that would have caught both fixes: snapshot MSS is the peer's, `win_max` prices the whole queue at *that* MSS, `(free_now, win_now)` re-derives from the formula, `push_fail`/`drop` stay 0, and a 3 × MSS send is not truncated. |
@@ -130,6 +131,9 @@ total 51  passed 50  skipped 1  failed 0  (153.5 s)
 report: tests/logs/regression-20261127-190151.md
         tests/logs/regression-20261127-190151.json
 ```
+
+Recorded 2026-11-27, before `test_build_config.py` existed; `ble` and `ncm` runs
+pull the `formula` tests in too, so their counts grow when that file does.
 
 `regression-<stamp>.md` is the one to read, attach to a ticket, or paste into a
 review:

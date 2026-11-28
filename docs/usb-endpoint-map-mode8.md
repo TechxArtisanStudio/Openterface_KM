@@ -367,6 +367,11 @@ riscv-none-embed-objcopy -O binary openterface-km-firmware.elf /tmp/km.bin
 Runtime profiles off is deliberate: it drops the ACM/ECM/UAC blocks from the
 image and leaves only the mode 8 descriptor paths.
 
+`build.sh` does both of those by itself — `./build.sh keymod-plus` is already mode 8 with
+`USB_WORK_MODE_RUNTIME_PROFILES=0` since CDC-NCM became the KeyMod default (2026-11-28), and
+`--ecm` builds the other transport. The raw `make` above stays spelled out so it works without
+the script.
+
 Flash with the device in ISP mode (USB ID `4348:55e0`):
 
 ```bash

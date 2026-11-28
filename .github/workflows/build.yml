@@ -44,9 +44,11 @@ env:
   # (ENDP3_NCM_RXADDR is guarded by USB_WORK_MODE_BRIDGE_NCM) and overflows the
   # 64 KB RAM at link time. Runtime USB switching is validated on hardware.
   PROFILES_OVERRIDE: ' USB_WORK_MODE_RUNTIME_PROFILES=0'
-  # The BLE-Eth tunnel on this branch runs over the CDC-NCM bridge (mode 8);
-  # build KeyMod Plus with the same flags used for on-device validation.
-  KEYMOD_PLUS_MODE: ' USB_WORK_MODE=hid_ncm_bridge'
+  # The BLE-Eth tunnel on this branch runs over the CDC-NCM bridge (mode 8),
+  # and since the KeyMod family defaults to USB_TRANSPORT=ncm in build/makefile,
+  # PRODUCT=keymod-plus already resolves to that mode. No mode override here:
+  # the table is the single place that decides it (an explicit
+  # USB_TRANSPORT=ecm build is done by hand on the bench).
   # The shipping KVMGo image is mode 7 (hid_acm_ecm_bridge), but the BLE-Eth
   # tunnel is validated on hardware running mode 8 on board version 1. That
   # combination is compiled only by this extra step — without it, mode 8 board-1
@@ -193,7 +195,7 @@ jobs:
         $env:RISC_COMPILER_PATH = "C:\tools\risc-none-embed-gcc"
         make clean
         make --no-print-directory PRODUCT=keymod-plus show-config
-        make -j4 PRODUCT=keymod-plus${{ env.BLE_OVERRIDE }}${{ env.PROFILES_OVERRIDE }}${{ env.KEYMOD_PLUS_MODE }} all
+        make -j4 PRODUCT=keymod-plus${{ env.BLE_OVERRIDE }}${{ env.PROFILES_OVERRIDE }} all
         if ($LASTEXITCODE -ne 0) {
           Write-Host "✗ KeyMod Plus build failed with exit code $LASTEXITCODE" -ForegroundColor Red
           exit 1

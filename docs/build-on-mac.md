@@ -18,8 +18,8 @@ export PATH="$HOME/tools/MRS-linux-x64/resources/app/resources/linux/components/
 riscv-none-embed-gcc --version
 # riscv-none-embed-gcc (xPack GNU RISC-V Embedded GCC, 64-bit) 8.2.0
 
-# 4. Build (keymod-plus-beta: the bench dev kit; add
-#    --make-arg USB_WORK_MODE=hid_ncm_bridge via build.sh for the mode 8 image)
+# 4. Build (keymod-plus-beta: the bench dev kit; CDC-NCM is the default
+#    transport for the KeyMod family, pass USB_TRANSPORT=ecm for the ECM build)
 cd build
 make clean
 make PRODUCT=keymod-plus-beta
@@ -84,11 +84,17 @@ endpoint-buffer fix in
 which is what the 20 KB inflation was eating, and the bench image now links:
 
 ```bash
-# links locally on 2026-11-27 (GCC 15.2 via the ~/tools/wch-wrappers shim, Apple Silicon):
-# links locally on 2026-11-27 (GCC 15.2 via the ~/tools/wch-wrappers shim, Apple Silicon):
-# 233 108 B flash, 60 156 B of .data+.bss, plus the 2 048 B stack
-./build.sh --make-arg USB_WORK_MODE=hid_ncm_bridge keymod-plus-beta
+# links locally on 2026-11-28 (GCC 15.2 via the ~/tools/wch-wrappers shim, Apple Silicon):
+# CDC-NCM (default): 233 684 B flash, 60 156 B of .data+.bss, plus the 2 048 B stack
+./build.sh keymod-plus-beta
+
+# CDC-ECM, same tree: 230 144 B flash, 51 336 B of .data+.bss, plus the stack
+./build.sh --ecm keymod-plus-beta
 ```
+
+The ECM image is the smaller of the two on RAM (51 336 B of `.data`+`.bss` against 60 156 B):
+the NCM path owns the frame queues, the ECM path does not. Both fit; only NCM was ever
+measured on the bench.
 
 That is `keymod-plus-beta` because the bench board is a beta dev kit: `BOARD_VERSION=3` with the
 internal RC oscillator, which is what `ENABLE_OSCILLATOR=0` selects (`CLK_OSC32K=1`, LSI).
@@ -113,11 +119,14 @@ One flag still matters:
 | Flag | Why |
 |---|---|
 | `--no-ble` | drops ~14 KB and leaves a lot more slack; use it when you only need to test the USB function, not the radio |
+| `--ecm` | builds the CDC-ECM composition instead of the default CDC-NCM one, and writes `<product>-ecm.bin` |
 
 `USB_WORK_MODE_RUNTIME_PROFILES=0` used to be a third: with `1` (the makefile default) a stale
 mode record in flash wins over the compiled mode, so the image enumerates but exposes the wrong
-function, e.g. no NIC. `build.sh` now passes `0` on its own for any NCM work mode, the same value
-`build.yml` uses; spelling it out is harmless but no longer needed.
+function, e.g. no NIC. `build.sh` now passes `0` on its own for any bridge mode — NCM and ECM
+alike, the same value `build.yml` uses; spelling it out is harmless but no longer needed. It is
+not optional for ECM: with `1` the mode-7 image compiles every bridge descriptor and overflows
+RAM by 16.8 KB (`.bss` runs to `0x200139cf` against the stack at `0x2000F800`).
 
 Images built this way are for the bench only. Ship builds must still come from the 8.2 toolchain:
 it is the only one that produces the fast-interrupt code the firmware was written for, and the
