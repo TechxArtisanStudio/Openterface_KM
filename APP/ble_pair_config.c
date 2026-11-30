@@ -6,6 +6,11 @@
  * magic, version, payload, sequence, FNV-1a CRC. A page only holds one record;
  * writes are rare (operator-driven), so no wear leveling is needed.
  *
+ * The byte formerly reserved as padding now carries the post-pairing scan
+ * visibility. Magic, version, field offsets and CRC coverage are unchanged,
+ * so records written here stay readable by older firmware (which ignores the
+ * byte) and old all-zero records resolve to "always visible".
+ *
  * Flash allocation: 0x0806A000 (the free page before the ECM IP config pages)
  */
 
@@ -21,7 +26,7 @@ typedef struct {
     uint8_t  record_version;
     uint8_t  max_bonds;
     uint8_t  has_pin_override;
-    uint8_t  padding;
+    uint8_t  visibility;
     uint32_t pin_override;
     uint32_t sequence;
     uint32_t crc;
@@ -29,6 +34,7 @@ typedef struct {
 
 static uint8_t  g_max_bonds = BLE_PAIR_MIN_BONDS;
 static uint8_t  g_has_pin_override = 0;
+static uint8_t  g_visibility = BLE_PAIR_VISIBILITY_ALWAYS;
 static uint32_t g_pin_override = BLE_PAIR_DEFAULT_PIN;
 
 static uint32_t pairconfig_crc(const BLE_PairConfig_Record_t *record)
@@ -54,7 +60,8 @@ static uint8_t max_bonds_valid(uint8_t value)
     return (value >= BLE_PAIR_MIN_BONDS && value <= BLE_PAIR_MAX_BONDS) ? 1u : 0u;
 }
 
-static BLE_PairStatus_t write_record(uint8_t max_bonds, uint8_t has_override, uint32_t pin)
+static BLE_PairStatus_t write_record(uint8_t max_bonds, uint8_t has_override, uint32_t pin,
+                                     uint8_t visibility)
 {
     BLE_PairConfig_Record_t record;
     const BLE_PairConfig_Record_t *current = flash_record();
@@ -67,6 +74,7 @@ static BLE_PairStatus_t write_record(uint8_t max_bonds, uint8_t has_override, ui
     record.record_version = BLE_PAIR_CONFIG_VERSION;
     record.max_bonds = max_bonds;
     record.has_pin_override = has_override;
+    record.visibility = visibility;
     record.pin_override = has_override ? pin : 0u;
     record.sequence = (current->sequence == 0xFFFFFFFFu) ? 1u : current->sequence + 1u;
     record.crc = pairconfig_crc(&record);
@@ -95,6 +103,7 @@ static BLE_PairStatus_t write_record(uint8_t max_bonds, uint8_t has_override, ui
 
     g_max_bonds = max_bonds;
     g_has_pin_override = has_override;
+    g_visibility = visibility;
     g_pin_override = has_override ? pin : BLE_PAIR_DEFAULT_PIN;
     return BLE_PAIR_OK;
 }
@@ -105,6 +114,7 @@ void BLE_PairConfig_Init(void)
 
     g_max_bonds = BLE_PAIR_MIN_BONDS;
     g_has_pin_override = 0;
+    g_visibility = BLE_PAIR_VISIBILITY_ALWAYS;
     g_pin_override = BLE_PAIR_DEFAULT_PIN;
 
     if (record->magic != BLE_PAIR_CONFIG_MAGIC ||
@@ -119,6 +129,11 @@ void BLE_PairConfig_Init(void)
     if (record->has_pin_override && record->pin_override <= BLE_PAIR_PIN_MAX) {
         g_has_pin_override = 1;
         g_pin_override = record->pin_override;
+    }
+    /* Old records have this byte cleared by memset(); unknown values fall
+     * back to the factory default rather than locking the device down. */
+    if (record->visibility == BLE_PAIR_VISIBILITY_BONDED) {
+        g_visibility = BLE_PAIR_VISIBILITY_BONDED;
     }
 }
 
@@ -142,7 +157,7 @@ BLE_PairStatus_t BLE_PairConfig_SetPin(uint32_t pin)
     if (pin > BLE_PAIR_PIN_MAX) {
         return BLE_PAIR_ERR_PARAM;
     }
-    return write_record(g_max_bonds, 1u, pin);
+    return write_record(g_max_bonds, 1u, pin, g_visibility);
 }
 
 BLE_PairStatus_t BLE_PairConfig_SetMaxBonds(uint8_t max_bonds)
@@ -150,10 +165,25 @@ BLE_PairStatus_t BLE_PairConfig_SetMaxBonds(uint8_t max_bonds)
     if (!max_bonds_valid(max_bonds)) {
         return BLE_PAIR_ERR_PARAM;
     }
-    return write_record(max_bonds, g_has_pin_override, g_pin_override);
+    return write_record(max_bonds, g_has_pin_override, g_pin_override, g_visibility);
+}
+
+uint8_t BLE_PairConfig_GetVisibility(void)
+{
+    return g_visibility;
+}
+
+BLE_PairStatus_t BLE_PairConfig_SetVisibility(uint8_t visibility)
+{
+    if (visibility != BLE_PAIR_VISIBILITY_ALWAYS &&
+        visibility != BLE_PAIR_VISIBILITY_BONDED) {
+        return BLE_PAIR_ERR_PARAM;
+    }
+    return write_record(g_max_bonds, g_has_pin_override, g_pin_override, visibility);
 }
 
 BLE_PairStatus_t BLE_PairConfig_ResetAll(void)
 {
-    return write_record(BLE_PAIR_MIN_BONDS, 0u, BLE_PAIR_DEFAULT_PIN);
+    return write_record(BLE_PAIR_MIN_BONDS, 0u, BLE_PAIR_DEFAULT_PIN,
+                        BLE_PAIR_VISIBILITY_ALWAYS);
 }
