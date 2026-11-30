@@ -43,6 +43,11 @@
 // How often to perform periodic event
 #define SBP_PERIODIC_EVT_PERIOD              1600
 
+/* One-time invite passkey (P1). RAM-only: it survives reconnects while the
+ * device stays powered, and is cleared on factory reset or consumption. */
+#define INVITE_TTL_MIN_SEC                   30u
+#define INVITE_TTL_MAX_SEC                   600u
+
 // Keep BLE-Eth notifications below large ATT payload sizes that corrupt on some hosts.
 #define BLE_ETH_SAFE_NOTIFY_LEN              180
 
@@ -142,6 +147,19 @@ static peripheralConnItem_t peripheralConnList;
 
 static uint16_t peripheralMTU = ATT_MTU_SIZE;
 
+/* One-time invite passkey issued by 0x22 0x0A. Consumed by the first pairing
+ * that uses it, so it can only authorise one new phone. */
+static uint32_t g_inviteToken = 0;
+static uint32_t g_inviteExpireMs = 0;
+static uint8_t  g_inviteValid = 0;
+
+/* P1.5 share window: while an invite is live, advertising is kept on even
+ * with a link up (WCH GAPRole supports GAPROLE_CONNECTED_ADV), and a second
+ * phone is allowed to take over the current connection instead of being
+ * dropped. Filter policy / advertising data are ROM-locked while connected,
+ * so BONDED visibility cannot be relaxed during the window. */
+static uint8_t  g_shareAdvertising = 0;
+
 /* BLE-Eth notification retry backoff. app_usb_notify() fails when the BLE
  * stack has no free TX buffer; retrying immediately just spins the task.
  * Values are TMOS ticks (0.625 ms each). */
@@ -165,6 +183,10 @@ uint8_t g_ble_led_state = 0;
 
 // Flag to route CH9329 responses via BLE notification instead of USB EP3
 static uint8_t g_ble_ch9329_response = 0;
+
+/* A visibility change while a link is up is deferred: the stack rejects
+ * advertising-parameter changes on an active connection. */
+static uint8_t g_adv_visibility_pending = 0;
 /*********************************************************************
  * LOCAL FUNCTIONS
  */
@@ -177,6 +199,13 @@ static void peripheralParamUpdateCB(uint16_t connHandle, uint16_t connInterval,
 static void peripheralInitConnItem(peripheralConnItem_t *peripheralConnList);
 static void peripheralRssiCB(uint16_t connHandle, int8_t rssi);
 static void peripheralChar4Notify(uint8_t *pValue, uint16_t len);
+static void Peripheral_RebuildAdvertData(uint8_t hide_name);
+static void Peripheral_ApplyAdvVisibility(void);
+static void Peripheral_RefreshAdvVisibility(void);
+static uint8_t Peripheral_ShareWindowActive(void);
+static void Peripheral_TryShareAdvertising(void);
+static void Peripheral_EndShareWindow(void);
+static void Peripheral_AdoptConnection(gapEstLinkReqEvent_t *event);
 void        ble_usb_ServiceEvt(uint16_t connection_handle, ble_usb_evt_t *p_evt);
 int         RingMem_Protection(uint8_t enable);
 static void ble_eth_event_handler(ble_eth_evt_t *evt);
@@ -415,9 +444,11 @@ static gapRolesBroadcasterCBs_t Broadcaster_BroadcasterCBs = {
 
 // GAP Bond Manager Callbacks
 static void Peripheral_PairStateCB(uint16_t connectionHandle, uint8_t state, uint8_t status);
+static void Peripheral_PasscodeCB(uint8_t *deviceAddr, uint16_t connectionHandle,
+                                  uint8_t uiInputs, uint8_t uiOutputs);
 
 static gapBondCBs_t Peripheral_BondMgrCBs = {
-    NULL, // Passcode callback: DISPLAY_ONLY + preset passcode needs no app input
+    Peripheral_PasscodeCB, // Supplies either a live invite code or the preset PIN
     Peripheral_PairStateCB // Pairing / Bonding state Callback
 };
 
@@ -448,6 +479,253 @@ static void Peripheral_RefreshPairingMode(void)
 }
 
 /*********************************************************************
+ * @fn      Peripheral_RebuildAdvertData
+ *
+ * @brief   Rebuild advertising + scan response data from the current name.
+ *
+ * @param   hide_name - 1 to omit the name from advertising data (only the
+ *          white-listed phones can read it from the scan response).
+ *
+ * @return  none
+ */
+static void Peripheral_RebuildAdvertData(uint8_t hide_name)
+{
+    uint8_t nameLen = (uint8_t)strlen(g_ble_name.name);
+    uint8_t deviceNameLen = (uint8_t)(sizeof(attDeviceName) - 1u);
+
+    if (nameLen > 20u) nameLen = 20u;
+    if (deviceNameLen > 20u) deviceNameLen = 20u;
+
+    tmos_memset(attDeviceName, 0, sizeof(attDeviceName));
+    tmos_memcpy(attDeviceName, g_ble_name.name, deviceNameLen);
+
+    /* First 7 bytes are Flags + 16-bit service UUID (set up at init). */
+    advertDataLen = 7u;
+    if (!hide_name)
+    {
+        advertData[advertDataLen++] = (uint8_t)(nameLen + 1u);
+        advertData[advertDataLen++] = GAP_ADTYPE_LOCAL_NAME_COMPLETE;
+        tmos_memcpy(&advertData[advertDataLen], g_ble_name.name, nameLen);
+        advertDataLen = (uint8_t)(advertDataLen + nameLen);
+    }
+
+    /* Name stays in the scan response: white-listed phones still see it. */
+    scanRspDataLen = 0u;
+    scanRspData[scanRspDataLen++] = (uint8_t)(nameLen + 1u);
+    scanRspData[scanRspDataLen++] = GAP_ADTYPE_LOCAL_NAME_COMPLETE;
+    tmos_memcpy(&scanRspData[scanRspDataLen], g_ble_name.name, nameLen);
+    scanRspDataLen = (uint8_t)(scanRspDataLen + nameLen);
+
+    scanRspData[scanRspDataLen++] = 0x05;
+    scanRspData[scanRspDataLen++] = GAP_ADTYPE_SLAVE_CONN_INTERVAL_RANGE;
+    scanRspData[scanRspDataLen++] = LO_UINT16(DEFAULT_DESIRED_MIN_CONN_INTERVAL);
+    scanRspData[scanRspDataLen++] = HI_UINT16(DEFAULT_DESIRED_MIN_CONN_INTERVAL);
+    scanRspData[scanRspDataLen++] = LO_UINT16(DEFAULT_DESIRED_MAX_CONN_INTERVAL);
+    scanRspData[scanRspDataLen++] = HI_UINT16(DEFAULT_DESIRED_MAX_CONN_INTERVAL);
+
+    /* Legacy scan response is 31 bytes. A 20-byte name plus the connection
+     * interval field leaves 2 bytes - one short of the 3-byte TX power
+     * structure - so drop that optional item instead of truncating the name. */
+    if ((uint16_t)scanRspDataLen + 3u <= (uint16_t)sizeof(scanRspData))
+    {
+        scanRspData[scanRspDataLen++] = 0x02;
+        scanRspData[scanRspDataLen++] = GAP_ADTYPE_POWER_LEVEL;
+        scanRspData[scanRspDataLen++] = 0x00;
+    }
+
+    GGS_SetParameter(GGS_DEVICE_NAME_ATT, (uint16_t)(strlen(g_ble_name.name) + 1u),
+                     (void *)g_ble_name.name);
+    (void)GAPRole_SetParameter(GAPROLE_SCAN_RSP_DATA, scanRspDataLen, scanRspData);
+    (void)GAPRole_SetParameter(GAPROLE_ADVERT_DATA, advertDataLen, advertData);
+}
+
+/*********************************************************************
+ * @fn      Peripheral_ApplyAdvVisibility
+ *
+ * @brief   Apply the configured visibility policy to the advertising set.
+ *          Must be called with no active connection.
+ *
+ * @return  none
+ */
+static void Peripheral_ApplyAdvVisibility(void)
+{
+    uint8_t bondCount = 0;
+    uint8_t restricted;
+    uint8_t policy;
+    uint8_t adv_enable = FALSE;
+
+    (void)GAPBondMgr_GetParameter(GAPBOND_BOND_COUNT, &bondCount);
+    restricted = ((BLE_PairConfig_GetVisibility() == BLE_PAIR_VISIBILITY_BONDED) &&
+                  (bondCount > 0u)) ? 1u : 0u;
+
+    /* Filter policy and advertising data only take effect after a stop/start. */
+    (void)GAPRole_SetParameter(GAPROLE_ADVERT_ENABLED, sizeof(adv_enable), &adv_enable);
+
+    if (restricted)
+    {
+        uint8_t auto_sync = TRUE;
+        policy = GAP_FILTER_POLICY_WHITE;
+        /* Rebuild the white list from the bond records on every policy refresh
+         * so newly added bonds are included and erased ones are dropped. */
+        (void)GAPBondMgr_SetParameter(GAPBOND_AUTO_SYNC_WL, sizeof(auto_sync), &auto_sync);
+        /* Phones rotate their private addresses; the resolving list lets the
+         * controller match them against the stored IRKs. */
+        (void)GAPBondMgr_SetParameter(GAPBOND_AUTO_SYNC_RL, sizeof(auto_sync), &auto_sync);
+    }
+    else
+    {
+        policy = GAP_FILTER_POLICY_ALL;
+    }
+    (void)GAPRole_SetParameter(GAPROLE_ADV_FILTER_POLICY, sizeof(policy), &policy);
+
+    Peripheral_RebuildAdvertData(restricted);
+
+    adv_enable = TRUE;
+    (void)GAPRole_SetParameter(GAPROLE_ADVERT_ENABLED, sizeof(adv_enable), &adv_enable);
+}
+
+/*********************************************************************
+ * @fn      Peripheral_RefreshAdvVisibility
+ *
+ * @brief   Refresh advertising visibility after a bond, disconnect or
+ *          configuration change. Defers while a link is up.
+ *
+ * @return  none
+ */
+static void Peripheral_RefreshAdvVisibility(void)
+{
+    if (peripheralConnList.connHandle != GAP_CONNHANDLE_INIT)
+    {
+        g_adv_visibility_pending = 1u;
+        return;
+    }
+    g_adv_visibility_pending = 0u;
+    Peripheral_ApplyAdvVisibility();
+}
+
+/*********************************************************************
+ * @fn      Peripheral_ClearInvite
+ *
+ * @brief   Drop the one-time invite code. Called after a successful pairing,
+ *          on explicit cancel, and on factory reset.
+ */
+static void Peripheral_ClearInvite(void)
+{
+    g_inviteToken = 0;
+    g_inviteExpireMs = 0;
+    g_inviteValid = 0;
+}
+
+static uint8_t Peripheral_InviteActive(void)
+{
+    if (!g_inviteValid) {
+        return 0;
+    }
+    /* Signed difference keeps the comparison correct across clock wrap. */
+    return ((int32_t)(TMOS_GetSystemClock() - g_inviteExpireMs) < 0) ? 1u : 0u;
+}
+
+static uint16_t Peripheral_InviteRemainingSec(void)
+{
+    if (!Peripheral_InviteActive()) {
+        return 0;
+    }
+    return (uint16_t)((g_inviteExpireMs - TMOS_GetSystemClock()) / 1000u);
+}
+
+/*********************************************************************
+ * @fn      Peripheral_ShareWindowActive
+ *
+ * @brief   Share window follows the live invite: while a one-time code is
+ *          valid, a second phone may scan and take over the current link.
+ *
+ * @return  1 while sharing is open, 0 otherwise
+ */
+static uint8_t Peripheral_ShareWindowActive(void)
+{
+    return Peripheral_InviteActive();
+}
+
+/*********************************************************************
+ * @fn      Peripheral_TryShareAdvertising
+ *
+ * @brief   Re-enable advertising on the live link so the sharing phone can
+ *          be discovered. WCH's GAPRole has a GAPROLE_CONNECTED_ADV state;
+ *          re-enabling ADVERT_ENABLED asks the stack to enter it.
+ *
+ *          Only the enable bit is touched. Filter policy and advertising
+ *          data are ROM-locked while connected, so BONDED visibility keeps
+ *          its whitelist for the duration of the window.
+ *
+ * @return  none
+ */
+static void Peripheral_TryShareAdvertising(void)
+{
+    uint8_t adv_enable = TRUE;
+    bStatus_t status;
+
+    if (!Peripheral_ShareWindowActive()) {
+        return;
+    }
+
+    status = GAPRole_SetParameter(GAPROLE_ADVERT_ENABLED, sizeof(adv_enable), &adv_enable);
+    /* CONNECTED_ADV is only entered if advertising was not disabled by policy.
+     * g_shareAdvertising records intent; the periodic task expires it with
+     * the invite so we do not advertise forever after a cancelled share. */
+    g_shareAdvertising = 1;
+    if (status != SUCCESS) {
+        g_ble_led_state = 4; /* stack refused: hint that takeover may fail */
+    }
+}
+
+/*********************************************************************
+ * @fn      Peripheral_EndShareWindow
+ *
+ * @brief   Stop share-mode advertising on the live link and restore the
+ *          normal single-link visibility. Called when the invite is consumed,
+ *          cancelled, or expires.
+ *
+ * @return  none
+ */
+static void Peripheral_EndShareWindow(void)
+{
+    uint8_t adv_enable = FALSE;
+
+    if (!g_shareAdvertising) {
+        return;
+    }
+    g_shareAdvertising = 0;
+
+    /* Only stop advertising while a link is up: with no link the stack is
+     * already following the normal visibility policy and must keep advertising. */
+    if (peripheralConnList.connHandle != GAP_CONNHANDLE_INIT) {
+        (void)GAPRole_SetParameter(GAPROLE_ADVERT_ENABLED, sizeof(adv_enable), &adv_enable);
+    }
+}
+
+/*********************************************************************
+ * @fn      Peripheral_PasscodeCB
+ *
+ * @brief   Supply the passkey during BLE pairing. While a live invite code
+ *          exists it is used instead of the persistent PIN; after a successful
+ *          bond PairStateCB consumes it. Otherwise the preset PIN is returned,
+ *          which keeps the previous fixed-PIN behaviour intact.
+ */
+static void Peripheral_PasscodeCB(uint8_t *deviceAddr, uint16_t connectionHandle,
+                                  uint8_t uiInputs, uint8_t uiOutputs)
+{
+    uint32_t passcode;
+
+    (void)deviceAddr;
+    (void)uiInputs;
+    (void)uiOutputs;
+
+    passcode = Peripheral_InviteActive() ? g_inviteToken
+                                         : BLE_PairConfig_GetEffectivePin();
+    (void)GAPBondMgr_PasscodeRsp(connectionHandle, SUCCESS, passcode);
+}
+
+/*********************************************************************
  * @fn      Peripheral_PairStateCB
  *
  * @brief   Bond manager pairing state callback: LED feedback plus slot
@@ -461,9 +739,13 @@ static void Peripheral_PairStateCB(uint16_t connectionHandle, uint8_t state, uin
 
     if (state == GAPBOND_PAIRING_STATE_BONDED && status == SUCCESS)
     {
+        Peripheral_ClearInvite();
+        Peripheral_EndShareWindow();
         g_ble_led_state = 5; /* pairing succeeded */
         tmos_start_task(Peripheral_TaskID, SBP_PAIR_LED_EVT, PERIPHERAL_PAIR_FEEDBACK_TICKS);
         Peripheral_RefreshPairingMode();
+        /* The link is still up; the policy is applied on disconnect. */
+        Peripheral_RefreshAdvVisibility();
     }
     else if (state == GAPBOND_PAIRING_STATE_COMPLETE && status != SUCCESS)
     {
@@ -475,16 +757,26 @@ static void Peripheral_PairStateCB(uint16_t connectionHandle, uint8_t state, uin
 /*********************************************************************
  * @fn      Peripheral_FactoryResetSecurity
  *
- * @brief   Erase every bond, drop the PIN override and restore a single bond
- *          slot. Shared by the 0x22 erase command and the 5 s button hold.
+ * @brief   Erase every bond, drop the PIN override, restore a single bond
+ *          slot and make the device visible to every scanner again. Shared
+ *          by the 0x22 erase command and the 5 s button hold.
  *
  * @return  none
  */
 void Peripheral_FactoryResetSecurity(void)
 {
+    uint8_t auto_sync = TRUE;
+
     (void)GAPBondMgr_SetParameter(GAPBOND_ERASE_ALLBONDS, 0, NULL);
+    /* Re-sync with an empty bond table, dropping stale white-list / resolving
+     * list entries from the previous owner. */
+    (void)GAPBondMgr_SetParameter(GAPBOND_AUTO_SYNC_WL, sizeof(auto_sync), &auto_sync);
+    (void)GAPBondMgr_SetParameter(GAPBOND_AUTO_SYNC_RL, sizeof(auto_sync), &auto_sync);
     (void)BLE_PairConfig_ResetAll();
+    Peripheral_ClearInvite();
+    Peripheral_EndShareWindow();
     Peripheral_RefreshPairingMode();
+    Peripheral_RefreshAdvVisibility();
 }
 
 /*********************************************************************
@@ -515,45 +807,14 @@ void Peripheral_Init()
 
     // Setup the GAP Peripheral Role Profile
     {
-        uint8_t  initial_advertising_enable = TRUE;
+        uint8_t  initial_advertising_enable = FALSE;
         uint16_t desired_min_interval = DEFAULT_DESIRED_MIN_CONN_INTERVAL;
         uint16_t desired_max_interval = DEFAULT_DESIRED_MAX_CONN_INTERVAL;
-        uint8_t nameLen = strlen(g_ble_name.name);  // Use runtime state
-        uint8_t deviceNameLen = sizeof(attDeviceName) - 1;
 
-        if(nameLen > 20) nameLen = 20;
-        if(deviceNameLen > 20) deviceNameLen = 20;
-
-        tmos_memset(attDeviceName, 0, sizeof(attDeviceName));
-        tmos_memcpy(attDeviceName, g_ble_name.name, deviceNameLen);
-
-        // Add device name to advertisement data (not just scan response)
-        advertData[advertDataLen++] = nameLen + 1;
-        advertData[advertDataLen++] = GAP_ADTYPE_LOCAL_NAME_COMPLETE;
-        tmos_memcpy(&advertData[advertDataLen], g_ble_name.name, nameLen);
-        advertDataLen += nameLen;
-
-        scanRspDataLen = 0;
-        scanRspData[scanRspDataLen++] = nameLen + 1;
-        scanRspData[scanRspDataLen++] = GAP_ADTYPE_LOCAL_NAME_COMPLETE;
-        tmos_memcpy(&scanRspData[scanRspDataLen], g_ble_name.name, nameLen);
-        scanRspDataLen += nameLen;
-        
-        scanRspData[scanRspDataLen++] = 0x05;
-        scanRspData[scanRspDataLen++] = GAP_ADTYPE_SLAVE_CONN_INTERVAL_RANGE;
-        scanRspData[scanRspDataLen++] = LO_UINT16(DEFAULT_DESIRED_MIN_CONN_INTERVAL);
-        scanRspData[scanRspDataLen++] = HI_UINT16(DEFAULT_DESIRED_MIN_CONN_INTERVAL);
-        scanRspData[scanRspDataLen++] = LO_UINT16(DEFAULT_DESIRED_MAX_CONN_INTERVAL);
-        scanRspData[scanRspDataLen++] = HI_UINT16(DEFAULT_DESIRED_MAX_CONN_INTERVAL);
-        
-        scanRspData[scanRspDataLen++] = 0x02;
-        scanRspData[scanRspDataLen++] = GAP_ADTYPE_POWER_LEVEL;
-        scanRspData[scanRspDataLen++] = 0;
-
-        // Set the GAP Role Parameters
+        /* Advertising data is built by Peripheral_ApplyAdvVisibility() after
+         * the bond count has been read, so the first advertising burst already
+         * honours the configured visibility policy. */
         GAPRole_SetParameter(GAPROLE_ADVERT_ENABLED, sizeof(uint8_t), &initial_advertising_enable);
-        GAPRole_SetParameter(GAPROLE_SCAN_RSP_DATA, scanRspDataLen, scanRspData);
-        GAPRole_SetParameter(GAPROLE_ADVERT_DATA, advertDataLen, advertData);
         GAPRole_SetParameter(GAPROLE_MIN_CONN_INTERVAL, sizeof(uint16_t), &desired_min_interval);
         GAPRole_SetParameter(GAPROLE_MAX_CONN_INTERVAL, sizeof(uint16_t), &desired_max_interval);
     }
@@ -599,10 +860,6 @@ void Peripheral_Init()
     DevInfo_AddService();                        // Device Information Service
     ble_usb_add_service(ble_usb_ServiceEvt);
 
-    // Set the GAP Characteristics
-    // Pass actual name length (not buffer size) to avoid trailing zeros
-    GGS_SetParameter(GGS_DEVICE_NAME_ATT, strlen(g_ble_name.name) + 1, (void *)g_ble_name.name);
-
     // Setup the SimpleProfile Characteristic Values
     {
         uint8_t charValue1[SIMPLEPROFILE_CHAR1_LEN] = {1};
@@ -618,8 +875,13 @@ void Peripheral_Init()
         // SimpleProfile_SetParameter(SIMPLEPROFILE_CHAR5, SIMPLEPROFILE_CHAR5_LEN, charValue5);
     }
 
-    // Init Connection Item
+    // Init Connection Item — must precede the visibility refresh, which
+    // checks the connection handle before touching advertising parameters.
     peripheralInitConnItem(&peripheralConnList);
+
+    // Start advertising with the configured policy applied (name attribute is
+    // now registered, so Peripheral_RebuildAdvertData() can update it).
+    Peripheral_RefreshAdvVisibility();
 
     // Register callback with SimpleGATTprofile
     SimpleProfile_RegisterAppCBs(&Peripheral_SimpleProfileCBs);
@@ -941,6 +1203,55 @@ static void Peripheral_ProcessTMOSMsg(tmos_event_hdr_t *pMsg)
  *
  * @return  none
  */
+/*********************************************************************
+ * @fn      Peripheral_AdoptConnection
+ *
+ * @brief   Initialise the single-link state for a newly accepted connection.
+ *          Shared by the normal first connection and the share-window takeover.
+ *
+ * @return  none
+ */
+static void Peripheral_AdoptConnection(gapEstLinkReqEvent_t *event)
+{
+    peripheralConnList.connHandle = event->connectionHandle;
+    peripheralConnList.connInterval = event->connInterval;
+    peripheralConnList.connSlaveLatency = event->connLatency;
+    peripheralConnList.connTimeout = event->connTimeout;
+    peripheralMTU =  ATT_MTU_SIZE;
+
+    // Set timer for periodic event
+    tmos_start_task(Peripheral_TaskID, SBP_PERIODIC_EVT, SBP_PERIODIC_EVT_PERIOD);
+
+    // Set timer for param update event
+    tmos_start_task(Peripheral_TaskID, SBP_PARAM_UPDATE_EVT, SBP_PARAM_UPDATE_DELAY);
+
+    // Start read rssi
+    tmos_start_task(Peripheral_TaskID, SBP_READ_RSSI_EVT, SBP_READ_RSSI_EVT_PERIOD);
+
+    /* Require encryption from our side as soon as the link exists. Without
+     * this the link stays plaintext until the host's first FFF2/CCCD access
+     * bounces with ATT 0x0F, and the host does not necessarily retry: iOS
+     * drops the pending CCCD write (the app re-subscribes once after 0.5 s),
+     * so every mouse report in that window is lost. Asking here encrypts a
+     * bonded link within one connection event and raises the PIN prompt
+     * immediately on an unpaired first connection. */
+    tmos_start_task(Peripheral_TaskID, SBP_SECURITY_REQ_EVT, 4);
+
+    // Auto-connect to default target if configured
+    if (DefaultTargetConfig_IsEnabled()) {
+        BLE_Eth_AutoConnect();
+    }
+}
+
+/*********************************************************************
+ * @fn      Peripheral_LinkEstablished
+ *
+ * @brief   Process link established. Normally a second link is dropped at
+ *          once. During a share window, the incoming phone takes over: the
+ *          old link is terminated and the new handle is adopted instead.
+ *
+ * @return  none
+ */
 static void Peripheral_LinkEstablished(gapRoleEvent_t *pEvent)
 {
     gapEstLinkReqEvent_t *event = (gapEstLinkReqEvent_t *)pEvent;
@@ -948,39 +1259,30 @@ static void Peripheral_LinkEstablished(gapRoleEvent_t *pEvent)
     // See if already connected
     if(peripheralConnList.connHandle != GAP_CONNHANDLE_INIT)
     {
-        GAPRole_TerminateLink(pEvent->linkCmpl.connectionHandle);
+        if (Peripheral_ShareWindowActive())
+        {
+            uint16_t oldHandle = peripheralConnList.connHandle;
+
+            /* Adopt the new link first so notifications/responses route to it,
+             * then drop the previous owner. The old link's TERMINATED event
+             * carries the stale handle and is ignored by LinkTerminated()
+             * because it no longer matches connHandle.
+             *
+             * The invite must stay valid here: the incoming phone has not
+             * paired yet, so PasscodeCB still needs to return the one-time
+             * code. It is consumed by PairStateCB on pairing success. */
+            Peripheral_AdoptConnection(event);
+            Peripheral_EndShareWindow();
+            (void)GAPRole_TerminateLink(oldHandle);
+        }
+        else
+        {
+            GAPRole_TerminateLink(pEvent->linkCmpl.connectionHandle);
+        }
     }
     else
     {
-        peripheralConnList.connHandle = event->connectionHandle;
-        peripheralConnList.connInterval = event->connInterval;
-        peripheralConnList.connSlaveLatency = event->connLatency;
-        peripheralConnList.connTimeout = event->connTimeout;
-        peripheralMTU =  ATT_MTU_SIZE;
-
-        // Set timer for periodic event
-        tmos_start_task(Peripheral_TaskID, SBP_PERIODIC_EVT, SBP_PERIODIC_EVT_PERIOD);
-
-        // Set timer for param update event
-        tmos_start_task(Peripheral_TaskID, SBP_PARAM_UPDATE_EVT, SBP_PARAM_UPDATE_DELAY);
-
-        // Start read rssi
-        tmos_start_task(Peripheral_TaskID, SBP_READ_RSSI_EVT, SBP_READ_RSSI_EVT_PERIOD);
-
-        /* Require encryption from our side as soon as the link exists. Without
-         * this the link stays plaintext until the host's first FFF2/CCCD access
-         * bounces with ATT 0x0F, and the host does not necessarily retry: iOS
-         * drops the pending CCCD write (the app re-subscribes once after 0.5 s),
-         * so every mouse report in that window is lost. Asking here encrypts a
-         * bonded link within one connection event and raises the PIN prompt
-         * immediately on an unpaired first connection. */
-        tmos_start_task(Peripheral_TaskID, SBP_SECURITY_REQ_EVT, 4);
-
-
-        // Auto-connect to default target if configured
-        if (DefaultTargetConfig_IsEnabled()) {
-            BLE_Eth_AutoConnect();
-        }
+        Peripheral_AdoptConnection(event);
     }
 }
 
@@ -1012,10 +1314,16 @@ static void Peripheral_LinkTerminated(gapRoleEvent_t *pEvent)
         BLE_Eth_OnLinkLost();
         g_ble_eth_notify_fails = 0;
 
-        // Restart advertising
+        /* Re-apply the visibility policy. A pairing on the old link may have
+         * changed the bond count while the stack refused advertising updates. */
+        if (g_adv_visibility_pending)
         {
-            uint8_t advertising_enable = TRUE;
-            GAPRole_SetParameter(GAPROLE_ADVERT_ENABLED, sizeof(uint8_t), &advertising_enable);
+            g_adv_visibility_pending = 0u;
+            Peripheral_ApplyAdvVisibility();
+        }
+        else
+        {
+            Peripheral_RefreshAdvVisibility();
         }
     }
     else
@@ -1160,6 +1468,12 @@ static void performPeriodicTask(void)
     /* Process BLE-Eth ARP timeouts */
     if (BLE_Eth_PeriodicTick()) {
         tmos_set_event(Peripheral_TaskID, SBP_PROCESS_BLEETH_TX_EVT);
+    }
+
+    /* Expire the share window when its invite lapses without a takeover, so
+     * we never keep advertising on a live link longer than the code is valid. */
+    if (g_shareAdvertising && !Peripheral_ShareWindowActive()) {
+        Peripheral_EndShareWindow();
     }
 }
 
@@ -1445,10 +1759,13 @@ int RingMem_Protection(uint8_t enable)
  */
 void Peripheral_SecurityCommand(uint8_t addr, uint8_t cmd_code, uint8_t *pdata, uint8_t data_len)
 {
-    uint8_t response[8];
+    uint8_t response[12];
     uint8_t status = STATUS_SUCCESS;
     uint8_t bond_count = 0;
     uint8_t max_bonds;
+    uint8_t visibility;
+    uint16_t ttl;
+    uint16_t remaining;
     uint32_t pin;
     uint8_t i;
 
@@ -1466,7 +1783,7 @@ void Peripheral_SecurityCommand(uint8_t addr, uint8_t cmd_code, uint8_t *pdata, 
             CH9329_SendResponse(addr, cmd_code, &status, 1, 0);
             return;
 
-        case 0x02:  /* Erase all bonds + PIN override + slot limit */
+        case 0x02:  /* Erase all bonds + PIN override + slot limit + visibility */
             Peripheral_FactoryResetSecurity();
             response[0] = STATUS_SUCCESS;
             CH9329_SendResponse(addr, cmd_code, response, 1, 1);
@@ -1546,6 +1863,78 @@ void Peripheral_SecurityCommand(uint8_t addr, uint8_t cmd_code, uint8_t *pdata, 
                 pin /= 10u;
             }
             CH9329_SendResponse(addr, cmd_code, response, 7, 1);
+            return;
+
+        case 0x08:  /* Set post-pairing visibility — USB only, access model */
+            if (Peripheral_GetBleCh9329Response() != BLE_CH9329_RESP_USB) {
+                status = STATUS_ERR_PARAM;
+                CH9329_SendResponse(addr, cmd_code, &status, 1, 0);
+                return;
+            }
+            if (data_len < 2) {
+                status = STATUS_ERR_PARAM;
+                CH9329_SendResponse(addr, cmd_code, &status, 1, 0);
+                return;
+            }
+            visibility = pdata[1];
+            if (BLE_PairConfig_SetVisibility(visibility) != BLE_PAIR_OK) {
+                status = STATUS_ERR_PARAM;
+                CH9329_SendResponse(addr, cmd_code, &status, 1, 0);
+                return;
+            }
+            Peripheral_RefreshAdvVisibility();
+            response[0] = STATUS_SUCCESS;
+            CH9329_SendResponse(addr, cmd_code, response, 1, 1);
+            return;
+
+        case 0x09:  /* Read post-pairing visibility */
+            response[0] = STATUS_SUCCESS;
+            response[1] = BLE_PairConfig_GetVisibility();
+            CH9329_SendResponse(addr, cmd_code, response, 2, 1);
+            return;
+
+        case 0x0A:  /* Issue a one-time invite passkey */
+            /* BLE frames reach this handler only on an encrypted link; USB is
+             * the recovery path. RESP_NONE means there is no authorised origin. */
+            if (Peripheral_GetBleCh9329Response() == BLE_CH9329_RESP_NONE || data_len < 3) {
+                status = STATUS_ERR_PARAM;
+                CH9329_SendResponse(addr, cmd_code, &status, 1, 0);
+                return;
+            }
+            ttl = (uint16_t)pdata[1] | ((uint16_t)pdata[2] << 8);
+            if (ttl < INVITE_TTL_MIN_SEC) ttl = INVITE_TTL_MIN_SEC;
+            if (ttl > INVITE_TTL_MAX_SEC) ttl = INVITE_TTL_MAX_SEC;
+            g_inviteToken = tmos_rand() % 1000000u;
+            g_inviteExpireMs = TMOS_GetSystemClock() + (uint32_t)ttl * 1000u;
+            g_inviteValid = 1;
+            /* P1.5: open the share window now. Best-effort re-advertising on
+             * the live link lets the other phone scan without a manual forget. */
+            Peripheral_TryShareAdvertising();
+            response[0] = STATUS_SUCCESS;
+            pin = g_inviteToken;
+            for (i = 0; i < 6; i++) {
+                response[6 - i] = (uint8_t)('0' + (pin % 10u));
+                pin /= 10u;
+            }
+            response[7] = LO_UINT16(ttl);
+            response[8] = HI_UINT16(ttl);
+            CH9329_SendResponse(addr, cmd_code, response, 9, 1);
+            return;
+
+        case 0x0B:  /* Cancel the outstanding invite */
+            Peripheral_ClearInvite();
+            Peripheral_EndShareWindow();
+            response[0] = STATUS_SUCCESS;
+            CH9329_SendResponse(addr, cmd_code, response, 1, 1);
+            return;
+
+        case 0x0C:  /* Invite status: active flag + remaining seconds */
+            remaining = Peripheral_InviteRemainingSec();
+            response[0] = STATUS_SUCCESS;
+            response[1] = Peripheral_InviteActive() ? 1u : 0u;
+            response[2] = LO_UINT16(remaining);
+            response[3] = HI_UINT16(remaining);
+            CH9329_SendResponse(addr, cmd_code, response, 4, 1);
             return;
 
         default:
@@ -1635,9 +2024,8 @@ void Peripheral_BleAdvParamCommand(uint8_t addr, uint8_t cmd_code, uint8_t *pdat
                     // Set new channel map (BLE stack handles timing internally)
                     GAPRole_SetParameter(GAPROLE_ADV_CHANNEL_MAP, sizeof(uint8_t), &new_channel_map);
 
-                    // Restart advertising
-                    adv_enable = TRUE;
-                    GAPRole_SetParameter(GAPROLE_ADVERT_ENABLED, sizeof(uint8_t), &adv_enable);
+                    // Restart advertising with the visibility policy applied
+                    Peripheral_RefreshAdvVisibility();
 
                     response[0] = param_type;      // param type
                     response[1] = new_channel_map; // new value
@@ -1846,9 +2234,8 @@ void Peripheral_BleAdvParamCommand(uint8_t addr, uint8_t cmd_code, uint8_t *pdat
                     LL_SetTxPowerLevel(BLE_TX_POWER);
                     g_current_tx_power = BLE_TX_POWER;
 
-                    // Step 3: Restart advertising
-                    uint8_t adv_enable = TRUE;
-                    GAPRole_SetParameter(GAPROLE_ADVERT_ENABLED, sizeof(uint8_t), &adv_enable);
+                    // Step 3: Restart advertising with the visibility policy applied
+                    Peripheral_RefreshAdvVisibility();
 
                     // Step 4: Clear test mode flag
                     g_test_mode_active = 0;
@@ -1880,9 +2267,9 @@ void Peripheral_BleAdvParamCommand(uint8_t addr, uint8_t cmd_code, uint8_t *pdat
  *
  * @brief   Update BLE advertising data and scan response with current device name
  *
- * @details This function should be called after the device name is changed
- *          to ensure the new name appears in BLE advertisements.
- *          It stops advertising, updates the data, and restarts advertising.
+ * @details Rebuilds both advertising and scan response data through the
+ *          common visibility helper, so a name change cannot leak the name
+ *          back into advertising data while it is hidden from strangers.
  *
  * @param   none
  *
@@ -1890,58 +2277,7 @@ void Peripheral_BleAdvParamCommand(uint8_t addr, uint8_t cmd_code, uint8_t *pdat
  */
 void Peripheral_UpdateBLEAdvertisingData(void)
 {
-    uint8_t advertising_enable = FALSE;
-    uint8_t nameLen;
-    uint8_t deviceNameLen;
-
-    // Stop advertising first
-    GAPRole_SetParameter(GAPROLE_ADVERT_ENABLED, sizeof(uint8_t), &advertising_enable);
-
-    // Calculate name length
-    nameLen = strlen(g_ble_name.name);
-    deviceNameLen = sizeof(attDeviceName) - 1;
-
-    if(nameLen > 20) nameLen = 20;
-    if(deviceNameLen > 20) deviceNameLen = 20;
-
-    // Update GAP device name attribute
-    // Pass actual name length (not buffer size) to avoid trailing zeros
-    GGS_SetParameter(GGS_DEVICE_NAME_ATT, strlen(g_ble_name.name) + 1, (void *)g_ble_name.name);
-
-    // Rebuild advertising data with new name
-    advertDataLen = 7; // Reset to initial length (flags + UUID)
-    advertData[advertDataLen++] = nameLen + 1;
-    advertData[advertDataLen++] = GAP_ADTYPE_LOCAL_NAME_COMPLETE;
-    tmos_memcpy(&advertData[advertDataLen], g_ble_name.name, nameLen);
-    advertDataLen += nameLen;
-
-    // Rebuild scan response data with new name
-    scanRspDataLen = 0;
-    scanRspData[scanRspDataLen++] = nameLen + 1;
-    scanRspData[scanRspDataLen++] = GAP_ADTYPE_LOCAL_NAME_COMPLETE;
-    tmos_memcpy(&scanRspData[scanRspDataLen], g_ble_name.name, nameLen);
-    scanRspDataLen += nameLen;
-
-    // Add connection interval range
-    scanRspData[scanRspDataLen++] = 0x05;
-    scanRspData[scanRspDataLen++] = GAP_ADTYPE_SLAVE_CONN_INTERVAL_RANGE;
-    scanRspData[scanRspDataLen++] = LO_UINT16(DEFAULT_DESIRED_MIN_CONN_INTERVAL);
-    scanRspData[scanRspDataLen++] = HI_UINT16(DEFAULT_DESIRED_MIN_CONN_INTERVAL);
-    scanRspData[scanRspDataLen++] = LO_UINT16(DEFAULT_DESIRED_MAX_CONN_INTERVAL);
-    scanRspData[scanRspDataLen++] = HI_UINT16(DEFAULT_DESIRED_MAX_CONN_INTERVAL);
-
-    // Add power level
-    scanRspData[scanRspDataLen++] = 0x02;
-    scanRspData[scanRspDataLen++] = GAP_ADTYPE_POWER_LEVEL;
-    scanRspData[scanRspDataLen++] = 0;
-
-    // Update GAP parameters
-    GAPRole_SetParameter(GAPROLE_SCAN_RSP_DATA, scanRspDataLen, scanRspData);
-    GAPRole_SetParameter(GAPROLE_ADVERT_DATA, advertDataLen, advertData);
-
-    // Restart advertising
-    advertising_enable = TRUE;
-    GAPRole_SetParameter(GAPROLE_ADVERT_ENABLED, sizeof(uint8_t), &advertising_enable);
+    Peripheral_RefreshAdvVisibility();
 }
 
 #endif /* ENABLE_BLE */
