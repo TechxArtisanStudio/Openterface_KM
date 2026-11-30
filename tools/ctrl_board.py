@@ -5,7 +5,8 @@ Control Board Tool for Openterface KM Dev Kit.
 Controls the target's BOOT pin and power via the control board (USB Serial).
 Uses 460800 baud serial commands. Runs on Linux (udevadm/lsusb) and macOS
 (ioreg); the board acknowledges every frame, so each command is verified
-instead of assumed.
+instead of assumed. Frames go out over raw termios, so pyserial is only
+needed to auto-detect the port on macOS.
 
 Usage:
     python3 tools/ctrl_board.py power off
@@ -17,23 +18,28 @@ Usage:
     python3 tools/ctrl_board.py flash <firmware.bin>  # full ISP flash cycle
     python3 tools/ctrl_board.py status          # show USB devices
     python3 tools/ctrl_board.py verify          # verify firmware is running
+
+Exit codes: 0 ok, 1 command failed, 2 control board wedged (replug its USB).
 """
 
 import argparse
+import fcntl
 import glob
 import os
 import platform
 import re
+import select
 import shutil
+import struct
 import subprocess
 import sys
+import termios
 import time
 
 try:
-    import serial
+    import serial                                    # only for port discovery
 except ImportError:
-    print("Error: pyserial not installed. Run: pip3 install pyserial", file=sys.stderr)
-    sys.exit(1)
+    serial = None                                     # frames use raw termios
 
 IS_MAC = platform.system() == "Darwin"
 
@@ -49,6 +55,14 @@ CMD_POWER_OFF  = bytes.fromhex("57AB001A01001D")
 # succeed (the tool prints the label) but never take effect.
 BAUD = 460800
 
+# macOS has no B460800 in termios; the speed is set with this ioctl instead.
+IOSSIOSPEED = 0x80045402
+
+# A wedged control board re-enumerates on every open() and never returns, and
+# no timeout can interrupt that syscall in-process. Each frame is therefore
+# exchanged in a child process that can be killed.
+OPEN_TIMEOUT = 4.0
+
 
 # ── Helpers ─────────────────────────────────────────────────────────────────
 
@@ -59,6 +73,10 @@ def find_control_port():
         # string, and the control board enumerates as "Openterface control".
         # The target itself exposes NCM (not a tty), so there is normally just
         # one USB serial port on the bus.
+        if serial is None:
+            print("  (pyserial missing: run .venv/bin/python, or pass --port)",
+                  file=sys.stderr)
+            return None
         from serial.tools import list_ports
         usb = [p for p in list_ports.comports() if (p.hwid or "").startswith("USB VID:PID")]
         for p in usb:
@@ -81,6 +99,58 @@ def find_control_port():
     return None
 
 
+def open_raw(port, baud=BAUD):
+    """Open the port raw at `baud` without touching modem lines.
+
+    pyserial's Serial() asserts DTR/RTS on open, and on this dev kit that can
+    make the control board re-enumerate mid-configure. Plain termios leaves
+    the lines alone.
+    """
+    fd = os.open(port, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+    attrs = termios.tcgetattr(fd)
+    attrs[0] = 0                                          # iflag: no translation
+    attrs[1] = 0                                          # oflag: raw output
+    attrs[2] = termios.CS8 | termios.CREAD | termios.CLOCAL
+    attrs[3] = 0                                          # lflag: no echo, non-canonical
+    attrs[4] = attrs[5] = termios.B9600                   # placeholder speed
+    termios.tcsetattr(fd, termios.TCSANOW, attrs)
+    if IS_MAC:
+        fcntl.ioctl(fd, IOSSIOSPEED, struct.pack("I", baud))
+    else:
+        attrs = termios.tcgetattr(fd)
+        attrs[4] = attrs[5] = getattr(termios, "B%d" % baud)
+        termios.tcsetattr(fd, termios.TCSANOW, attrs)
+    return fd
+
+
+def exchange(port, frame, wait=0.6):
+    """Write `frame`, read up to 7 bytes or until `wait` seconds pass."""
+    fd = open_raw(port)
+    try:
+        termios.tcflush(fd, termios.TCIOFLUSH)
+        os.write(fd, frame)
+        resp = b""
+        deadline = time.monotonic() + wait
+        while len(resp) < 7:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                break
+            r, _, _ = select.select([fd], [], [], left)
+            if not r:
+                break
+            try:
+                resp += os.read(fd, 32)
+            except BlockingIOError:
+                continue
+    finally:
+        os.close(fd)
+    return resp
+
+
+class PortWedged(RuntimeError):
+    """The control board's USB side stopped answering the open() call."""
+
+
 def send_cmd(port, cmd, label="", retries=3):
     """Send a command frame and require the board's ACK.
 
@@ -88,35 +158,31 @@ def send_cmd(port, cmd, label="", retries=3):
     garbled frame are both detectable. Earlier versions wrote the frame and
     printed the label unconditionally: at the wrong baud rate the board simply
     ignores the frame and the tool still reported success.
+
+    The exchange runs in a child process: when the control board's USB side is
+    wedged, opening the port never returns, and an in-process watchdog cannot
+    interrupt that syscall. The child can be killed.
     """
     if label:
         print(f"  {label}")
     for attempt in range(1, retries + 1):
-        resp = b""
         try:
-            with serial.Serial(port, BAUD, timeout=0.3) as ser:
-                ser.reset_input_buffer()
-                ser.reset_output_buffer()
-                ser.write(cmd)
-                ser.flush()
-                deadline = time.monotonic() + 0.6
-                while time.monotonic() < deadline:
-                    chunk = ser.read(ser.in_waiting or 1)
-                    if chunk:
-                        resp += chunk
-                    if len(resp) >= 7:
-                        break
-        except Exception as exc:                      # port lost / re-enumerated
-            print(f"    serial error: {exc}")
-            time.sleep(0.3)
-            continue
+            proc = subprocess.run(
+                [sys.executable, os.path.abspath(__file__), "--exchange", port, cmd.hex()],
+                capture_output=True, text=True, timeout=OPEN_TIMEOUT,
+            )
+            resp = bytes.fromhex(proc.stdout.strip() or "")
+            err = proc.stderr.strip()
+        except subprocess.TimeoutExpired:
+            raise PortWedged(port)
 
         ok = (len(resp) >= 7 and resp[0] == 0x57 and resp[1] == 0xAB
               and resp[3] == (cmd[3] | 0x80) and (sum(resp[:6]) & 0xFF) == resp[6])
         if ok:
             print(f"    ack {resp[:7].hex().upper()}")
             return resp
-        print(f"    no ack (attempt {attempt}, got {resp.hex().upper() or '-'})")
+        detail = resp.hex().upper() if resp else (err.splitlines()[-1] if err else "-")
+        print(f"    no ack (attempt {attempt}, got {detail})")
         time.sleep(0.2)
     return None
 
@@ -273,9 +339,13 @@ def cmd_flash(port, firmware):
         print(result.stdout)
         if result.returncode != 0:
             print(f"wchisp failed: {result.stderr}", file=sys.stderr)
+            # BOOT is still HIGH, so the chip would sit in ISP forever.
+            print("\nLeaving ISP mode so the old firmware boots again...")
+            cmd_isp_off(port)
             return False
     except FileNotFoundError:
         print("Error: wchisp not found in PATH or ~/.cargo/bin", file=sys.stderr)
+        cmd_isp_off(port)
         return False
 
     # Step 3: exit ISP
@@ -296,6 +366,9 @@ def cmd_status():
 
     print("\nSerial ports:")
     if IS_MAC:
+        if serial is None:
+            print("  (pyserial missing: run .venv/bin/python, or pass --port)")
+            return
         from serial.tools import list_ports
         for p in list_ports.comports():
             if (p.hwid or "").startswith("USB VID:PID"):
@@ -327,7 +400,24 @@ def cmd_verify():
 
 # ── Main ────────────────────────────────────────────────────────────────────
 
+def wedged_hint(port):
+    print(f"""
+Control board serial port is wedged: {port} did not answer open() within
+{OPEN_TIMEOUT:.0f}s. The device node is being re-enumerated on every attempt,
+so no baud rate or retry can get through.
+
+Fix: unplug and replug the CONTROL BOARD's USB cable (the target board can stay
+as it is), then re-run the same command. `status` keeps working meanwhile --
+it only reads ioreg and never opens the port.
+""", file=sys.stderr)
+
+
 def main():
+    # Internal: one frame exchange, run as a child so a wedged port cannot hang.
+    if len(sys.argv) > 3 and sys.argv[1] == "--exchange":
+        sys.stdout.write(exchange(sys.argv[2], bytes.fromhex(sys.argv[3])).hex())
+        return
+
     parser = argparse.ArgumentParser(
         description="Openterface KM Dev Kit Control Board Tool",
         formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -381,16 +471,20 @@ def main():
         sys.exit(1)
     print(f"Control board: {port}")
 
-    if args.command == "power":
-        sys.exit(0 if cmd_power(port, args.state) else 1)
-    elif args.command == "boot":
-        sys.exit(0 if cmd_boot(port, args.state) else 1)
-    elif args.command == "isp":
-        ok = cmd_isp_on(port) if args.action == "on" else cmd_isp_off(port)
-        sys.exit(0 if ok else 1)
-    elif args.command == "flash":
-        ok = cmd_flash(port, args.firmware)
-        sys.exit(0 if ok else 1)
+    try:
+        if args.command == "power":
+            sys.exit(0 if cmd_power(port, args.state) else 1)
+        elif args.command == "boot":
+            sys.exit(0 if cmd_boot(port, args.state) else 1)
+        elif args.command == "isp":
+            ok = cmd_isp_on(port) if args.action == "on" else cmd_isp_off(port)
+            sys.exit(0 if ok else 1)
+        elif args.command == "flash":
+            ok = cmd_flash(port, args.firmware)
+            sys.exit(0 if ok else 1)
+    except PortWedged:
+        wedged_hint(port)
+        sys.exit(2)
 
 
 if __name__ == "__main__":
