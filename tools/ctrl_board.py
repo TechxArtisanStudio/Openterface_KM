@@ -92,7 +92,10 @@ def find_control_port():
             )
             props = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
             model = props.get("ID_MODEL", "")
-            if model == "USB_Serial":
+            # "USB_Serial" is what older control-board firmware reported;
+            # current boards report "Openterface_control". Match the same way
+            # the macOS branch does, so udev and IOKit agree on the board.
+            if model == "USB_Serial" or "control" in model.lower():
                 return dev
         except Exception:
             continue
