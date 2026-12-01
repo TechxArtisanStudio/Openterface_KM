@@ -193,12 +193,20 @@ The payload is a single sub-command byte; responses follow the standard
 
 | Sub-cmd | Name | Allowed origin | Response payload |
 | --- | --- | --- | --- |
-| `0x01` | Open pairing window | USB, BLE | status, remaining window seconds (u16 LE); when issued over USB additionally the 6-digit passkey (u32 LE). The passkey is never sent over BLE. |
-| `0x02` | Erase all bonds | USB only | status. Erases every bond and clears the BLE whitelist. BLE-originated requests are rejected with a frame error. |
-| `0x03` | Bond count | USB, BLE | status, number of stored bonds (u8) |
+| `0x01` | Open pairing window — **deprecated** | — | `E2` parameter error; this model has no pairing window |
+| `0x02` | Factory-reset security (erase bonds, clear PIN override, slot limit and visibility) | USB, encrypted BLE | status; schedules a reboot |
+| `0x03` | Bond status | USB, BLE | status, bond count (u8), configured max bonds (u8) |
+| `0x04` | Set pairing PIN | USB, encrypted BLE | status; payload is exactly six ASCII digits, never echoed |
+| `0x05` | Set max bonds (1..4, clamped) | USB only | status |
+| `0x06` | Read max bonds | USB, BLE | status, max bonds (u8) |
+| `0x07` | Read effective PIN | USB, encrypted BLE | status + six ASCII digits |
+| `0x08` | Set post-pairing visibility: `0x00` always visible (default), `0x01` bonded devices only | USB only | status |
+| `0x09` | Read post-pairing visibility | USB, BLE | status, visibility (u8) |
 
-Status values follow the status code table above. `0x01` and `0x03` can also be
-tunneled through the BLE rawpass characteristic once the link is encrypted.
+Visibility `0x01` keeps advertising running so an already bonded phone reconnects,
+but applies the BLE white list to scan requests and connections and removes the
+device name from advertising data (it remains in the scan response). See
+`docs/ble-pairing-design.md` §16. Status values follow the status code table above.
 
 ### `0x23` BLE Set Name
 

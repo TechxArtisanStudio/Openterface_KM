@@ -224,15 +224,23 @@ The checksum is the 8-bit sum of every byte before it. Responses use
 | Read pairing status | `57 AB 00 22 01 03 28` | `status, phone count, limit` |
 | Read the phone limit | `57 AB 00 22 01 06 2B` | `status, limit` |
 | Set the phone limit to 4 | `57 AB 00 22 02 05 04 2F` | status |
+| Hide the device from strangers after pairing | `57 AB 00 22 02 08 01 2F` | status |
+| Make the device always visible again | `57 AB 00 22 02 08 00 2E` | status |
+| Read the visibility setting | `57 AB 00 22 01 09 2E` | `status, visibility` |
 | Erase all phones and reset | `57 AB 00 22 01 02 27` | status, then reboot |
 
 Notes:
 
 - The code payload is always the sub-command `04` followed by six ASCII digits.
   For example, `123456` is `31 32 33 34 35 36`.
-- Setting the phone limit is accepted only over USB. Other security commands are
+- Setting the phone limit **and the visibility setting** are accepted only over
+  USB, because both change who can reach the device. Other security commands are
   also accepted from a paired phone over an encrypted Bluetooth link.
-- Erasing all phones also clears a custom code and restores the limit to one.
+- Hiding after pairing (`08 01`) keeps advertising on so your paired phone still
+  reconnects automatically; other phones can no longer see the name or connect.
+  Before the first phone pairs, the device stays visible so pairing still works.
+- Erasing all phones also clears a custom code, restores the limit to one and
+  makes the device visible to every scanner again.
 - Setting the code does not echo it; the reply only confirms that the new code
   was stored. Use the read command to retrieve it. The read command answers with
   the code currently in effect — your custom code, or `666666` if none was set.
