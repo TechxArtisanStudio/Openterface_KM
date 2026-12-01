@@ -97,6 +97,19 @@ def parse_ch9329(data: bytes):
     }
 
 
+def _assert_hid_silent(ble_client, frame: bytes, label: str) -> None:
+    """A HID report must be accepted silently and leave the link responsive."""
+    resp = ble_client.send_hid_report(frame)
+    assert len(resp) == 0, f"{label}: unexpected ACK for HID report: {resp.hex()}"
+    # Confirm the device is still alive with a command that DOES get a reply.
+    info_resp = ble_client.send_and_collect(build_ch9329(0x00, CMD_GET_INFO))
+    info = parse_ch9329(info_resp)
+    assert info is not None, f"{label}: device unresponsive after HID report"
+    assert info["cmd"] == (CMD_GET_INFO | RESP_OFFSET), (
+        f"{label}: unexpected GET_INFO cmd 0x{info['cmd']:02X}"
+    )
+
+
 # ---------------------------------------------------------------------------
 # BLE device discovery
 # ---------------------------------------------------------------------------
@@ -167,6 +180,22 @@ class BleTestClient:
     def send_and_collect(self, frame: bytes, timeout: float = RESPONSE_TIMEOUT) -> bytes:
         """Synchronous wrapper for send_and_collect."""
         return self.loop.run_until_complete(self._send_and_collect_async(frame, timeout))
+
+    def send_hid_report(self, frame: bytes, quiet_s: float = 0.4) -> bytes:
+        """Send a HID-report frame that the firmware deliberately does not ACK.
+
+        Since bf30ece the firmware routes CH9329 HID reports (0x02/0x03/0x04/
+        0x05) with BLE_CH9329_RESP_NONE: an ACK per report would crowd out the
+        inbound stream (see APP/peripheral.c ble_usb_ServiceEvt).  Silence is
+        the expected, correct behaviour.
+        """
+        async def _send():
+            self.notifications.clear()
+            self._notify_event.clear()
+            await self.client.write_gatt_char(RX_CHAR_UUID, frame, response=False)
+            await asyncio.sleep(quiet_s)
+            return bytes(self.notifications)
+        return self.loop.run_until_complete(_send())
 
     async def _wait_complete(self):
         """Wait until no new notifications arrive for 200ms."""
@@ -251,79 +280,53 @@ class TestBLEConnection:
         # Press 'a' (keycode 0x04)
         payload = bytes([0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00])
         frame = build_ch9329(0x00, CMD_KB_GENERAL, payload)
-        resp = ble_client.send_and_collect(frame)
-        parsed = parse_ch9329(resp)
-        assert parsed is not None, f"No response for keyboard press"
-        assert parsed["cmd"] == (CMD_KB_GENERAL | RESP_OFFSET)
-        assert parsed["payload"][0] == 0x00  # STATUS_SUCCESS
+        _assert_hid_silent(ble_client, frame, "keyboard press")
 
         # Release
         payload = bytes([0x00] * 8)
         frame = build_ch9329(0x00, CMD_KB_GENERAL, payload)
-        resp = ble_client.send_and_collect(frame)
-        parsed = parse_ch9329(resp)
-        assert parsed is not None
-        assert parsed["payload"][0] == 0x00
+        _assert_hid_silent(ble_client, frame, "keyboard release")
 
     def test_keyboard_with_modifier(self, ble_client):
         """Ctrl+A over BLE."""
         payload = bytes([0x01, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00])
         frame = build_ch9329(0x00, CMD_KB_GENERAL, payload)
-        resp = ble_client.send_and_collect(frame)
-        parsed = parse_ch9329(resp)
-        assert parsed is not None
-        assert parsed["cmd"] == (CMD_KB_GENERAL | RESP_OFFSET)
-        assert parsed["payload"][0] == 0x00
+        _assert_hid_silent(ble_client, frame, "ctrl+a press")
 
         # Release
         payload = bytes([0x00] * 8)
         frame = build_ch9329(0x00, CMD_KB_GENERAL, payload)
-        ble_client.send_and_collect(frame)
+        _assert_hid_silent(ble_client, frame, "ctrl+a release")
 
     def test_absolute_mouse(self, ble_client):
         """Absolute mouse move (0x04) over BLE — 7-byte payload."""
         payload = bytes([0x00, 0x00, 0xF4, 0x01, 0x2C, 0x01, 0x00])
         frame = build_ch9329(0x00, CMD_MS_ABS, payload)
-        resp = ble_client.send_and_collect(frame)
-        parsed = parse_ch9329(resp)
-        assert parsed is not None, f"No response for absolute mouse"
-        assert parsed["cmd"] == (CMD_MS_ABS | RESP_OFFSET)
-        assert parsed["payload"][0] == 0x00
+        _assert_hid_silent(ble_client, frame, "absolute mouse")
 
     def test_relative_mouse(self, ble_client):
         """Relative mouse move (0x05) over BLE."""
         payload = bytes([0x00, 0x00, 10, 20, 0x00])
         frame = build_ch9329(0x00, CMD_MS_REL, payload)
-        resp = ble_client.send_and_collect(frame)
-        parsed = parse_ch9329(resp)
-        assert parsed is not None
-        assert parsed["cmd"] == (CMD_MS_REL | RESP_OFFSET)
-        assert parsed["payload"][0] == 0x00
+        _assert_hid_silent(ble_client, frame, "relative mouse")
 
     def test_relative_mouse_wheel(self, ble_client):
         """Relative mouse scroll wheel over BLE."""
         payload = bytes([0x00, 0x00, 0x00, 0x00, 0x03])
         frame = build_ch9329(0x00, CMD_MS_REL, payload)
-        resp = ble_client.send_and_collect(frame)
-        parsed = parse_ch9329(resp)
-        assert parsed is not None
-        assert parsed["cmd"] == (CMD_MS_REL | RESP_OFFSET)
+        _assert_hid_silent(ble_client, frame, "relative mouse wheel")
 
     def test_media_key(self, ble_client):
         """Media key (0x03) over BLE."""
         # Volume Up
         payload = bytes([0x02, 0x01, 0x00, 0x00])
         frame = build_ch9329(0x00, CMD_KB_MEDIA, payload)
-        resp = ble_client.send_and_collect(frame)
-        parsed = parse_ch9329(resp)
-        assert parsed is not None
-        assert parsed["cmd"] == (CMD_KB_MEDIA | RESP_OFFSET)
-        assert parsed["payload"][0] == 0x00
+        _assert_hid_silent(ble_client, frame, "media key press")
 
         # Release
         payload = bytes([0x02, 0x00, 0x00, 0x00])
         frame = build_ch9329(0x00, CMD_KB_MEDIA, payload)
-        ble_client.send_and_collect(frame)
+        _assert_hid_silent(ble_client, frame, "media key release")
 
     def test_get_para_cfg(self, ble_client):
         """Get parameter config (0x08) over BLE."""
@@ -354,15 +357,12 @@ class TestBLEConnection:
             # Press
             payload = bytes([0x00, 0x00, key, 0x00, 0x00, 0x00, 0x00, 0x00])
             frame = build_ch9329(0x00, CMD_KB_GENERAL, payload)
-            resp = ble_client.send_and_collect(frame, timeout=2.0)
-            parsed = parse_ch9329(resp)
-            assert parsed is not None, f"No response for key 0x{key:02X}"
-            assert parsed["payload"][0] == 0x00
+            _assert_hid_silent(ble_client, frame, f"key 0x{key:02X} press")
 
             # Release
             payload = bytes([0x00] * 8)
             frame = build_ch9329(0x00, CMD_KB_GENERAL, payload)
-            ble_client.send_and_collect(frame, timeout=2.0)
+            _assert_hid_silent(ble_client, frame, f"key 0x{key:02X} release")
 
     def test_invalid_command(self, ble_client):
         """Invalid command should return error or be rejected."""
@@ -392,8 +392,6 @@ class TestBLEConnection:
         """Keyboard command with wrong payload length returns error."""
         payload = bytes([0x00, 0x00, 0x04])  # Only 3 bytes, need 8
         frame = build_ch9329(0x00, CMD_KB_GENERAL, payload)
-        resp = ble_client.send_and_collect(frame)
-        parsed = parse_ch9329(resp)
-        assert parsed is not None
-        assert parsed["cmd"] == (CMD_KB_GENERAL | 0xC0)  # Error
-        assert parsed["payload"][0] == 0xE5  # STATUS_ERR_PARAM
+        # Malformed HID reports are routed with BLE_CH9329_RESP_NONE too,
+        # so no error frame is emitted over BLE; just check the link survives.
+        _assert_hid_silent(ble_client, frame, "wrong-length keyboard report")
