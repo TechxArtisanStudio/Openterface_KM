@@ -146,18 +146,22 @@ void CH9329_Cmd_GetInfo_Reply(uint8_t addr)
     /* Hardware selector: mirrors the board version (1 = KVM-GO,
      * 2 = MiniKVM, 3 = KeyMod). */
     data[0] = version;
-    /* Device connection / enumeration status */
+    /* Device connection / enumeration status 
+     * USBFS_Connect is set on successful enumeration and cleared on:
+     * - BUS_RESET interrupt
+     * - SUSPEND timeout (5s without activity)
+     * - Endpoint busy timeout check (called from main loop) */
     if (USBFS_Connect == 1) {
         data[1] = 0x01;   // Connected (enumerated)
     } else {
         data[1] = 0x00;   // Not connected
     }
     data[2] = Keyboard_GetLEDStatus() & 0x07; // bit2-bit0: LED status
-    data[3] = 0x06; // bit6 placeholder
-    data[4] = 0x00; // bit5 placeholder
-    data[5] = 0x00; // bit4 placeholder
-    data[6] = 0x00; // bit3 placeholder
-    data[7] = 0x00; // bit3 placeholder
+    data[3] = FIRMWARE_VERSION; // Firmware version
+    data[4] = 0x00; // Reserved
+    data[5] = 0x00; // Reserved
+    data[6] = 0x00; // Reserved
+    data[7] = 0x00; // Reserved
     CH9329_SendResponse(addr, CMD_GET_INFO , data, 8, 1);
 }
 

@@ -155,6 +155,7 @@ extern volatile uint8_t  USBFS_DevAddr;
 extern volatile uint8_t  USBFS_DevSleepStatus;
 extern volatile uint8_t  USBFS_DevEnumStatus;
 extern volatile uint8_t  USBFS_Connect;
+extern volatile uint32_t USBFS_LastActivityTime;
 /* HID Class Command */
 extern volatile uint8_t  USBFS_HidIdle[ 4 ];
 extern volatile uint8_t  USBFS_HidProtocol[ 4 ];

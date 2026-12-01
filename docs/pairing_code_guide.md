@@ -260,6 +260,7 @@ The `matches_device()` function accepts `name_matches` and `service_uuid` as con
 |--------|---------|------------------|
 | **Default PIN** | 666666 | Flash (ble_pair_config.c) or CH9329 0x22/0x04 |
 | **Max Bonds** | 1 | Flash (ble_pair_config.c) or CH9329 0x22/0x05 |
+| **Visibility After Pairing** | 0 (always visible) | Flash (ble_pair_config.c) or CH9329 0x22/0x08 (USB only) |
 | **BLE Device Name** | Board-dependent | Flash (ble_name_config.c) or CH9329 0x23 |
 | **Matching Aliases** | kvm-go, keymod, openterface | tools/ble_eth_tunnel.py |
 | **Service UUID** | 0000fff0-0000-1000-8000-00805f9b34fb | tools/ble_eth_tunnel.py (must match firmware) |
@@ -269,7 +270,7 @@ The `matches_device()` function accepts `name_matches` and `service_uuid` as con
 ## 7. Key Code References
 
 ### Firmware
-- `APP/ble_pair_config.c` - Flash-persistent pairing config (PIN, bonds)
+- `APP/ble_pair_config.c` - Flash-persistent pairing config (PIN, bonds, visibility)
 - `APP/ble_name_config.c` - Flash-persistent BLE name
 - `APP/peripheral.c` - BLE initialization, security commands (0x22)
 - `APP/include/ble_pair_config.h` - Pairing config headers/defines
