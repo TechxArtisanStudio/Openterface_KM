@@ -214,31 +214,67 @@ def _ps(bench, command: str) -> str:
     return ssh_run(bench.ssh, f'powershell -NoProfile -Command "{command}"', timeout=25)
 
 
+_posix_target_cache: dict[str, bool] = {}
+
+
+def _target_is_posix(bench) -> bool:
+    """True when the target answers a POSIX shell rather than PowerShell.
+
+    The suite grew up against a Windows target; the bench is Fedora now. The
+    two address-plan checks below read the target's own routing table, so they
+    ask `ip` when PowerShell is not installed instead of failing on the tool.
+    """
+    cached = _posix_target_cache.get(bench.ssh)
+    if cached is None:
+        cached = not ssh_run(bench.ssh, "command -v powershell", timeout=10).strip()
+        _posix_target_cache[bench.ssh] = cached
+    return cached
+
+
+def _target_addr(bench):
+    """(prefixlen, ifname) holding TARGET_IP on the target itself, or (None, None)."""
+    if _target_is_posix(bench):
+        for line in ssh_run(bench.ssh, "ip -o -4 addr show", timeout=10).splitlines():
+            fields = line.split()
+            if len(fields) >= 4 and fields[3].startswith(f"{TARGET_IP}/"):
+                return fields[3].split("/", 1)[1], fields[1].split("@")[0]
+        return None, None
+    prefix = _ps(bench,
+                 f"Get-NetIPAddress -IPAddress {TARGET_IP} -ErrorAction SilentlyContinue "
+                 "| Select-Object -ExpandProperty PrefixLength").strip()
+    idx = _ps(bench,
+              f"(Get-NetIPAddress -IPAddress {TARGET_IP}).InterfaceIndex").strip()
+    return (prefix.split()[0] if prefix else None), (idx or None)
+
+
 def test_target_holds_the_planned_address(bench):
     """The target answered DHCP (or is pinned) at .2 with a /24 mask."""
-    out = _ps(bench,
-              f"Get-NetIPAddress -IPAddress {TARGET_IP} -ErrorAction SilentlyContinue "
-              "| Select-Object -ExpandProperty PrefixLength")
-    assert out.strip(), (
+    prefix, _ifname = _target_addr(bench)
+    assert prefix, (
         f"target has no {TARGET_IP}: the firmware's DHCP server did not answer "
         f"and the address-plan fallback did not run"
     )
-    assert out.strip().split()[0] == "24", f"target prefix {out.strip()}, expected 24"
+    assert prefix == "24", f"target prefix {prefix}, expected 24"
 
 
 def test_target_has_no_default_route_on_the_bridge(bench):
     """Option 3 (router) is never sent, so the target must not route via us.
 
     A gateway here would silently pull the target's internet traffic into the
-    dongle — the one thing the address plan is designed to prevent.
+    dongle, the one thing the address plan is designed to prevent.
     """
-    idx = _ps(bench,
-              f"(Get-NetIPAddress -IPAddress {TARGET_IP}).InterfaceIndex").strip()
-    assert idx.isdigit(), f"no interface index for {TARGET_IP}: {idx!r}"
-    routes = _ps(bench,
-                 f"Get-NetRoute -InterfaceIndex {idx} -DestinationPrefix 0.0.0.0/0 "
-                 "-ErrorAction SilentlyContinue | Select-Object -ExpandProperty NextHop")
-    assert not routes.strip(), f"target bridge interface {idx} has a default route: {routes}"
+    _prefix, ifname = _target_addr(bench)
+    assert ifname, f"no interface holds {TARGET_IP} on the target"
+    if _target_is_posix(bench):
+        routes = ssh_run(bench.ssh, f"ip route show default dev {ifname}",
+                         timeout=10).strip()
+    else:
+        routes = _ps(bench,
+                     f"Get-NetRoute -InterfaceIndex {ifname} "
+                     "-DestinationPrefix 0.0.0.0/0 "
+                     "-ErrorAction SilentlyContinue "
+                     "| Select-Object -ExpandProperty NextHop").strip()
+    assert not routes, f"target bridge interface {ifname} has a default route: {routes}"
 
 
 def test_target_dhcp_identity(bench):
@@ -252,6 +288,10 @@ def test_target_dhcp_identity(bench):
     above, which run on every run. Keep this for a target left on DHCP, which is
     what a fresh machine looks like.
     """
+    if _target_is_posix(bench):
+        pytest.skip("the target's DHCP identity is read with PowerShell only; "
+                    "the option set is covered from the host side by "
+                    "test_host_lease_*")
     enabled = _ps(bench,
                   f"(Get-NetAdapter -InterfaceIndex "
                   f"(Get-NetIPAddress -IPAddress {TARGET_IP}).InterfaceIndex)"
