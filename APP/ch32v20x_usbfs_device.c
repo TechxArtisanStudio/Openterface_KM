@@ -25,6 +25,7 @@
 #include "include/ecm_bridge.h"
 #include "include/ble_eth_protocol.h"
 #include "include/usb_mode_config.h"
+#include "include/km_ring.h"  /* For Queue_Push_Response */
 /*******************************************************************************/
 /* Variable Definition */
 
@@ -49,7 +50,10 @@ volatile uint32_t USBFS_LastActivityTime;
 
 /* USB connection timeout: if no activity for this duration, consider disconnected.
  * This handles cases where the host disconnects without triggering BUS_RESET. */
-#define USB_CONNECT_TIMEOUT_MS 5000
+#define USB_CONNECT_TIMEOUT_MS 2000  // Reduced to 2 seconds for faster detection
+
+/* Flag to track if we need to send a connection status update */
+static volatile uint8_t USB_ConnectStatusChanged = 0;
 /* HID Class Command */
 volatile uint8_t  USBFS_HidIdle[ 4 ];
 volatile uint8_t  USBFS_HidProtocol[ 4 ];
@@ -1373,6 +1377,11 @@ void USBFS_IRQHandler( void )
                         case USB_SET_CONFIGURATION:
                             USBFS_DevConfig = (uint8_t)( USBFS_SetupReqValue & 0xFF );
                             USBFS_DevEnumStatus = 0x01;
+                            
+                            /* Mark connection status change if we were previously disconnected */
+                            if(!USBFS_Connect) {
+                                USB_ConnectStatusChanged = 1;
+                            }
                             USBFS_Connect = 0x01;
                             break;
 
@@ -1782,11 +1791,18 @@ void USBFS_IRQHandler( void )
     else if( intflag & USBFS_UIF_BUS_RST )
     {
         /* usb reset interrupt processing */
+        uint8_t old_connect = USBFS_Connect;
+        
         USBFS_DevConfig = 0;
         USBFS_DevAddr = 0;
         USBFS_DevSleepStatus = 0;
         USBFS_DevEnumStatus = 0;
         USBFS_Connect = 0;
+
+        /* Mark connection status change if we were previously connected */
+        if(old_connect) {
+            USB_ConnectStatusChanged = 1;
+        }
 
         USBFSD->DEV_ADDR = 0;
         USBFS_Device_Endp_Init( );
@@ -1927,9 +1943,69 @@ uint32_t USBFS_CheckEndpointBusyTimeout( void )
      * This handles cases where the host physically disconnects without BUS_RESET. */
     if( USBFS_Connect && (now - USBFS_LastActivityTime > USB_CONNECT_TIMEOUT_MS) )
     {
+        uint8_t old_state = USBFS_Connect;
         USBFS_Connect = 0;
         USBFS_DevEnumStatus = 0;
+        
+        /* Mark that connection status has changed - will trigger status update push */
+        if(old_state != USBFS_Connect) {
+            USB_ConnectStatusChanged = 1;
+        }
     }
 
     return recovered;
+}
+
+/*********************************************************************
+ * @fn      USBFS_PushConnectionStatusUpdate
+ *
+ * @brief   Push a 0x01 Get Info response when connection status changes.
+ *          This allows the host to immediately detect disconnection
+ *          without waiting for the next poll.
+ *
+ * @return  none
+ */
+void USBFS_PushConnectionStatusUpdate(void)
+{
+    extern volatile uint8_t Keyboard_LED_Status;
+    uint8_t data[8] = {0};
+    uint8_t packet[64];
+    uint8_t index = 0;
+
+    if(!USB_ConnectStatusChanged) {
+        return;  /* No change, nothing to push */
+    }
+
+    /* Build 0x01 Get Info response */
+    data[0] = version;  /* Hardware version */
+    data[1] = USBFS_Connect ? 0x01 : 0x00;  /* Connection status */
+    data[2] = Keyboard_GetLEDStatus() & 0x07;  /* LED status */
+    data[3] = FIRMWARE_VERSION;  /* Firmware version */
+    data[4] = 0x00;  /* Reserved */
+    data[5] = 0x00;  /* Reserved */
+    data[6] = 0x00;  /* Reserved */
+    data[7] = 0x00;  /* Reserved */
+
+    /* Build CH9329 frame: 57 AB 00 81 08 <payload> <checksum> */
+    packet[index++] = 0x57;  /* FRAME_HEAD1 */
+    packet[index++] = 0xAB;  /* FRAME_HEAD2 */
+    packet[index++] = 0x00;  /* Address */
+    packet[index++] = CMD_GET_INFO | 0x80;  /* Command response (positive) */
+    packet[index++] = 8;  /* Payload length */
+    
+    memcpy(&packet[index], data, 8);
+    index += 8;
+
+    /* Calculate checksum */
+    uint8_t checksum = 0;
+    for(uint8_t i = 0; i < index; i++) {
+        checksum += packet[i];
+    }
+    packet[index++] = checksum;
+
+    /* Push to response queue */
+    Queue_Push_Response(packet, index);
+
+    /* Clear the flag */
+    USB_ConnectStatusChanged = 0;
 }

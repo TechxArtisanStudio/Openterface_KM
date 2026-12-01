@@ -79,6 +79,9 @@ void Main_Circulation(void)
          */
         USBFS_CheckEndpointBusyTimeout();
 
+        /* Push connection status update if changed (event-driven notification) */
+        USBFS_PushConnectionStatusUpdate();
+
 #if defined(ENABLE_BLE) && version == 3
         Button_Poll();
 #endif
