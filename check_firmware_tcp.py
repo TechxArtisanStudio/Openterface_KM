@@ -86,7 +86,7 @@ if __name__ == '__main__':
     if version is not None:
         print(f"\n{'=' * 60}")
         print(f"✓ Firmware version: {version} (0x{version:02X})")
-        if version == 0x05:
+        if version == 0x06:
             print("✓ This is the latest firmware version!")
         print(f"{'=' * 60}")
         sys.exit(0)

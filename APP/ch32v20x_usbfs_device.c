@@ -45,6 +45,11 @@ volatile uint8_t  USBFS_DevAddr;
 volatile uint8_t  USBFS_DevSleepStatus;
 volatile uint8_t  USBFS_DevEnumStatus;
 volatile uint8_t  USBFS_Connect;
+volatile uint32_t USBFS_LastActivityTime;
+
+/* USB connection timeout: if no activity for this duration, consider disconnected.
+ * This handles cases where the host disconnects without triggering BUS_RESET. */
+#define USB_CONNECT_TIMEOUT_MS 5000
 /* HID Class Command */
 volatile uint8_t  USBFS_HidIdle[ 4 ];
 volatile uint8_t  USBFS_HidProtocol[ 4 ];
@@ -692,6 +697,9 @@ void USBFS_IRQHandler( void )
 
     if( intflag & USBFS_UIF_TRANSFER )
     {
+        /* Update last activity time on any USB transfer */
+        USBFS_LastActivityTime = systick_ms;
+
         switch( intst & USBFS_UIS_TOKEN_MASK )
         {
             /* data-in stage processing */
@@ -1804,6 +1812,9 @@ void USBFS_IRQHandler( void )
         if( USBFSD->MIS_ST & USBFS_UMS_SUSPEND )
         {
             USBFS_DevSleepStatus |= 0x02;
+            /* When entering suspend, mark as disconnected after timeout.
+             * The host may have physically disconnected without BUS_RESET. */
+            USBFS_LastActivityTime = systick_ms - USB_CONNECT_TIMEOUT_MS;
             /* Do NOT enter STOP mode here. STOP mode stops the entire MCU,
              * making it unable to respond to Host USB requests, which causes
              * the Host to disconnect the device (error -71 on reconnect).
@@ -1911,5 +1922,14 @@ uint32_t USBFS_CheckEndpointBusyTimeout( void )
             }
         }
     }
+
+    /* Check USB connection timeout: if no activity for too long, mark as disconnected.
+     * This handles cases where the host physically disconnects without BUS_RESET. */
+    if( USBFS_Connect && (now - USBFS_LastActivityTime > USB_CONNECT_TIMEOUT_MS) )
+    {
+        USBFS_Connect = 0;
+        USBFS_DevEnumStatus = 0;
+    }
+
     return recovered;
 }

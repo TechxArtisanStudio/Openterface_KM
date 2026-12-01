@@ -101,10 +101,12 @@ Returns a fixed 8-byte payload:
 | 0 | Hardware selector (board version): `0x01` = KVM-GO, `0x02` = MiniKVM, `0x03` = KeyMod |
 | 1 | Target USB enumeration state: `0x01` connected, `0x00` not connected |
 | 2 | Keyboard LED bits (`CapsLock`, `NumLock`, `ScrollLock`) |
-| 3 | Firmware version number (e.g., `0x05` = version 5) |
+| 3 | Firmware version number (e.g., `0x06` = version 6) |
 | 4..7 | Reserved / placeholder bytes |
 
 This is used as a compact device-status query, not just a static version read.
+
+**USB Connection Detection:** The firmware now uses activity-based timeout detection to accurately report USB target connection status. If no USB activity is detected for 5 seconds, the device is considered disconnected even if BUS_RESET hasn't been triggered. This handles cases where the host physically disconnects without proper USB protocol signaling.
 
 ### `0x02` Keyboard Report
 
