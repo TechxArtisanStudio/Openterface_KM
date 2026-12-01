@@ -18,6 +18,10 @@ Usage:
     python3 tools/ctrl_board.py flash <firmware.bin>  # full ISP flash cycle
     python3 tools/ctrl_board.py status          # show USB devices
     python3 tools/ctrl_board.py verify          # verify firmware is running
+    python3 tools/ctrl_board.py recover         # retry a wedged board, no replug
+
+A whole sequence (e.g. `isp on` = power off, BOOT high, power on) is sent over
+ONE port open instead of one open per frame. See run_plan() for why.
 
 Exit codes: 0 ok, 1 command failed, 2 control board wedged (replug its USB).
 """
@@ -25,6 +29,7 @@ Exit codes: 0 ok, 1 command failed, 2 control board wedged (replug its USB).
 import argparse
 import fcntl
 import glob
+import json
 import os
 import platform
 import re
@@ -59,9 +64,17 @@ BAUD = 460800
 IOSSIOSPEED = 0x80045402
 
 # A wedged control board re-enumerates on every open() and never returns, and
-# no timeout can interrupt that syscall in-process. Each frame is therefore
-# exchanged in a child process that can be killed.
+# no timeout can interrupt that syscall in-process. A whole command sequence is
+# therefore exchanged in one child process that can be killed.
 OPEN_TIMEOUT = 4.0
+
+# Extra slack on top of the plan's own delays before the child is killed.
+SESSION_SLACK = 6.0
+
+# Last successfully applied output state, so `recover` can re-assert it after
+# the control board restarts (its GPIOs come back at their defaults).
+STATE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                          ".ctrl_state.json")
 
 
 # ── Helpers ─────────────────────────────────────────────────────────────────
@@ -126,68 +139,163 @@ def open_raw(port, baud=BAUD):
     return fd
 
 
+def _read_resp(fd, wait=0.6):
+    """Read up to 7 bytes from an open fd, or until `wait` seconds pass."""
+    resp = b""
+    deadline = time.monotonic() + wait
+    while len(resp) < 7:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            break
+        r, _, _ = select.select([fd], [], [], left)
+        if not r:
+            break
+        try:
+            resp += os.read(fd, 32)
+        except BlockingIOError:
+            continue
+    return resp
+
+
 def exchange(port, frame, wait=0.6):
-    """Write `frame`, read up to 7 bytes or until `wait` seconds pass."""
+    """One-shot open/write/read. Kept for ad-hoc probing; see run_plan()."""
     fd = open_raw(port)
     try:
         termios.tcflush(fd, termios.TCIOFLUSH)
         os.write(fd, frame)
-        resp = b""
-        deadline = time.monotonic() + wait
-        while len(resp) < 7:
-            left = deadline - time.monotonic()
-            if left <= 0:
-                break
-            r, _, _ = select.select([fd], [], [], left)
-            if not r:
-                break
-            try:
-                resp += os.read(fd, 32)
-            except BlockingIOError:
-                continue
+        return _read_resp(fd, wait)
     finally:
         os.close(fd)
-    return resp
 
 
 class PortWedged(RuntimeError):
     """The control board's USB side stopped answering the open() call."""
 
 
-def send_cmd(port, cmd, label="", retries=3):
-    """Send a command frame and require the board's ACK.
+class Step:
+    """One frame of a plan: what to send, its label, and the delay before it."""
 
-    The board answers `57 AB 00 <cmd|0x80> 01 <state> <sum>`, so silence and a
-    garbled frame are both detectable. Earlier versions wrote the frame and
-    printed the label unconditionally: at the wrong baud rate the board simply
-    ignores the frame and the tool still reported success.
+    __slots__ = ("cmd", "label", "gap_ms")
 
-    The exchange runs in a child process: when the control board's USB side is
-    wedged, opening the port never returns, and an in-process watchdog cannot
-    interrupt that syscall. The child can be killed.
+    def __init__(self, cmd, label="", gap_ms=0):
+        self.cmd, self.label, self.gap_ms = cmd, label, gap_ms
+
+
+def _session_child(port):
+    """Child entry point: send a whole plan over ONE open, print JSON results.
+
+    Opening the port once per sequence instead of once per frame is the whole
+    point. Linux's cdc_acm sends SET_LINE_CODING and SET_CONTROL_LINE_STATE on
+    every open() (and drops DTR on close); the control board firmware does not
+    handle those requests cleanly and cannot recover from a stalled endpoint.
+    A `isp on` used to open/close ten-plus times, so each run was ten-plus
+    chances to wedge the board. One open for the sequence removes nearly all
+    of them.
     """
-    if label:
-        print(f"  {label}")
+    plan = json.load(sys.stdin)
+    try:
+        fd = open_raw(port)
+    except OSError as exc:
+        json.dump({"open_error": "%s: %s" % (exc.__class__.__name__, exc)},
+                  sys.stdout)
+        return
+
+    results = []
+    try:
+        for step in plan:
+            if step.get("gap_ms"):
+                time.sleep(step["gap_ms"] / 1000.0)
+            try:
+                termios.tcflush(fd, termios.TCIOFLUSH)
+                os.write(fd, bytes.fromhex(step["frame"]))
+                results.append({"resp": _read_resp(fd, step.get("wait", 0.6)).hex()})
+            except OSError as exc:
+                results.append({"resp": "", "err": str(exc)})
+    finally:
+        os.close(fd)
+    json.dump({"results": results}, sys.stdout)
+
+
+def _acked(step, resp):
+    """The board answers `57 AB 00 <cmd|0x80> 01 <state> <sum>`."""
+    return (len(resp) >= 7 and resp[0] == 0x57 and resp[1] == 0xAB
+            and resp[3] == (step.cmd[3] | 0x80)
+            and (sum(resp[:6]) & 0xFF) == resp[6])
+
+
+def run_plan(port, steps, retries=2):
+    """Apply `steps` over a single port open; return True if all were acked.
+
+    Silence and a garbled frame are both detectable: earlier versions wrote
+    the frame and printed the label unconditionally, so at the wrong baud rate
+    the board ignored the frame and the tool still reported success.
+
+    Retries replay the whole plan rather than single frames -- one extra open
+    per retry, and re-applying an idempotent power/BOOT sequence is harmless.
+    """
+    timeout = OPEN_TIMEOUT + SESSION_SLACK + sum(s.gap_ms for s in steps) / 1000.0
+    payload = json.dumps([{"frame": s.cmd.hex(), "gap_ms": s.gap_ms}
+                          for s in steps])
+
     for attempt in range(1, retries + 1):
         try:
             proc = subprocess.run(
-                [sys.executable, os.path.abspath(__file__), "--exchange", port, cmd.hex()],
-                capture_output=True, text=True, timeout=OPEN_TIMEOUT,
+                [sys.executable, os.path.abspath(__file__), "--session", port],
+                input=payload, capture_output=True, text=True, timeout=timeout,
             )
-            resp = bytes.fromhex(proc.stdout.strip() or "")
-            err = proc.stderr.strip()
         except subprocess.TimeoutExpired:
             raise PortWedged(port)
 
-        ok = (len(resp) >= 7 and resp[0] == 0x57 and resp[1] == 0xAB
-              and resp[3] == (cmd[3] | 0x80) and (sum(resp[:6]) & 0xFF) == resp[6])
+        try:
+            data = json.loads(proc.stdout or "{}")
+        except ValueError:
+            data = {}
+        if data.get("open_error"):
+            print(f"    open failed: {data['open_error']}")
+            data = {}
+
+        results = data.get("results") or []
+        if len(results) != len(steps):
+            tail = (proc.stderr or "").strip().splitlines()
+            print(f"    session lost (attempt {attempt}): "
+                  f"{tail[-1][:110] if tail else 'no output'}")
+            time.sleep(0.3)
+            continue
+
+        ok = True
+        for step, res in zip(steps, results):
+            if step.label:
+                print(f"  {step.label}")
+            resp = bytes.fromhex(res.get("resp") or "")
+            if _acked(step, resp):
+                print(f"    ack {resp[:7].hex().upper()}")
+            else:
+                detail = resp.hex().upper() if resp else (res.get("err") or "-")
+                print(f"    no ack (attempt {attempt}, got {detail})")
+                ok = False
         if ok:
-            print(f"    ack {resp[:7].hex().upper()}")
-            return resp
-        detail = resp.hex().upper() if resp else (err.splitlines()[-1] if err else "-")
-        print(f"    no ack (attempt {attempt}, got {detail})")
-        time.sleep(0.2)
-    return None
+            return True
+        time.sleep(0.2 * attempt)
+    return False
+
+
+def _load_state():
+    try:
+        with open(STATE_PATH) as fh:
+            return json.load(fh)
+    except Exception:
+        return {}
+
+
+def _save_state(**kw):
+    """Remember the applied output state so `recover` can restore it."""
+    state = _load_state()
+    state.update({k: v for k, v in kw.items() if v is not None})
+    try:
+        with open(STATE_PATH, "w") as fh:
+            json.dump(state, fh)
+    except OSError:
+        pass
 
 
 def usb_devices():
@@ -233,16 +341,23 @@ def usb_filter(patterns):
 
 def cmd_power(port, state):
     """Power the target on or off."""
-    if state == "on":
-        return bool(send_cmd(port, CMD_POWER_ON, "Power ON"))
-    return bool(send_cmd(port, CMD_POWER_OFF, "Power OFF"))
+    on = state == "on"
+    step = Step(CMD_POWER_ON if on else CMD_POWER_OFF,
+                "Power %s" % ("ON" if on else "OFF"))
+    ok = run_plan(port, [step])
+    if ok:
+        _save_state(power=state)
+    return ok
 
 
 def cmd_boot(port, state):
     """Set BOOT pin high or low."""
-    if state == "high":
-        return bool(send_cmd(port, CMD_BOOT_HIGH, "BOOT → HIGH"))
-    return bool(send_cmd(port, CMD_BOOT_LOW, "BOOT → LOW"))
+    step = Step(CMD_BOOT_HIGH if state == "high" else CMD_BOOT_LOW,
+                "BOOT → %s" % state.upper())
+    ok = run_plan(port, [step])
+    if ok:
+        _save_state(boot=state)
+    return ok
 
 
 def _wait_usb(patterns, timeout):
@@ -257,12 +372,15 @@ def _wait_usb(patterns, timeout):
 
 
 def cmd_isp_on(port):
-    """Enter ISP mode: power OFF → BOOT HIGH → power ON."""
+    """Enter ISP mode: power OFF → BOOT HIGH → power ON, over one port open."""
     print("Entering ISP mode...")
-    ok = bool(send_cmd(port, CMD_POWER_OFF, "1. Power OFF"))
-    time.sleep(1)
-    ok = bool(send_cmd(port, CMD_BOOT_HIGH, "2. BOOT → HIGH")) and ok
-    ok = bool(send_cmd(port, CMD_POWER_ON, "3. Power ON")) and ok
+    ok = run_plan(port, [
+        Step(CMD_POWER_OFF, "1. Power OFF"),
+        Step(CMD_BOOT_HIGH, "2. BOOT → HIGH", gap_ms=1000),
+        Step(CMD_POWER_ON, "3. Power ON"),
+    ])
+    if ok:
+        _save_state(power="on", boot="high")
 
     dev = _wait_usb(["55e0"], 8)
     if dev:
@@ -276,13 +394,15 @@ def cmd_isp_on(port):
 
 
 def cmd_isp_off(port):
-    """Exit ISP mode: BOOT LOW → power cycle."""
+    """Exit ISP mode: BOOT LOW → power cycle, over one port open."""
     print("Exiting ISP mode...")
-    ok = bool(send_cmd(port, CMD_BOOT_LOW, "1. BOOT → LOW"))
-    time.sleep(1)
-    ok = bool(send_cmd(port, CMD_POWER_OFF, "2. Power OFF")) and ok
-    time.sleep(1)
-    ok = bool(send_cmd(port, CMD_POWER_ON, "3. Power ON")) and ok
+    ok = run_plan(port, [
+        Step(CMD_BOOT_LOW, "1. BOOT → LOW"),
+        Step(CMD_POWER_OFF, "2. Power OFF", gap_ms=1000),
+        Step(CMD_POWER_ON, "3. Power ON", gap_ms=1000),
+    ])
+    if ok:
+        _save_state(power="on", boot="low")
 
     # NCM builds report 0xfe0c, the HID-only build 0xfe00; the product string
     # is the same in both, and is what distinguishes the target from the
@@ -401,6 +521,63 @@ def cmd_verify():
         sys.exit(1)
 
 
+def cmd_recover(port, attempts=5):
+    """Try to un-wedge the board without a physical replug.
+
+    Only opening the port is retried first: a failing open() is the symptom
+    that hides everything else, so there is no point sending frames into it.
+    Once the port opens, the last known output state is re-asserted (the
+    board's GPIOs come back at their defaults after it restarts), which also
+    doubles as the liveness check -- its acks are the proof.
+    """
+    print(f"Probing {port} ...")
+    for attempt in range(1, attempts + 1):
+        if not os.path.exists(port):
+            print(f"  attempt {attempt}/{attempts}: {port} not present")
+            time.sleep(0.3 * attempt)
+            continue
+        try:
+            proc = subprocess.run(
+                [sys.executable, os.path.abspath(__file__), "--session", port],
+                input="[]", capture_output=True, text=True, timeout=OPEN_TIMEOUT,
+            )
+        except subprocess.TimeoutExpired:
+            print(f"  attempt {attempt}/{attempts}: open() hung (port wedged)")
+            time.sleep(0.4 * attempt)
+            continue
+
+        try:
+            data = json.loads(proc.stdout or "{}")
+        except ValueError:
+            data = {}
+        if data.get("open_error"):
+            print(f"  attempt {attempt}/{attempts}: {data['open_error']}")
+            time.sleep(0.4 * attempt)
+            continue
+
+        print(f"  port reopened on attempt {attempt}")
+        state = _load_state()
+        steps = []
+        if state.get("boot"):
+            steps.append(Step(
+                CMD_BOOT_HIGH if state["boot"] == "high" else CMD_BOOT_LOW,
+                f"re-assert BOOT {state['boot'].upper()}"))
+        if state.get("power"):
+            steps.append(Step(
+                CMD_POWER_ON if state["power"] == "on" else CMD_POWER_OFF,
+                f"re-assert power {state['power'].upper()}"))
+        if not steps:
+            print("  no saved state to re-assert: liveness unverified.")
+            print("  Run `boot high` or `power on` to check the link.")
+            return True
+
+        print("Re-asserting last known state...")
+        return run_plan(port, steps)
+
+    wedged_hint(port)
+    return False
+
+
 # ── Main ────────────────────────────────────────────────────────────────────
 
 def wedged_hint(port):
@@ -416,7 +593,13 @@ it only reads ioreg and never opens the port.
 
 
 def main():
-    # Internal: one frame exchange, run as a child so a wedged port cannot hang.
+    # Internal: apply a whole frame plan over one open, so a wedged port
+    # cannot hang the caller. See run_plan().
+    if len(sys.argv) >= 3 and sys.argv[1] == "--session":
+        _session_child(sys.argv[2])
+        return
+
+    # Internal: one frame exchange, kept for ad-hoc probing.
     if len(sys.argv) > 3 and sys.argv[1] == "--exchange":
         sys.stdout.write(exchange(sys.argv[2], bytes.fromhex(sys.argv[3])).hex())
         return
@@ -449,6 +632,11 @@ def main():
 
     # verify
     sub.add_parser("verify", help="Verify firmware is running")
+
+    # recover
+    p_recover = sub.add_parser("recover", help="Retry a wedged board without replugging")
+    p_recover.add_argument("--attempts", type=int, default=5,
+                           help="open() attempts before giving up (default 5)")
 
     # port override
     parser.add_argument("--port", "-p", help="Serial port (auto-detect if omitted)")
@@ -485,6 +673,8 @@ def main():
         elif args.command == "flash":
             ok = cmd_flash(port, args.firmware)
             sys.exit(0 if ok else 1)
+        elif args.command == "recover":
+            sys.exit(0 if cmd_recover(port, args.attempts) else 1)
     except PortWedged:
         wedged_hint(port)
         sys.exit(2)
