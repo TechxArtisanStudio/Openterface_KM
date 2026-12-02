@@ -61,9 +61,11 @@
 #define SBP_SHARE_DISCONNECT_DELAY           640u
 
 /* Handover window bounds for 0x22 0x0D. While the window is open the previous
- * owner is locked out, so it must stay short and user-triggered. */
+ * owner is locked out, so it must stay short and user-triggered. Issuing an
+ * invite (0x22 0x0A) opens the window automatically with this default. */
 #define HANDOVER_WINDOW_MIN_SEC              10u
 #define HANDOVER_WINDOW_MAX_SEC              60u
+#define HANDOVER_WINDOW_DEFAULT_SEC          30u
 
 // Keep BLE-Eth notifications below large ATT payload sizes that corrupt on some hosts.
 #define BLE_ETH_SAFE_NOTIFY_LEN              180
@@ -717,7 +719,9 @@ static uint8_t Peripheral_WindowOpen(void)
 /*********************************************************************
  * @fn      Peripheral_OpenHandoverWindow
  *
- * @brief   Open the handover window for the invited phone (0x22 0x0D).
+ * @brief   Open the handover window for the invited phone. Called by the
+ *          invite command (0x22 0x0A, default duration) and by the explicit
+ *          window command (0x22 0x0D, app-supplied duration).
  *
  *          ROM constraint (verified against the TI-derived role layer and on
  *          hardware): a peripheral that starts advertising while a link is up
@@ -2141,13 +2145,19 @@ void Peripheral_SecurityCommand(uint8_t addr, uint8_t cmd_code, uint8_t *pdata, 
             g_inviteToken = tmos_rand() % 1000000u;
             g_inviteExpireMs = TMOS_GetSystemClock() + (uint32_t)ttl * 1000u;
             g_inviteValid = 1;
-            /* Issuing the code does not touch the current connection. When
-             * the device is idle the invite already forces open, connectable
-             * advertising (ApplyAdvVisibility guard); on a live link the app
-             * opens the handover window with 0x0D when it is time to let the
-             * invited phone in. */
+            /* Issuing the code IS the handover trigger. On a live link the
+             * handover window opens right away with the default duration,
+             * dropping the old link ~400 ms after this response leaves: a
+             * peripheral that advertises while connected can only send
+             * NONCONN advertising — phones never offer to connect to it —
+             * so the second phone can only join while the device is idle.
+             * When the device is already idle the invite simply forces open
+             * advertising through the visibility guard. 0x22 0x0D stays
+             * available to re-open the window later without a new code. */
             Peripheral_RefreshPairingMode();
-            if (peripheralConnList.connHandle == GAP_CONNHANDLE_INIT) {
+            if (peripheralConnList.connHandle != GAP_CONNHANDLE_INIT) {
+                Peripheral_OpenHandoverWindow(HANDOVER_WINDOW_DEFAULT_SEC);
+            } else {
                 Peripheral_RefreshAdvVisibility();
             }
             response[0] = STATUS_SUCCESS;
