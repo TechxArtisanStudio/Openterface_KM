@@ -20,7 +20,10 @@
 #define BLE_PAIR_DEFAULT_PIN        666666u
 #define BLE_PAIR_PIN_MAX            999999u
 
-/** Bond slots: one phone by default, configurable up to the link DB limit. */
+/** Bond slots: two phones by default (shared control), configurable 1..4.
+ *  The BLE link DB holds PERIPHERAL_MAX_CONNECTION links, so the slot limit
+ *  should stay at or below that to keep "pair a new phone" meaningful. */
+#define BLE_PAIR_DEFAULT_BONDS      2u
 #define BLE_PAIR_MIN_BONDS          1u
 #define BLE_PAIR_MAX_BONDS          4u
 
@@ -65,7 +68,7 @@ uint8_t BLE_PairConfig_GetVisibility(void);
 /** Persist a new visibility mode (any other value is rejected). */
 BLE_PairStatus_t BLE_PairConfig_SetVisibility(uint8_t visibility);
 
-/** Factory reset: drop the PIN override, restore a single bond slot and
+/** Factory reset: drop the PIN override, restore the default bond slots and
  *  make the device visible to every scanner again. */
 BLE_PairStatus_t BLE_PairConfig_ResetAll(void);
 

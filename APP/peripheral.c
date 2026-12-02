@@ -48,6 +48,23 @@
 #define INVITE_TTL_MIN_SEC                   30u
 #define INVITE_TTL_MAX_SEC                   600u
 
+/* Deferred advertising restart. The role layer tears advertising down
+ * asynchronously: a GAP_END_DISCOVERABLE_DONE_EVENT arriving after we have
+ * re-enabled advertising clears the enable flag again (AdvertOffTime == 0),
+ * so the restart must wait until that event has been processed. 320 ticks
+ * = 200 ms at the 0.625 ms tick. */
+#define SBP_ADV_RESTART_DELAY                320u
+
+/* Delay before the handover window drops the old owner's link. Only lets the
+ * 0x22 0x0D response leave over the same link (a connection event is at most
+ * 40 ms; this is a transport bound, not a race guess). 640 ticks = 400 ms. */
+#define SBP_SHARE_DISCONNECT_DELAY           640u
+
+/* Handover window bounds for 0x22 0x0D. While the window is open the previous
+ * owner is locked out, so it must stay short and user-triggered. */
+#define HANDOVER_WINDOW_MIN_SEC              10u
+#define HANDOVER_WINDOW_MAX_SEC              60u
+
 // Keep BLE-Eth notifications below large ATT payload sizes that corrupt on some hosts.
 #define BLE_ETH_SAFE_NOTIFY_LEN              180
 
@@ -148,17 +165,34 @@ static peripheralConnItem_t peripheralConnList;
 static uint16_t peripheralMTU = ATT_MTU_SIZE;
 
 /* One-time invite passkey issued by 0x22 0x0A. Consumed by the first pairing
- * that uses it, so it can only authorise one new phone. */
+ * that uses it, so it can only authorise one new phone. While an invite is
+ * live the device advertises openly (forced ALL policy + full name) so the
+ * invited phone can scan and connect; issuing the code never disturbs an
+ * existing connection. Pairing may equally use the preset fixed PIN, with or
+ * without an invite. */
 static uint32_t g_inviteToken = 0;
 static uint32_t g_inviteExpireMs = 0;
 static uint8_t  g_inviteValid = 0;
 
-/* P1.5 share window: while an invite is live, advertising is kept on even
- * with a link up (WCH GAPRole supports GAPROLE_CONNECTED_ADV), and a second
- * phone is allowed to take over the current connection instead of being
- * dropped. Filter policy / advertising data are ROM-locked while connected,
- * so BONDED visibility cannot be relaxed during the window. */
-static uint8_t  g_shareAdvertising = 0;
+/* Peer address of the current connection, refreshed on every adopt. While a
+ * handover window is open it identifies the previous owner, so the owner's
+ * window-bound reconnect can be told apart from the invited phone (0xFF addr
+ * type = no connection seen yet). */
+static uint8_t g_owner_addr_type = 0xFF;
+static uint8_t g_owner_addr[B_ADDR_LEN] = {0};
+
+/* Handover window (0x22 0x0D). While open the device advertises openly for
+ * the invited phone and the previous owner's reconnect is refused by an
+ * immediate disconnect. The window is short (10..60 s) and user-triggered;
+ * when it lapses the normal visibility policy resumes and the owner can
+ * reconnect. */
+static uint8_t  g_window_open = 0;
+static uint32_t g_window_expire_ms = 0;
+
+/* Second peripheral slot: a shared-control peer accepted while the primary
+ * link is up. Only the handle is tracked — the primary link owns the tunneled
+ * data path and the per-link timers. */
+static uint16_t g_second_conn_handle = GAP_CONNHANDLE_INIT;
 
 /* BLE-Eth notification retry backoff. app_usb_notify() fails when the BLE
  * stack has no free TX buffer; retrying immediately just spins the task.
@@ -187,6 +221,9 @@ static uint8_t g_ble_ch9329_response = 0;
 /* A visibility change while a link is up is deferred: the stack rejects
  * advertising-parameter changes on an active connection. */
 static uint8_t g_adv_visibility_pending = 0;
+
+/* Set while an advertising restart is scheduled through SBP_ADV_RESTART_EVT. */
+static uint8_t g_adv_start_pending = 0;
 /*********************************************************************
  * LOCAL FUNCTIONS
  */
@@ -202,10 +239,12 @@ static void peripheralChar4Notify(uint8_t *pValue, uint16_t len);
 static void Peripheral_RebuildAdvertData(uint8_t hide_name);
 static void Peripheral_ApplyAdvVisibility(void);
 static void Peripheral_RefreshAdvVisibility(void);
-static uint8_t Peripheral_ShareWindowActive(void);
-static void Peripheral_TryShareAdvertising(void);
-static void Peripheral_EndShareWindow(void);
+static uint8_t Peripheral_InviteActive(void);
+static void Peripheral_OpenHandoverWindow(uint8_t seconds);
+static uint8_t Peripheral_WindowOpen(void);
 static void Peripheral_AdoptConnection(gapEstLinkReqEvent_t *event);
+static uint8_t Peripheral_NotifyHandle(uint16_t conn_handle, uint8_t *SendBuf, uint8_t len);
+static uint8_t Peripheral_NotifyAllConns(uint8_t *SendBuf, uint8_t len);
 void        ble_usb_ServiceEvt(uint16_t connection_handle, ble_usb_evt_t *p_evt);
 int         RingMem_Protection(uint8_t enable);
 static void ble_eth_event_handler(ble_eth_evt_t *evt);
@@ -472,6 +511,11 @@ static void Peripheral_RefreshPairingMode(void)
     uint8_t pairMode;
 
     (void)GAPBondMgr_GetParameter(GAPBOND_BOND_COUNT, &bondCount);
+    /* Pairing is accepted exactly while a bond slot is free. Existing bonds
+     * keep reconnecting: they encrypt from a stored LTK and never send a
+     * pairing request, so NO_PAIRING does not touch them. Sharing the device
+     * with a second phone therefore requires a free slot, which the default
+     * two-slot configuration provides. */
     pairMode = (bondCount >= BLE_PairConfig_GetMaxBonds())
                    ? GAPBOND_PAIRING_MODE_NO_PAIRING
                    : GAPBOND_PAIRING_MODE_WAIT_FOR_REQ;
@@ -545,6 +589,13 @@ static void Peripheral_RebuildAdvertData(uint8_t hide_name)
  * @brief   Apply the configured visibility policy to the advertising set.
  *          Must be called with no active connection.
  *
+ * @details The enable step is deferred through SBP_ADV_RESTART_EVT. Stopping
+ *          advertising is asynchronous in the role layer: if we set the
+ *          enable flag back to TRUE in the same call, the role's own
+ *          GAP_END_DISCOVERABLE_DONE_EVENT can arrive afterwards and clear
+ *          the flag again, leaving the device permanently silent. Scheduling
+ *          the restart 200 ms out guarantees that event has been processed.
+ *
  * @return  none
  */
 static void Peripheral_ApplyAdvVisibility(void)
@@ -557,6 +608,12 @@ static void Peripheral_ApplyAdvVisibility(void)
     (void)GAPBondMgr_GetParameter(GAPBOND_BOND_COUNT, &bondCount);
     restricted = ((BLE_PairConfig_GetVisibility() == BLE_PAIR_VISIBILITY_BONDED) &&
                   (bondCount > 0u)) ? 1u : 0u;
+    /* A live invite or an open handover window always advertises openly: the
+     * invited phone is not bonded yet, so a whitelist would block its scan
+     * and connection requests. */
+    if (Peripheral_InviteActive() || g_window_open) {
+        restricted = 0u;
+    }
 
     /* Filter policy and advertising data only take effect after a stop/start. */
     (void)GAPRole_SetParameter(GAPROLE_ADVERT_ENABLED, sizeof(adv_enable), &adv_enable);
@@ -580,8 +637,11 @@ static void Peripheral_ApplyAdvVisibility(void)
 
     Peripheral_RebuildAdvertData(restricted);
 
-    adv_enable = TRUE;
-    (void)GAPRole_SetParameter(GAPROLE_ADVERT_ENABLED, sizeof(adv_enable), &adv_enable);
+    /* Deferred restart: see the function comment. If a link comes up before
+     * the event fires, the handler skips the restart and the terminate path
+     * re-applies the policy when that link goes away. */
+    g_adv_start_pending = 1u;
+    (void)tmos_start_task(Peripheral_TaskID, SBP_ADV_RESTART_EVT, SBP_ADV_RESTART_DELAY);
 }
 
 /*********************************************************************
@@ -633,73 +693,72 @@ static uint16_t Peripheral_InviteRemainingSec(void)
     return (uint16_t)((g_inviteExpireMs - TMOS_GetSystemClock()) / 1000u);
 }
 
-/*********************************************************************
- * @fn      Peripheral_ShareWindowActive
- *
- * @brief   Share window follows the live invite: while a one-time code is
- *          valid, a second phone may scan and take over the current link.
- *
- * @return  1 while sharing is open, 0 otherwise
- */
-static uint8_t Peripheral_ShareWindowActive(void)
+/* TRUE when the given peer address belongs to the connection that was up when
+ * the invite was issued (i.e. the previous owner). */
+static uint8_t Peripheral_IsOwnerAddr(uint8_t addr_type, const uint8_t *addr)
 {
-    return Peripheral_InviteActive();
+    return ((g_owner_addr_type == addr_type) &&
+            (tmos_memcmp(g_owner_addr, addr, B_ADDR_LEN) == TRUE)) ? 1u : 0u;
 }
 
 /*********************************************************************
- * @fn      Peripheral_TryShareAdvertising
+ * @fn      Peripheral_WindowOpen
  *
- * @brief   Re-enable advertising on the live link so the sharing phone can
- *          be discovered. WCH's GAPRole has a GAPROLE_CONNECTED_ADV state;
- *          re-enabling ADVERT_ENABLED asks the stack to enter it.
- *
- *          Only the enable bit is touched. Filter policy and advertising
- *          data are ROM-locked while connected, so BONDED visibility keeps
- *          its whitelist for the duration of the window.
- *
- * @return  none
+ * @brief   TRUE while the handover window (0x22 0x0D) is open.
  */
-static void Peripheral_TryShareAdvertising(void)
+static uint8_t Peripheral_WindowOpen(void)
 {
-    uint8_t adv_enable = TRUE;
-    bStatus_t status;
-
-    if (!Peripheral_ShareWindowActive()) {
-        return;
+    if (!g_window_open) {
+        return 0;
     }
-
-    status = GAPRole_SetParameter(GAPROLE_ADVERT_ENABLED, sizeof(adv_enable), &adv_enable);
-    /* CONNECTED_ADV is only entered if advertising was not disabled by policy.
-     * g_shareAdvertising records intent; the periodic task expires it with
-     * the invite so we do not advertise forever after a cancelled share. */
-    g_shareAdvertising = 1;
-    if (status != SUCCESS) {
-        g_ble_led_state = 4; /* stack refused: hint that takeover may fail */
-    }
+    return ((int32_t)(TMOS_GetSystemClock() - g_window_expire_ms) < 0) ? 1u : 0u;
 }
 
 /*********************************************************************
- * @fn      Peripheral_EndShareWindow
+ * @fn      Peripheral_OpenHandoverWindow
  *
- * @brief   Stop share-mode advertising on the live link and restore the
- *          normal single-link visibility. Called when the invite is consumed,
- *          cancelled, or expires.
+ * @brief   Open the handover window for the invited phone (0x22 0x0D).
+ *
+ *          ROM constraint (verified against the TI-derived role layer and on
+ *          hardware): a peripheral that starts advertising while a link is up
+ *          can only use GAP_ADTYPE_ADV_NONCONN_IND — the payload is visible
+ *          to scanners but connections are refused, and phones that filter on
+ *          connectability (iOS settings, most apps) do not show it at all.
+ *          So "let the second phone in" always requires the device to be
+ *          fully idle while advertising.
+ *
+ *          Therefore: with a link up the window first drops the previous
+ *          owner's link (400 ms after this command's response has left), and
+ *          only the idle state advertises connectably. The window is short
+ *          and user-triggered; when it lapses the normal visibility policy
+ *          resumes and the owner simply reconnects. Bonds are never erased —
+ *          both phones end up bonded and connected on the two peripheral
+ *          slots.
  *
  * @return  none
  */
-static void Peripheral_EndShareWindow(void)
+static void Peripheral_OpenHandoverWindow(uint8_t seconds)
 {
-    uint8_t adv_enable = FALSE;
+    g_window_expire_ms = TMOS_GetSystemClock() + (uint32_t)seconds * 1000u;
+    g_window_open = 1u;
 
-    if (!g_shareAdvertising) {
-        return;
+    Peripheral_RefreshPairingMode();
+
+    if (peripheralConnList.connHandle != GAP_CONNHANDLE_INIT)
+    {
+        /* The command response needs a moment to leave over the same link
+         * (a connection event is at most 40 ms; 400 ms is a transport bound,
+         * not a race guess). The SBP_SHARE_DISCONNECT_EVT handler then drops
+         * the link, and the terminate path opens the advertising. */
+        (void)tmos_start_task(Peripheral_TaskID, SBP_SHARE_DISCONNECT_EVT,
+                              SBP_SHARE_DISCONNECT_DELAY);
     }
-    g_shareAdvertising = 0;
-
-    /* Only stop advertising while a link is up: with no link the stack is
-     * already following the normal visibility policy and must keep advertising. */
-    if (peripheralConnList.connHandle != GAP_CONNHANDLE_INIT) {
-        (void)GAPRole_SetParameter(GAPROLE_ADVERT_ENABLED, sizeof(adv_enable), &adv_enable);
+    else
+    {
+        Peripheral_RefreshAdvVisibility();
+        /* The periodic task normally tracks the link; keep it alive here so
+         * the window expires (and advertising policy resets) while idle. */
+        (void)tmos_start_task(Peripheral_TaskID, SBP_PERIODIC_EVT, SBP_PERIODIC_EVT_PERIOD);
     }
 }
 
@@ -739,8 +798,17 @@ static void Peripheral_PairStateCB(uint16_t connectionHandle, uint8_t state, uin
 
     if (state == GAPBOND_PAIRING_STATE_BONDED && status == SUCCESS)
     {
+        /* The second phone is now a permanent member: consume the one-time
+         * invite, close the handover window (so the previous owner's
+         * reconnect is no longer refused) and let the normal policy resume.
+         * The link is still up, so the advertising change applies on
+         * disconnect. */
         Peripheral_ClearInvite();
-        Peripheral_EndShareWindow();
+        if (g_window_open) {
+            g_window_open = 0u;
+            (void)tmos_stop_task(Peripheral_TaskID, SBP_SHARE_DISCONNECT_EVT);
+            Peripheral_RefreshPairingMode();
+        }
         g_ble_led_state = 5; /* pairing succeeded */
         tmos_start_task(Peripheral_TaskID, SBP_PAIR_LED_EVT, PERIPHERAL_PAIR_FEEDBACK_TICKS);
         Peripheral_RefreshPairingMode();
@@ -774,7 +842,8 @@ void Peripheral_FactoryResetSecurity(void)
     (void)GAPBondMgr_SetParameter(GAPBOND_AUTO_SYNC_RL, sizeof(auto_sync), &auto_sync);
     (void)BLE_PairConfig_ResetAll();
     Peripheral_ClearInvite();
-    Peripheral_EndShareWindow();
+    g_window_open = 0u;
+    (void)tmos_stop_task(Peripheral_TaskID, SBP_SHARE_DISCONNECT_EVT);
     Peripheral_RefreshPairingMode();
     Peripheral_RefreshAdvVisibility();
 }
@@ -1033,7 +1102,7 @@ uint16_t Peripheral_ProcessEvent(uint8_t task_id, uint16_t events)
             if(RingMemUSB.CurrentLen > peripheralMTU - 3)
             {
                 RingMemCopy(&RingMemUSB, buf, peripheralMTU - 3);
-                if(app_usb_notify(buf, peripheralMTU - 3))
+                if(Peripheral_NotifyAllConns(buf, peripheralMTU - 3))
                 {
                     tmos_start_task(Peripheral_TaskID, SBP_PROCESS_USBDATA_EVT, 80);
                     break;
@@ -1043,7 +1112,7 @@ uint16_t Peripheral_ProcessEvent(uint8_t task_id, uint16_t events)
             else
             {
                 RingMemCopy(&RingMemUSB, buf, RingMemUSB.CurrentLen);
-                if(app_usb_notify(buf, RingMemUSB.CurrentLen))
+                if(Peripheral_NotifyAllConns(buf, RingMemUSB.CurrentLen))
                 {
                     tmos_start_task(Peripheral_TaskID, SBP_PROCESS_USBDATA_EVT, 80);
                     break;
@@ -1114,14 +1183,50 @@ uint16_t Peripheral_ProcessEvent(uint8_t task_id, uint16_t events)
         return (events ^ SBP_PAIR_LED_EVT);
     }
 
+    if(events & SBP_ADV_RESTART_EVT)
+    {
+        /* Deferred advertising restart after a visibility apply. Skipped when
+         * a link came up in the meantime: the terminate path re-applies the
+         * policy and schedules a fresh restart when that link goes away. */
+        if (g_adv_start_pending)
+        {
+            g_adv_start_pending = 0u;
+            if (peripheralConnList.connHandle == GAP_CONNHANDLE_INIT)
+            {
+                uint8_t adv_enable = TRUE;
+                (void)GAPRole_SetParameter(GAPROLE_ADVERT_ENABLED, sizeof(adv_enable), &adv_enable);
+            }
+        }
+        return (events ^ SBP_ADV_RESTART_EVT);
+    }
+
+    if(events & SBP_SHARE_DISCONNECT_EVT)
+    {
+        /* Handover window: the 0x0D response has had 400 ms to leave over
+         * the link; now drop the previous owner's link so the device can
+         * advertise connectably for the invited phone. Guarded on the window
+         * still being open so a stale event never kills a fresh link. */
+        if (g_window_open && peripheralConnList.connHandle != GAP_CONNHANDLE_INIT)
+        {
+            (void)GAPRole_TerminateLink(peripheralConnList.connHandle);
+        }
+        return (events ^ SBP_SHARE_DISCONNECT_EVT);
+    }
+
     if(events & SBP_SECURITY_REQ_EVT)
     {
-        /* Slave Security Request: encrypts a bonded link right after connect
-         * and starts pairing (PIN entry) on a first, unpaired connection. */
+        /* Slave Security Request: encrypts bonded links right after connect
+         * and starts pairing (PIN entry) on first, unpaired connections —
+         * for the primary link and the shared-control peer alike. */
         if(peripheralConnList.connHandle != GAP_CONNHANDLE_INIT &&
            !linkDB_State(peripheralConnList.connHandle, LINK_ENCRYPTED))
         {
             (void)GAPBondMgr_PeriSecurityReq(peripheralConnList.connHandle);
+        }
+        if(g_second_conn_handle != GAP_CONNHANDLE_INIT &&
+           !linkDB_State(g_second_conn_handle, LINK_ENCRYPTED))
+        {
+            (void)GAPBondMgr_PeriSecurityReq(g_second_conn_handle);
         }
         return (events ^ SBP_SECURITY_REQ_EVT);
     }
@@ -1219,6 +1324,11 @@ static void Peripheral_AdoptConnection(gapEstLinkReqEvent_t *event)
     peripheralConnList.connTimeout = event->connTimeout;
     peripheralMTU =  ATT_MTU_SIZE;
 
+    /* Remember who is on the link: while a handover invite is live this is
+     * the previous owner, and every other peer is the invited phone. */
+    g_owner_addr_type = event->devAddrType;
+    tmos_memcpy(g_owner_addr, event->devAddr, B_ADDR_LEN);
+
     // Set timer for periodic event
     tmos_start_task(Peripheral_TaskID, SBP_PERIODIC_EVT, SBP_PERIODIC_EVT_PERIOD);
 
@@ -1246,43 +1356,66 @@ static void Peripheral_AdoptConnection(gapEstLinkReqEvent_t *event)
 /*********************************************************************
  * @fn      Peripheral_LinkEstablished
  *
- * @brief   Process link established. Normally a second link is dropped at
- *          once. During a share window, the incoming phone takes over: the
- *          old link is terminated and the new handle is adopted instead.
+ * @brief   Process link established. The app supports two simultaneous
+ *          links: the primary (peripheralConnList, owning the tunneled data
+ *          path and per-link timers) and one shared-control peer
+ *          (g_second_conn_handle). Anything beyond that is dropped.
+ *
+ *          While the handover window (0x22 0x0D) is open, the previous
+ *          owner's reconnect is refused with an immediate disconnect — the
+ *          only reliable rejection the ROM offers — so the invited phone
+ *          keeps its advertising window. When the window is closed or the
+ *          peer is not the owner, the link is accepted.
  *
  * @return  none
  */
 static void Peripheral_LinkEstablished(gapRoleEvent_t *pEvent)
 {
     gapEstLinkReqEvent_t *event = (gapEstLinkReqEvent_t *)pEvent;
+    /* Snapshot before AdoptConnection() overwrites the cached owner address. */
+    uint8_t is_owner = Peripheral_IsOwnerAddr(event->devAddrType, event->devAddr);
+    uint8_t window = Peripheral_WindowOpen();
 
     // See if already connected
     if(peripheralConnList.connHandle != GAP_CONNHANDLE_INIT)
     {
-        if (Peripheral_ShareWindowActive())
+        if (window && is_owner)
         {
-            uint16_t oldHandle = peripheralConnList.connHandle;
-
-            /* Adopt the new link first so notifications/responses route to it,
-             * then drop the previous owner. The old link's TERMINATED event
-             * carries the stale handle and is ignored by LinkTerminated()
-             * because it no longer matches connHandle.
-             *
-             * The invite must stay valid here: the incoming phone has not
-             * paired yet, so PasscodeCB still needs to return the one-time
-             * code. It is consumed by PairStateCB on pairing success. */
-            Peripheral_AdoptConnection(event);
-            Peripheral_EndShareWindow();
-            (void)GAPRole_TerminateLink(oldHandle);
+            /* The previous owner must not take the window back before the
+             * invited phone had its chance. Adopt is unnecessary — just drop
+             * the link; the terminate path re-opens the advertising. */
+            (void)GAPRole_TerminateLink(event->connectionHandle);
+        }
+        else if (g_second_conn_handle == GAP_CONNHANDLE_INIT &&
+                 event->connectionHandle != peripheralConnList.connHandle)
+        {
+            /* Shared-control peer on the second peripheral slot. */
+            g_second_conn_handle = event->connectionHandle;
+            /* Encrypt a bonded peer right away; raise the PIN prompt on an
+             * unpaired one. Same reasoning as in AdoptConnection(). */
+            tmos_start_task(Peripheral_TaskID, SBP_SECURITY_REQ_EVT, 4);
         }
         else
         {
-            GAPRole_TerminateLink(pEvent->linkCmpl.connectionHandle);
+            /* Both slots occupied (or a duplicate event): no room. */
+            (void)GAPRole_TerminateLink(event->connectionHandle);
         }
     }
     else
     {
-        Peripheral_AdoptConnection(event);
+        if (window && is_owner)
+        {
+            /* Idle + window open + the previous owner reconnecting: adopt
+             * (the role already completed the link, so the app must own the
+             * handle to tear it down) and drop the link right away. The
+             * terminate path then re-opens the advertising. */
+            Peripheral_AdoptConnection(event);
+            (void)GAPRole_TerminateLink(event->connectionHandle);
+        }
+        else
+        {
+            Peripheral_AdoptConnection(event);
+        }
     }
 }
 
@@ -1301,33 +1434,64 @@ static void Peripheral_LinkTerminated(gapRoleEvent_t *pEvent)
 
     if(event->connectionHandle == peripheralConnList.connHandle)
     {
-        peripheralConnList.connHandle = GAP_CONNHANDLE_INIT;
-        peripheralConnList.connInterval = 0;
-        peripheralConnList.connSlaveLatency = 0;
-        peripheralConnList.connTimeout = 0;
-        tmos_stop_task(Peripheral_TaskID, SBP_PERIODIC_EVT);
-        tmos_stop_task(Peripheral_TaskID, SBP_READ_RSSI_EVT);
-        tmos_stop_task(Peripheral_TaskID, SBP_PROCESS_BLEETH_TX_EVT);
-        tmos_stop_task(Peripheral_TaskID, SBP_SECURITY_REQ_EVT);
-
-        /* Drop tunnel state and any queued notifications for the dead link. */
-        BLE_Eth_OnLinkLost();
-        g_ble_eth_notify_fails = 0;
-
-        /* Re-apply the visibility policy. A pairing on the old link may have
-         * changed the bond count while the stack refused advertising updates. */
-        if (g_adv_visibility_pending)
+        if (g_second_conn_handle != GAP_CONNHANDLE_INIT)
         {
-            g_adv_visibility_pending = 0u;
-            Peripheral_ApplyAdvVisibility();
+            /* The shared-control peer outlives the primary link: promote it
+             * so the app keeps working (HID/notify path, MTU, RSSI, param
+             * updates are all primary-scoped). The tunneled BLE-Eth session
+             * died with the old link, so drop its state; the promoted peer
+             * re-establishes it. The per-link timers keep running — they
+             * service whichever link is primary. */
+            peripheralConnList.connHandle = g_second_conn_handle;
+            g_second_conn_handle = GAP_CONNHANDLE_INIT;
+            peripheralConnList.connInterval = 0;
+            peripheralConnList.connSlaveLatency = 0;
+            peripheralConnList.connTimeout = 0;
+            peripheralMTU = ATT_MTU_SIZE;
+            BLE_Eth_OnLinkLost();
+            g_ble_eth_notify_fails = 0;
         }
         else
         {
-            Peripheral_RefreshAdvVisibility();
+            peripheralConnList.connHandle = GAP_CONNHANDLE_INIT;
+            peripheralConnList.connInterval = 0;
+            peripheralConnList.connSlaveLatency = 0;
+            peripheralConnList.connTimeout = 0;
+            tmos_stop_task(Peripheral_TaskID, SBP_PERIODIC_EVT);
+            tmos_stop_task(Peripheral_TaskID, SBP_READ_RSSI_EVT);
+            tmos_stop_task(Peripheral_TaskID, SBP_PROCESS_BLEETH_TX_EVT);
+            tmos_stop_task(Peripheral_TaskID, SBP_SECURITY_REQ_EVT);
+
+            /* Drop tunnel state and any queued notifications for the dead link. */
+            BLE_Eth_OnLinkLost();
+            g_ble_eth_notify_fails = 0;
+
+            /* Re-apply the visibility policy. A pairing on the old link may
+             * have changed the bond count while the stack refused advertising
+             * updates. An open handover window keeps the device openly
+             * discoverable; the periodic task stays armed so the window can
+             * expire while the device is idle. */
+            if (g_window_open)
+            {
+                tmos_start_task(Peripheral_TaskID, SBP_PERIODIC_EVT, SBP_PERIODIC_EVT_PERIOD);
+            }
+            if (g_adv_visibility_pending)
+            {
+                g_adv_visibility_pending = 0u;
+                Peripheral_ApplyAdvVisibility();
+            }
+            else
+            {
+                Peripheral_RefreshAdvVisibility();
+            }
         }
     }
-    else
+    else if(event->connectionHandle == g_second_conn_handle)
     {
+        /* The shared-control peer went away; the primary link is untouched
+         * and no advertising change is involved (the stack keeps advertising
+         * parameters untouched while any link exists). */
+        g_second_conn_handle = GAP_CONNHANDLE_INIT;
     }
 }
 
@@ -1470,10 +1634,30 @@ static void performPeriodicTask(void)
         tmos_set_event(Peripheral_TaskID, SBP_PROCESS_BLEETH_TX_EVT);
     }
 
-    /* Expire the share window when its invite lapses without a takeover, so
-     * we never keep advertising on a live link longer than the code is valid. */
-    if (g_shareAdvertising && !Peripheral_ShareWindowActive()) {
-        Peripheral_EndShareWindow();
+    /* Close a lapsed handover window: the invited phone's chance is over,
+     * the normal visibility policy resumes and the previous owner can
+     * reconnect. While a link is up the refresh is deferred to the
+     * disconnect path, so a no-op here is fine. */
+    if (g_window_open && !Peripheral_WindowOpen())
+    {
+        g_window_open = 0u;
+        Peripheral_RefreshPairingMode();
+        Peripheral_RefreshAdvVisibility();
+        /* The periodic task only runs while it has something to watch; stop
+         * it again if the device is idle. */
+        if (peripheralConnList.connHandle == GAP_CONNHANDLE_INIT)
+        {
+            tmos_stop_task(Peripheral_TaskID, SBP_PERIODIC_EVT);
+        }
+    }
+
+    /* Retire a lapsed invite. Deferred while a link is up; applied from the
+     * disconnect path. */
+    if (g_inviteValid && !Peripheral_InviteActive())
+    {
+        Peripheral_ClearInvite();
+        Peripheral_RefreshPairingMode();
+        Peripheral_RefreshAdvVisibility();
     }
 }
 
@@ -1696,6 +1880,55 @@ void Peripheral_ScheduleSystemReset(uint16_t delay_ms)
 }
 
 /*********************************************************************
+ * @fn      Peripheral_NotifyHandle
+ *
+ * @brief   Send a USB-serial payload as FFF1 notification to one link.
+ *
+ * @return  SUCCESS or FAILURE
+ */
+static uint8_t Peripheral_NotifyHandle(uint16_t conn_handle, uint8_t *SendBuf, uint8_t l)
+{
+    uint8_t result = FAILURE;
+    attHandleValueNoti_t noti;
+
+    if (conn_handle == GAP_CONNHANDLE_INIT || l > (peripheralMTU - 3)) {
+        return bleInvalidMtuSize;
+    }
+    noti.len = l;
+    noti.pValue = GATT_bm_alloc(conn_handle, ATT_HANDLE_VALUE_NOTI, noti.len, NULL, 0);
+    if(noti.pValue != NULL)
+    {
+        tmos_memcpy(noti.pValue, SendBuf, noti.len);
+        result = ble_usb_notify(conn_handle, &noti, 0);
+        if(result != SUCCESS)
+        {
+            GATT_bm_free((gattMsg_t *)&noti, ATT_HANDLE_VALUE_NOTI);
+        }
+    }
+    return result;
+}
+
+/*********************************************************************
+ * @fn      Peripheral_NotifyAllConns
+ *
+ * @brief   Notify a USB-serial payload to every connected phone. The primary
+ *          link is authoritative — its failure triggers the caller's retry
+ *          path — while the shared-control peer gets a best-effort copy that
+ *          must never block the primary stream.
+ *
+ * @return  FAILURE (nonzero) when the primary notification failed
+ */
+static uint8_t Peripheral_NotifyAllConns(uint8_t *SendBuf, uint8_t len)
+{
+    uint8_t result = app_usb_notify(SendBuf, len);
+
+    if (result == SUCCESS && g_second_conn_handle != GAP_CONNHANDLE_INIT) {
+        (void)Peripheral_NotifyHandle(g_second_conn_handle, SendBuf, len);
+    }
+    return result;
+}
+
+/*********************************************************************
  * @fn      app_usb_notify
  *
  * @brief   app usb service callback handler
@@ -1764,6 +1997,7 @@ void Peripheral_SecurityCommand(uint8_t addr, uint8_t cmd_code, uint8_t *pdata, 
     uint8_t bond_count = 0;
     uint8_t max_bonds;
     uint8_t visibility;
+    uint8_t seconds;
     uint16_t ttl;
     uint16_t remaining;
     uint32_t pin;
@@ -1907,9 +2141,15 @@ void Peripheral_SecurityCommand(uint8_t addr, uint8_t cmd_code, uint8_t *pdata, 
             g_inviteToken = tmos_rand() % 1000000u;
             g_inviteExpireMs = TMOS_GetSystemClock() + (uint32_t)ttl * 1000u;
             g_inviteValid = 1;
-            /* P1.5: open the share window now. Best-effort re-advertising on
-             * the live link lets the other phone scan without a manual forget. */
-            Peripheral_TryShareAdvertising();
+            /* Issuing the code does not touch the current connection. When
+             * the device is idle the invite already forces open, connectable
+             * advertising (ApplyAdvVisibility guard); on a live link the app
+             * opens the handover window with 0x0D when it is time to let the
+             * invited phone in. */
+            Peripheral_RefreshPairingMode();
+            if (peripheralConnList.connHandle == GAP_CONNHANDLE_INIT) {
+                Peripheral_RefreshAdvVisibility();
+            }
             response[0] = STATUS_SUCCESS;
             pin = g_inviteToken;
             for (i = 0; i < 6; i++) {
@@ -1921,20 +2161,46 @@ void Peripheral_SecurityCommand(uint8_t addr, uint8_t cmd_code, uint8_t *pdata, 
             CH9329_SendResponse(addr, cmd_code, response, 9, 1);
             return;
 
-        case 0x0B:  /* Cancel the outstanding invite */
+        case 0x0B:  /* Cancel the outstanding invite / handover window */
             Peripheral_ClearInvite();
-            Peripheral_EndShareWindow();
+            if (g_window_open) {
+                g_window_open = 0u;
+                (void)tmos_stop_task(Peripheral_TaskID, SBP_SHARE_DISCONNECT_EVT);
+                Peripheral_RefreshPairingMode();
+            }
+            /* A pending link drop is revoked with the window. If the link is
+             * still up nothing else changes; if the device is idle the
+             * normal visibility policy resumes immediately and the previous
+             * owner can reconnect. */
+            Peripheral_RefreshAdvVisibility();
             response[0] = STATUS_SUCCESS;
             CH9329_SendResponse(addr, cmd_code, response, 1, 1);
             return;
 
-        case 0x0C:  /* Invite status: active flag + remaining seconds */
+        case 0x0C:  /* Invite status: active flag + remaining seconds + window */
             remaining = Peripheral_InviteRemainingSec();
             response[0] = STATUS_SUCCESS;
             response[1] = Peripheral_InviteActive() ? 1u : 0u;
             response[2] = LO_UINT16(remaining);
             response[3] = HI_UINT16(remaining);
-            CH9329_SendResponse(addr, cmd_code, response, 4, 1);
+            response[4] = Peripheral_WindowOpen() ? 1u : 0u;
+            CH9329_SendResponse(addr, cmd_code, response, 5, 1);
+            return;
+
+        case 0x0D:  /* Open the handover window: drop the old link and let the
+                     * invited phone (or a fixed-PIN user) connect. */
+            if (Peripheral_GetBleCh9329Response() == BLE_CH9329_RESP_NONE || data_len < 2) {
+                status = STATUS_ERR_PARAM;
+                CH9329_SendResponse(addr, cmd_code, &status, 1, 0);
+                return;
+            }
+            seconds = pdata[1];
+            if (seconds < HANDOVER_WINDOW_MIN_SEC) seconds = HANDOVER_WINDOW_MIN_SEC;
+            if (seconds > HANDOVER_WINDOW_MAX_SEC) seconds = HANDOVER_WINDOW_MAX_SEC;
+            Peripheral_OpenHandoverWindow(seconds);
+            response[0] = STATUS_SUCCESS;
+            response[1] = seconds;
+            CH9329_SendResponse(addr, cmd_code, response, 2, 1);
             return;
 
         default:

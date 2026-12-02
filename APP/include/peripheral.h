@@ -38,6 +38,8 @@ extern "C" {
 #define SBP_SYSTEM_RESET_EVT    0x0100
 #define SBP_PAIR_LED_EVT        0x0200
 #define SBP_SECURITY_REQ_EVT    0x0400
+#define SBP_ADV_RESTART_EVT     0x0800
+#define SBP_SHARE_DISCONNECT_EVT 0x1000
 
 /*********************************************************************
  * MACROS

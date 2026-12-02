@@ -32,7 +32,7 @@ typedef struct {
     uint32_t crc;
 } __attribute__((packed)) BLE_PairConfig_Record_t;
 
-static uint8_t  g_max_bonds = BLE_PAIR_MIN_BONDS;
+static uint8_t  g_max_bonds = BLE_PAIR_DEFAULT_BONDS;
 static uint8_t  g_has_pin_override = 0;
 static uint8_t  g_visibility = BLE_PAIR_VISIBILITY_ALWAYS;
 static uint32_t g_pin_override = BLE_PAIR_DEFAULT_PIN;
@@ -112,7 +112,7 @@ void BLE_PairConfig_Init(void)
 {
     const BLE_PairConfig_Record_t *record = flash_record();
 
-    g_max_bonds = BLE_PAIR_MIN_BONDS;
+    g_max_bonds = BLE_PAIR_DEFAULT_BONDS;
     g_has_pin_override = 0;
     g_visibility = BLE_PAIR_VISIBILITY_ALWAYS;
     g_pin_override = BLE_PAIR_DEFAULT_PIN;
