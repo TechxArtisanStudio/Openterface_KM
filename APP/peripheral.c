@@ -75,6 +75,19 @@
 #define HANDOVER_WINDOW_MAX_SEC              60u
 #define HANDOVER_WINDOW_DEFAULT_SEC          30u
 
+/* LED warning starts this long before the window expires. */
+#define HANDOVER_WINDOW_WARN_SEC             3u
+
+/* Advertising interval while the window is open, in 0.625 ms units
+ * (32 = 20 ms, the spec minimum for connectable legacy advertising).
+ * Lets phones find the device in one or two scan sweeps instead of
+ * waiting for the normal 50 ms cadence. */
+#define HANDOVER_ADV_INTERVAL                32u
+
+/* TMOS clock/timer unit: 1600 ticks per second (0.625 ms per tick,
+ * see the TMOS_GetSystemClock contract in wchble.h). */
+#define TMOS_TICKS_PER_SEC                   1600u
+
 // Keep BLE-Eth notifications below large ATT payload sizes that corrupt on some hosts.
 #define BLE_ETH_SAFE_NOTIFY_LEN              180
 
@@ -181,7 +194,7 @@ static uint16_t peripheralMTU = ATT_MTU_SIZE;
  * existing connection. Pairing may equally use the preset fixed PIN, with or
  * without an invite. */
 static uint32_t g_inviteToken = 0;
-static uint32_t g_inviteExpireMs = 0;
+static uint32_t g_inviteExpireTicks = 0;
 static uint8_t  g_inviteValid = 0;
 
 /* Peer address of the current connection, refreshed on every adopt. While a
@@ -197,7 +210,7 @@ static uint8_t g_owner_addr[B_ADDR_LEN] = {0};
  * when it lapses the normal visibility policy resumes and the owner can
  * reconnect. */
 static uint8_t  g_window_open = 0;
-static uint32_t g_window_expire_ms = 0;
+static uint32_t g_windowExpireTicks = 0;
 
 /* Second peripheral slot: a shared-control peer accepted while the primary
  * link is up. Only the handle is tracked — the primary link owns the tunneled
@@ -252,6 +265,8 @@ static void Peripheral_RefreshAdvVisibility(void);
 static uint8_t Peripheral_InviteActive(void);
 static void Peripheral_OpenHandoverWindow(uint8_t seconds);
 static uint8_t Peripheral_WindowOpen(void);
+static void Peripheral_SetAdvInterval(uint16_t units);
+static void Peripheral_CloseHandoverWindow(void);
 static void Peripheral_AdoptConnection(gapEstLinkReqEvent_t *event);
 static uint8_t Peripheral_NotifyHandle(uint16_t conn_handle, uint8_t *SendBuf, uint8_t len);
 static uint8_t Peripheral_NotifyAllConns(uint8_t *SendBuf, uint8_t len);
@@ -682,7 +697,7 @@ static void Peripheral_RefreshAdvVisibility(void)
 static void Peripheral_ClearInvite(void)
 {
     g_inviteToken = 0;
-    g_inviteExpireMs = 0;
+    g_inviteExpireTicks = 0;
     g_inviteValid = 0;
 }
 
@@ -692,7 +707,7 @@ static uint8_t Peripheral_InviteActive(void)
         return 0;
     }
     /* Signed difference keeps the comparison correct across clock wrap. */
-    return ((int32_t)(TMOS_GetSystemClock() - g_inviteExpireMs) < 0) ? 1u : 0u;
+    return ((int32_t)(TMOS_GetSystemClock() - g_inviteExpireTicks) < 0) ? 1u : 0u;
 }
 
 static uint16_t Peripheral_InviteRemainingSec(void)
@@ -700,7 +715,7 @@ static uint16_t Peripheral_InviteRemainingSec(void)
     if (!Peripheral_InviteActive()) {
         return 0;
     }
-    return (uint16_t)((g_inviteExpireMs - TMOS_GetSystemClock()) / 1000u);
+    return (uint16_t)((g_inviteExpireTicks - TMOS_GetSystemClock()) / TMOS_TICKS_PER_SEC);
 }
 
 /* TRUE when the given peer address belongs to the connection that was up when
@@ -721,7 +736,42 @@ static uint8_t Peripheral_WindowOpen(void)
     if (!g_window_open) {
         return 0;
     }
-    return ((int32_t)(TMOS_GetSystemClock() - g_window_expire_ms) < 0) ? 1u : 0u;
+    return ((int32_t)(TMOS_GetSystemClock() - g_windowExpireTicks) < 0) ? 1u : 0u;
+}
+
+/*********************************************************************
+ * @fn      Peripheral_SetAdvInterval
+ *
+ * @brief   Set the advertising interval (both bounds to the same value,
+ *          units of 625 us). The window runs at the spec-minimum cadence;
+ *          the normal policy restores DEFAULT_ADVERTISING_INTERVAL.
+ */
+static void Peripheral_SetAdvInterval(uint16_t units)
+{
+    (void)GAP_SetParamValue(TGAP_DISC_ADV_INT_MIN, units);
+    (void)GAP_SetParamValue(TGAP_DISC_ADV_INT_MAX, units);
+}
+
+/*********************************************************************
+ * @fn      Peripheral_CloseHandoverWindow
+ *
+ * @brief   Close the handover window: clear the state, revoke the pending
+ *          old-link drop and the closing-soon LED warning, restore the
+ *          normal advertising cadence and pairing mode. Callers add the
+ *          visibility refresh they need (deferred on a live link).
+ *
+ * @return  none
+ */
+static void Peripheral_CloseHandoverWindow(void)
+{
+    if (!g_window_open) {
+        return;
+    }
+    g_window_open = 0u;
+    (void)tmos_stop_task(Peripheral_TaskID, SBP_SHARE_DISCONNECT_EVT);
+    (void)tmos_stop_task(Peripheral_TaskID, SBP_WINDOW_WARN_EVT);
+    Peripheral_SetAdvInterval(DEFAULT_ADVERTISING_INTERVAL);
+    Peripheral_RefreshPairingMode();
 }
 
 /*********************************************************************
@@ -749,10 +799,19 @@ static uint8_t Peripheral_WindowOpen(void)
  */
 static void Peripheral_OpenHandoverWindow(uint8_t seconds)
 {
-    g_window_expire_ms = TMOS_GetSystemClock() + (uint32_t)seconds * 1000u;
+    g_windowExpireTicks = TMOS_GetSystemClock() + (uint32_t)seconds * TMOS_TICKS_PER_SEC;
     g_window_open = 1u;
 
+    /* Fast advertising cadence for the window: phones find the device in one
+     * or two scan sweeps. Restored by Peripheral_CloseHandoverWindow(). */
+    Peripheral_SetAdvInterval(HANDOVER_ADV_INTERVAL);
+
     Peripheral_RefreshPairingMode();
+
+    /* Both parties see the deadline coming: a fast LED blink for the last
+     * HANDOVER_WINDOW_WARN_SEC seconds. Stopped with the window. */
+    (void)tmos_start_task(Peripheral_TaskID, SBP_WINDOW_WARN_EVT,
+                          (uint32_t)(seconds - HANDOVER_WINDOW_WARN_SEC) * TMOS_TICKS_PER_SEC);
 
     if (peripheralConnList.connHandle != GAP_CONNHANDLE_INIT)
     {
@@ -816,11 +875,7 @@ static void Peripheral_PairStateCB(uint16_t connectionHandle, uint8_t state, uin
          * The link is still up, so the advertising change applies on
          * disconnect. */
         Peripheral_ClearInvite();
-        if (g_window_open) {
-            g_window_open = 0u;
-            (void)tmos_stop_task(Peripheral_TaskID, SBP_SHARE_DISCONNECT_EVT);
-            Peripheral_RefreshPairingMode();
-        }
+        Peripheral_CloseHandoverWindow();
         g_ble_led_state = 5; /* pairing succeeded */
         tmos_start_task(Peripheral_TaskID, SBP_PAIR_LED_EVT, PERIPHERAL_PAIR_FEEDBACK_TICKS);
         Peripheral_RefreshPairingMode();
@@ -854,8 +909,7 @@ void Peripheral_FactoryResetSecurity(void)
     (void)GAPBondMgr_SetParameter(GAPBOND_AUTO_SYNC_RL, sizeof(auto_sync), &auto_sync);
     (void)BLE_PairConfig_ResetAll();
     Peripheral_ClearInvite();
-    g_window_open = 0u;
-    (void)tmos_stop_task(Peripheral_TaskID, SBP_SHARE_DISCONNECT_EVT);
+    Peripheral_CloseHandoverWindow();
     Peripheral_RefreshPairingMode();
     Peripheral_RefreshAdvVisibility();
 }
@@ -1186,6 +1240,17 @@ uint16_t Peripheral_ProcessEvent(uint8_t task_id, uint16_t events)
         /* System reset after BLE notification has been sent */
         NVIC_SystemReset();
         return (events ^ SBP_SYSTEM_RESET_EVT);
+    }
+
+    if(events & SBP_WINDOW_WARN_EVT)
+    {
+        /* The handover window is about to lapse: fast LED blink so both
+         * people see the deadline. SBP_PAIR_LED_EVT restores the normal
+         * state when the window actually expires. */
+        g_ble_led_state = 7;
+        (void)tmos_start_task(Peripheral_TaskID, SBP_PAIR_LED_EVT,
+                              HANDOVER_WINDOW_WARN_SEC * TMOS_TICKS_PER_SEC);
+        return (events ^ SBP_WINDOW_WARN_EVT);
     }
 
     if(events & SBP_PAIR_LED_EVT)
@@ -1655,8 +1720,7 @@ static void performPeriodicTask(void)
      * disconnect path, so a no-op here is fine. */
     if (g_window_open && !Peripheral_WindowOpen())
     {
-        g_window_open = 0u;
-        Peripheral_RefreshPairingMode();
+        Peripheral_CloseHandoverWindow();
         Peripheral_RefreshAdvVisibility();
         /* The periodic task only runs while it has something to watch; stop
          * it again if the device is idle. */
@@ -2154,7 +2218,7 @@ void Peripheral_SecurityCommand(uint8_t addr, uint8_t cmd_code, uint8_t *pdata, 
             if (ttl < INVITE_TTL_MIN_SEC) ttl = INVITE_TTL_MIN_SEC;
             if (ttl > INVITE_TTL_MAX_SEC) ttl = INVITE_TTL_MAX_SEC;
             g_inviteToken = tmos_rand() % 1000000u;
-            g_inviteExpireMs = TMOS_GetSystemClock() + (uint32_t)ttl * 1000u;
+            g_inviteExpireTicks = TMOS_GetSystemClock() + (uint32_t)ttl * TMOS_TICKS_PER_SEC;
             g_inviteValid = 1;
             /* Issuing the code IS the handover trigger. On a live link the
              * handover window opens right away with the default duration,
@@ -2184,11 +2248,7 @@ void Peripheral_SecurityCommand(uint8_t addr, uint8_t cmd_code, uint8_t *pdata, 
 
         case 0x0B:  /* Cancel the outstanding invite / handover window */
             Peripheral_ClearInvite();
-            if (g_window_open) {
-                g_window_open = 0u;
-                (void)tmos_stop_task(Peripheral_TaskID, SBP_SHARE_DISCONNECT_EVT);
-                Peripheral_RefreshPairingMode();
-            }
+            Peripheral_CloseHandoverWindow();
             /* A pending link drop is revoked with the window. If the link is
              * still up nothing else changes; if the device is idle the
              * normal visibility policy resumes immediately and the previous

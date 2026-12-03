@@ -40,6 +40,7 @@ extern "C" {
 #define SBP_SECURITY_REQ_EVT    0x0400
 #define SBP_ADV_RESTART_EVT     0x0800
 #define SBP_SHARE_DISCONNECT_EVT 0x1000
+#define SBP_WINDOW_WARN_EVT     0x2000
 
 /*********************************************************************
  * MACROS
