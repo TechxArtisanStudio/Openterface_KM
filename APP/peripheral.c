@@ -60,7 +60,13 @@
  * so the previous owner never has to drop. If no second link arrived within
  * this deadline (5 s), the old link is dropped anyway and the proven idle
  * legacy advertising takes over. 5000 ms / 0.625 ms = 8000 ticks. */
-#define SBP_SHARE_DISCONNECT_DELAY           8000u
+/* Delay before the handover window drops the old owner's link. Only lets the
+ * command response leave over the same link (a connection event is at most
+ * 40 ms; this is a transport bound, not a race guess). 640 ticks = 400 ms.
+ * The BLE 5.0 EXT-advertising experiment (keep the old link and advertise
+ * extended connectable) was tested on hardware: neither iOS nor Android can
+ * connect through it, so the disconnect is unconditional. */
+#define SBP_SHARE_DISCONNECT_DELAY           640u
 
 /* Handover window bounds for 0x22 0x0D. While the window is open the previous
  * owner is locked out, so it must stay short and user-triggered. Issuing an
@@ -246,7 +252,6 @@ static void Peripheral_RefreshAdvVisibility(void);
 static uint8_t Peripheral_InviteActive(void);
 static void Peripheral_OpenHandoverWindow(uint8_t seconds);
 static uint8_t Peripheral_WindowOpen(void);
-static void Peripheral_RestoreLegacyAdvType(void);
 static void Peripheral_AdoptConnection(gapEstLinkReqEvent_t *event);
 static uint8_t Peripheral_NotifyHandle(uint16_t conn_handle, uint8_t *SendBuf, uint8_t len);
 static uint8_t Peripheral_NotifyAllConns(uint8_t *SendBuf, uint8_t len);
@@ -620,10 +625,7 @@ static void Peripheral_ApplyAdvVisibility(void)
         restricted = 0u;
     }
 
-    /* Filter policy and advertising data only take effect after a stop/start.
-     * Also put the event type back to legacy connectable: the connected-window
-     * experiment may have switched it to extended advertising. */
-    Peripheral_RestoreLegacyAdvType();
+    /* Filter policy and advertising data only take effect after a stop/start. */
     (void)GAPRole_SetParameter(GAPROLE_ADVERT_ENABLED, sizeof(adv_enable), &adv_enable);
 
     if (restricted)
@@ -710,59 +712,6 @@ static uint8_t Peripheral_IsOwnerAddr(uint8_t addr_type, const uint8_t *addr)
 }
 
 /*********************************************************************
- * @fn      Peripheral_StartConnectedWindowAdvertising
- *
- * @brief   Try BLE 5.0 EXT connectable advertising on the live link while the
- *          handover window is open. The ROM role forces LEGACY advertising to
- *          GAP_ADTYPE_ADV_NONCONN_IND when a connection exists (verified
- *          against the TI-derived role layer, the ROM export surface and on
- *          hardware), which phones never offer to connect to. The extended
- *          path (GAP_ADTYPE_EXT_CONN_UNDIRECT) is the one avenue the ROM
- *          still leaves open — whether AUX_ADV_IND stays connectable during a
- *          connection can only be confirmed on hardware.
- *
- *          The open-window caller therefore arms a 5 s fallback: if no second
- *          link arrives, the old link is dropped and the proven idle legacy
- *          advertising takes over, so the invited phone always gets its
- *          chance either way.
- *
- * @return  none
- */
-static void Peripheral_StartConnectedWindowAdvertising(void)
-{
-    uint8_t adv_enable = FALSE;
-    uint8_t policy = GAP_FILTER_POLICY_ALL;
-    uint8_t adv_type = GAP_ADTYPE_EXT_CONN_UNDIRECT;
-
-    (void)GAPRole_SetParameter(GAPROLE_ADV_EVENT_TYPE, sizeof(adv_type), &adv_type);
-    /* Toggle off then on: the role only queues a start event on a FALSE->TRUE
-     * transition, and with a link up no asynchronous end-discoverable event
-     * is involved, so this is race-free. */
-    (void)GAPRole_SetParameter(GAPROLE_ADVERT_ENABLED, sizeof(adv_enable), &adv_enable);
-    (void)GAPRole_SetParameter(GAPROLE_ADV_FILTER_POLICY, sizeof(policy), &policy);
-    Peripheral_RebuildAdvertData(0u);
-    adv_enable = TRUE;
-    (void)GAPRole_SetParameter(GAPROLE_ADVERT_ENABLED, sizeof(adv_enable), &adv_enable);
-}
-
-/*********************************************************************
- * @fn      Peripheral_RestoreLegacyAdvType
- *
- * @brief   Put the advertising event type back to legacy connectable
- *          undirected after the connected-window experiment. The idle
- *          visibility path also enforces this, but callers that stop the
- *          window advertising on a live link reset it here so the very next
- *          idle MakeDiscoverable is already correct.
- *
- * @return  none
- */
-static void Peripheral_RestoreLegacyAdvType(void)
-{
-    uint8_t adv_type = GAP_ADTYPE_ADV_IND;
-    (void)GAPRole_SetParameter(GAPROLE_ADV_EVENT_TYPE, sizeof(adv_type), &adv_type);
-}
-
-/*********************************************************************
  * @fn      Peripheral_WindowOpen
  *
  * @brief   TRUE while the handover window (0x22 0x0D) is open.
@@ -782,15 +731,16 @@ static uint8_t Peripheral_WindowOpen(void)
  *          invite command (0x22 0x0A, default duration) and by the explicit
  *          window command (0x22 0x0D, app-supplied duration).
  *
- *          Bonds are never erased. Two-stage strategy with no timing guess:
+ *          Bonds are never erased. Two states, no timing guess:
  *
  *          - Idle: advertise connectably right away (legacy ADV_IND, forced
  *            open by the visibility guards).
- *          - Connected: try BLE 5.0 EXT connectable advertising on the live
- *            link so the previous owner never drops. If a second link arrives
- *            the fallback is cancelled and both phones share the device; if
- *            not, a 5 s deadline drops the old link and the proven idle
- *            legacy advertising opens for the rest of the window.
+ *          - Connected: the old link is dropped ~400 ms after the command
+ *            response has left, then the idle path advertises. Keeping the
+ *            old link while a second phone connects is not possible on this
+ *            ROM: legacy advertising while connected is forced to NONCONN,
+ *            and the BLE 5.0 extended-connectable experiment failed on
+ *            hardware (neither iOS nor Android could connect through it).
  *
  *          When the window lapses the normal visibility policy resumes and
  *          the owner simply reconnects.
@@ -806,11 +756,10 @@ static void Peripheral_OpenHandoverWindow(uint8_t seconds)
 
     if (peripheralConnList.connHandle != GAP_CONNHANDLE_INIT)
     {
-        Peripheral_StartConnectedWindowAdvertising();
-        /* Fallback deadline: if the extended advertisement turns out to be
-         * invisible or non-connectable (ROM behaviour to be confirmed on
-         * hardware), drop the old link so the idle legacy path can run for
-         * the rest of the window. Cancelled when the second link arrives. */
+        /* The command response needs a moment to leave over the same link
+         * (a connection event is at most 40 ms; 400 ms is a transport bound,
+         * not a race guess). The SBP_SHARE_DISCONNECT_EVT handler then drops
+         * the link, and the terminate path opens the advertising. */
         (void)tmos_start_task(Peripheral_TaskID, SBP_SHARE_DISCONNECT_EVT,
                               SBP_SHARE_DISCONNECT_DELAY);
         /* Keep the periodic task armed so the window expires on time. */
@@ -870,7 +819,6 @@ static void Peripheral_PairStateCB(uint16_t connectionHandle, uint8_t state, uin
         if (g_window_open) {
             g_window_open = 0u;
             (void)tmos_stop_task(Peripheral_TaskID, SBP_SHARE_DISCONNECT_EVT);
-            Peripheral_RestoreLegacyAdvType();
             Peripheral_RefreshPairingMode();
         }
         g_ble_led_state = 5; /* pairing succeeded */
@@ -1454,15 +1402,9 @@ static void Peripheral_LinkEstablished(gapRoleEvent_t *pEvent)
         else if (g_second_conn_handle == GAP_CONNHANDLE_INIT &&
                  event->connectionHandle != peripheralConnList.connHandle)
         {
-            /* Shared-control peer on the second peripheral slot. If this is
-             * the invited phone arriving through the extended-advertising
-             * experiment, cancel the old-link fallback: both phones now
-             * share the device and nobody ever dropped. */
-            if (window)
-            {
-                (void)tmos_stop_task(Peripheral_TaskID, SBP_SHARE_DISCONNECT_EVT);
-                Peripheral_RestoreLegacyAdvType();
-            }
+            /* Shared-control peer on the second peripheral slot. The device
+             * only advertises while idle, so this link arrived outside the
+             * window flow; nothing window-related is pending. */
             g_second_conn_handle = event->connectionHandle;
             /* Encrypt a bonded peer right away; raise the PIN prompt on an
              * unpaired one. Same reasoning as in AdoptConnection(). */
@@ -2245,13 +2187,6 @@ void Peripheral_SecurityCommand(uint8_t addr, uint8_t cmd_code, uint8_t *pdata, 
             if (g_window_open) {
                 g_window_open = 0u;
                 (void)tmos_stop_task(Peripheral_TaskID, SBP_SHARE_DISCONNECT_EVT);
-                if (peripheralConnList.connHandle != GAP_CONNHANDLE_INIT) {
-                    /* Stop the extended-advertising experiment on the live
-                     * link and put the event type back to legacy. */
-                    uint8_t adv_enable = FALSE;
-                    (void)GAPRole_SetParameter(GAPROLE_ADVERT_ENABLED, sizeof(adv_enable), &adv_enable);
-                    Peripheral_RestoreLegacyAdvType();
-                }
                 Peripheral_RefreshPairingMode();
             }
             /* A pending link drop is revoked with the window. If the link is
