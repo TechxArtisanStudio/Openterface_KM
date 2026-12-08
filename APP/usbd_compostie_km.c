@@ -146,13 +146,12 @@ void CH9329_Cmd_GetInfo_Reply(uint8_t addr)
     /* Hardware selector: mirrors the board version (1 = KVM-GO,
      * 2 = MiniKVM, 3 = KeyMod). */
     data[0] = version;
-    /* Device connection / enumeration status 
-     * USBFS_Connect is set on successful enumeration and cleared on:
-     * - BUS_RESET interrupt
-     * - SUSPEND timeout (5s without activity)
-     * - Endpoint busy timeout check (called from main loop) */
-    if (USBFS_Connect == 1) {
-        data[1] = 0x01;   // Connected (enumerated)
+    /* Device connection / enumeration status
+     * USBFS_Connect is set on SET_CONFIGURATION and cleared on BUS_RESET.
+     * The reported byte additionally treats a bus that stays suspended as
+     * "gone" (unplug/power-off/sleep), with a short debounce. */
+    if (USBFS_TargetIsOnline()) {
+        data[1] = 0x01;   // Connected (enumerated and bus alive)
     } else {
         data[1] = 0x00;   // Not connected
     }
@@ -676,7 +675,6 @@ void CH9329_DispatchCommand(uint8_t addr, uint8_t cmd_code, uint8_t* pdata, uint
 #if USB_WORK_MODE_COMPILES_BRIDGE_ECM
             extern volatile uint8_t g_host_ecm_data_if_active;
             extern volatile uint8_t g_target_ecm_data_if_active;
-            extern volatile uint8_t USBFS_Connect;
 
             uint8_t status = STATUS_SUCCESS;
 
@@ -732,7 +730,7 @@ void CH9329_DispatchCommand(uint8_t addr, uint8_t cmd_code, uint8_t* pdata, uint
                 case 0x03: // Get ECM Bridge Status
                 {
                     response[0] = STATUS_SUCCESS;
-                    response[1] = USBFS_Connect;           // Target connection status
+                    response[1] = USBFS_TargetIsOnline();      // Target connection status
                     response[2] = g_host_ecm_data_if_active;   // Host ECM active
                     response[3] = g_target_ecm_data_if_active; // Target ECM active
                     CH9329_SendResponse(addr, cmd_code, response, 4, 1);

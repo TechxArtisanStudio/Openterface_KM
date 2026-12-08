@@ -48,12 +48,21 @@ volatile uint8_t  USBFS_DevEnumStatus;
 volatile uint8_t  USBFS_Connect;
 volatile uint32_t USBFS_LastActivityTime;
 
-/* USB connection timeout: if no activity for this duration, consider disconnected.
- * This handles cases where the host disconnects without triggering BUS_RESET. */
-#define USB_CONNECT_TIMEOUT_MS 2000  // Reduced to 2 seconds for faster detection
+/* Legacy transfer-activity heuristic: disabled by default (see
+ * USBFS_TARGET_SOF_LIVENESS in ch32v20x_usbfs_device.h). Presence itself is
+ * computed by USBFS_TargetIsOnline() from enumeration plus bus state. */
+#if USBFS_TARGET_SOF_LIVENESS
+#define USB_CONNECT_TIMEOUT_MS 2000
+#endif
 
-/* Flag to track if we need to send a connection status update */
-static volatile uint8_t USB_ConnectStatusChanged = 0;
+/* Target presence = enumerated AND bus alive. A bus that stays suspended is
+ * treated as the target being gone (unplugged, powered off or asleep). 300 ms
+ * filters the short suspend window during a handover while still feeling
+ * immediate on a real unplug. */
+#define USB_TARGET_SUSPEND_OFFLINE_MS 300u
+static volatile uint8_t  USB_TargetSuspendSeen;
+static volatile uint32_t USB_TargetSuspendSince;
+static uint8_t USB_TargetOnline;   /* last reported (debounced) state */
 /* HID Class Command */
 volatile uint8_t  USBFS_HidIdle[ 4 ];
 volatile uint8_t  USBFS_HidProtocol[ 4 ];
@@ -701,8 +710,12 @@ void USBFS_IRQHandler( void )
 
     if( intflag & USBFS_UIF_TRANSFER )
     {
+        /* Any transfer proves the bus is alive. */
+        USB_TargetSuspendSeen = 0;
+#if USBFS_TARGET_SOF_LIVENESS
         /* Update last activity time on any USB transfer */
         USBFS_LastActivityTime = systick_ms;
+#endif
 
         switch( intst & USBFS_UIS_TOKEN_MASK )
         {
@@ -1377,11 +1390,6 @@ void USBFS_IRQHandler( void )
                         case USB_SET_CONFIGURATION:
                             USBFS_DevConfig = (uint8_t)( USBFS_SetupReqValue & 0xFF );
                             USBFS_DevEnumStatus = 0x01;
-                            
-                            /* Mark connection status change if we were previously disconnected */
-                            if(!USBFS_Connect) {
-                                USB_ConnectStatusChanged = 1;
-                            }
                             USBFS_Connect = 0x01;
                             break;
 
@@ -1791,18 +1799,13 @@ void USBFS_IRQHandler( void )
     else if( intflag & USBFS_UIF_BUS_RST )
     {
         /* usb reset interrupt processing */
-        uint8_t old_connect = USBFS_Connect;
-        
+        USB_TargetSuspendSeen = 0;
+
         USBFS_DevConfig = 0;
         USBFS_DevAddr = 0;
         USBFS_DevSleepStatus = 0;
         USBFS_DevEnumStatus = 0;
         USBFS_Connect = 0;
-
-        /* Mark connection status change if we were previously connected */
-        if(old_connect) {
-            USB_ConnectStatusChanged = 1;
-        }
 
         USBFSD->DEV_ADDR = 0;
         USBFS_Device_Endp_Init( );
@@ -1828,9 +1831,16 @@ void USBFS_IRQHandler( void )
         if( USBFSD->MIS_ST & USBFS_UMS_SUSPEND )
         {
             USBFS_DevSleepStatus |= 0x02;
+            if( !USB_TargetSuspendSeen )
+            {
+                USB_TargetSuspendSeen = 1;
+                USB_TargetSuspendSince = systick_ms;
+            }
+#if USBFS_TARGET_SOF_LIVENESS
             /* When entering suspend, mark as disconnected after timeout.
              * The host may have physically disconnected without BUS_RESET. */
             USBFS_LastActivityTime = systick_ms - USB_CONNECT_TIMEOUT_MS;
+#endif
             /* Do NOT enter STOP mode here. STOP mode stops the entire MCU,
              * making it unable to respond to Host USB requests, which causes
              * the Host to disconnect the device (error -71 on reconnect).
@@ -1843,6 +1853,7 @@ void USBFS_IRQHandler( void )
         else
         {
             USBFS_DevSleepStatus &= ~0x02;
+            USB_TargetSuspendSeen = 0;
         }
     }
     else
@@ -1939,46 +1950,68 @@ uint32_t USBFS_CheckEndpointBusyTimeout( void )
         }
     }
 
+#if USBFS_TARGET_SOF_LIVENESS
     /* Check USB connection timeout: if no activity for too long, mark as disconnected.
      * This handles cases where the host physically disconnects without BUS_RESET. */
     if( USBFS_Connect && (now - USBFS_LastActivityTime > USB_CONNECT_TIMEOUT_MS) )
     {
-        uint8_t old_state = USBFS_Connect;
         USBFS_Connect = 0;
         USBFS_DevEnumStatus = 0;
-        
-        /* Mark that connection status has changed - will trigger status update push */
-        if(old_state != USBFS_Connect) {
-            USB_ConnectStatusChanged = 1;
-        }
     }
+#endif
 
     return recovered;
 }
 
 /*********************************************************************
+ * @fn      USBFS_TargetIsOnline
+ *
+ * @brief   Debounced target presence: enumerated and the bus is alive.
+ *          A bus suspended for longer than USB_TARGET_SUSPEND_OFFLINE_MS
+ *          means the target is unplugged, powered off or asleep.
+ *
+ * @return  1 = online, 0 = gone
+ */
+uint8_t USBFS_TargetIsOnline( void )
+{
+    if( !USBFS_Connect )
+    {
+        return 0;
+    }
+    if( USB_TargetSuspendSeen &&
+        ( systick_ms - USB_TargetSuspendSince >= USB_TARGET_SUSPEND_OFFLINE_MS ) )
+    {
+        return 0;
+    }
+    return 1;
+}
+
+/*********************************************************************
  * @fn      USBFS_PushConnectionStatusUpdate
  *
- * @brief   Push a 0x01 Get Info response when connection status changes.
- *          This allows the host to immediately detect disconnection
- *          without waiting for the next poll.
+ * @brief   Push a 0x01 Get Info response when the debounced target presence
+ *          changes. Runs from the main loop; the frame goes out through the
+ *          normal CH9329 response path (USB serial / ECM / BLE).
  *
  * @return  none
  */
 void USBFS_PushConnectionStatusUpdate(void)
 {
     extern volatile uint8_t Keyboard_LED_Status;
+    uint8_t online = USBFS_TargetIsOnline();
     uint8_t data[8] = {0};
     uint8_t packet[64];
     uint8_t index = 0;
 
-    if(!USB_ConnectStatusChanged) {
+    if( online == USB_TargetOnline )
+    {
         return;  /* No change, nothing to push */
     }
+    USB_TargetOnline = online;
 
     /* Build 0x01 Get Info response */
     data[0] = version;  /* Hardware version */
-    data[1] = USBFS_Connect ? 0x01 : 0x00;  /* Connection status */
+    data[1] = online;   /* Target online (enumerated and bus alive) */
     data[2] = Keyboard_GetLEDStatus() & 0x07;  /* LED status */
     data[3] = FIRMWARE_VERSION;  /* Firmware version */
     data[4] = 0x00;  /* Reserved */
@@ -1992,7 +2025,7 @@ void USBFS_PushConnectionStatusUpdate(void)
     packet[index++] = 0x00;  /* Address */
     packet[index++] = CMD_GET_INFO | 0x80;  /* Command response (positive) */
     packet[index++] = 8;  /* Payload length */
-    
+
     memcpy(&packet[index], data, 8);
     index += 8;
 
@@ -2005,7 +2038,4 @@ void USBFS_PushConnectionStatusUpdate(void)
 
     /* Push to response queue */
     Queue_Push_Response(packet, index);
-
-    /* Clear the flag */
-    USB_ConnectStatusChanged = 0;
 }

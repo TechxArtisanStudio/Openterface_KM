@@ -149,6 +149,17 @@ extern volatile uint16_t USBFS_SetupReqValue;
 extern volatile uint16_t USBFS_SetupReqIndex;
 extern volatile uint16_t USBFS_SetupReqLen;
 
+/* Legacy transfer-activity heuristic (bench use only).
+ * 0 = presence follows enumeration (SET_CONFIGURATION / BUS_RESET) plus the
+ *     300 ms bus-suspend debounce in USBFS_TargetIsOnline(). Idle HID traffic
+ *     does not affect it.
+ * 1 = additionally treat a 2 s gap in USB transfers as a disconnect. An idle
+ *     HID target produces no transfer interrupts, so this false-positives;
+ *     do not enable outside targeted experiments. */
+#ifndef USBFS_TARGET_SOF_LIVENESS
+#define USBFS_TARGET_SOF_LIVENESS 0
+#endif
+
 /* USB Device Status */
 extern volatile uint8_t  USBFS_DevConfig;
 extern volatile uint8_t  USBFS_DevAddr;
@@ -156,6 +167,7 @@ extern volatile uint8_t  USBFS_DevSleepStatus;
 extern volatile uint8_t  USBFS_DevEnumStatus;
 extern volatile uint8_t  USBFS_Connect;
 extern volatile uint32_t USBFS_LastActivityTime;
+extern uint8_t USBFS_TargetIsOnline(void);
 extern void USBFS_PushConnectionStatusUpdate(void);
 /* HID Class Command */
 extern volatile uint8_t  USBFS_HidIdle[ 4 ];

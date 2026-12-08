@@ -1,5 +1,14 @@
 # USB Connection Detection Fix for 0x01 Command
 
+> **Status (2026-12-08): superseded.** The transfer-activity timeout described
+> here is now compiled out by default (`USBFS_TARGET_SOF_LIVENESS = 0`). An idle
+> HID target produces no transfer interrupts, so the 2 s timeout latched a false
+> "disconnected" state that only re-enumeration could clear. Presence is now
+> reported as: enumerated (`SET_CONFIGURATION`) **and** the bus has not stayed
+> suspended for more than ~300 ms. That gives prompt unplug/power-off detection
+> and self-recovery on resume, without false disconnects while the target is
+> merely idle. The old heuristic is kept behind the macro for bench experiments.
+
 ## Problem Description
 
 The `0x01` (Get Info) command was reporting inaccurate USB target connection status due to several issues:

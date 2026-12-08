@@ -106,7 +106,7 @@ Returns a fixed 8-byte payload:
 
 This is used as a compact device-status query, not just a static version read.
 
-**USB Connection Detection:** The firmware now uses activity-based timeout detection to accurately report USB target connection status. If no USB activity is detected for 5 seconds, the device is considered disconnected even if BUS_RESET hasn't been triggered. This handles cases where the host physically disconnects without proper USB protocol signaling.
+**USB Connection Detection:** Byte 1 reports target presence: `0x01` once the target has configured the device (`SET_CONFIGURATION`) and the bus is alive, `0x00` on bus reset, or when the bus has stayed suspended for more than about 300 ms (target unplugged, powered off, or asleep). The 300 ms debounce suppresses the transient seen while the target is re-enumerating, so a replug produces a single `0` → `1` transition instead of a flicker. The previous transfer-activity timeout (false disconnects on an idle HID target) is compiled out by default (`USBFS_TARGET_SOF_LIVENESS = 0`).
 
 ### `0x02` Keyboard Report
 
