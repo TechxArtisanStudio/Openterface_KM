@@ -310,9 +310,10 @@ ifeq ($(ENABLE_BLE),1)
 CFLAGS += -DENABLE_BLE
 CFLAGS += -DBLE_DEVICE_NAME="\"$(BLE_NAME)\""
 # BLE heap size in bytes — WCH minimum is 6144 (6 KB); default was 10240.
-# 8 KB covers the larger controller packet cache below with headroom for GATT
-# allocations (the ATT pool and the controller cache share this heap).
-BLE_MEMHEAP_SIZE ?= 8192
+# 10 KB: two peripheral connections (the invite handover keeps the previous
+# owner's link alive until the invited phone actually connects) need more
+# link contexts and TX buffers than a single-connection build.
+BLE_MEMHEAP_SIZE ?= 10240
 CFLAGS += -DBLE_MEMHEAP_SIZE=$(BLE_MEMHEAP_SIZE)
 # Max BLE packet length (ATT_MTU = BLE_BUFF_MAX_LEN - 4).
 # 64 is the WCH default; fully adequate for HID keyboard/mouse reports.
