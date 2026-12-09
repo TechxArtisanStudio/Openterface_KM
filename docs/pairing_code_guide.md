@@ -33,15 +33,17 @@ The pairing configuration stores these values in a single Flash record:
   A factory reset writes this default back, not the minimum.
 - **No PIN override** by default
 
-### Authority gating (2026-12-09)
+### Authority gating (2026-12-09, revision 2)
 
-`0x02`, `0x04` and `0x07` are authority commands: accepted over USB, or over
-BLE only while the device is not shared (`GAPBOND_BOND_COUNT <= 1`). With two
-or more bonds a guest bond exists and the ROM cannot tell owner from guest
-link, so BLE is refused with `STATUS_ERR_DENIED` (`0xE7`). The same gate covers
-`0x23` (rename), `0x26` (ECM IP), `0x31` (reboot / name reset) and the BLE-Eth
-`SET_ECM_IP` / `SET_DEFAULT` frames (`0xEA`). Read-only `0x03/0x06/0x09` stay
-available on BLE. See `docs/ble-guest-authority-gating-plan-2026-12-09.md`.
+`0x02`, `0x04` and `0x07` are authority commands: accepted over USB, over BLE
+from a link that unlocked itself with `0x22 0x0E` (payload = the pairing code),
+or over BLE while the device is not shared (`GAPBOND_BOND_COUNT <= 1`). With
+two or more bonds the ROM cannot tell an owner link from a guest link, so
+everything is refused with `STATUS_ERR_DENIED` (`0xE7`) until the link unlocks.
+The same gate covers `0x23` (rename), `0x26` (ECM IP), `0x31` (reboot / name
+reset) and the BLE-Eth `SET_ECM_IP` / `SET_DEFAULT` frames (`0xEA`). Read-only
+`0x03/0x06/0x09` stay available on BLE. See
+`docs/ble-owner-authority-plan-v2-2026-12-09.md`.
 
 ### PIN Override Operations
 
@@ -117,10 +119,11 @@ case CMD_BLE_SET_NAME:  /* 0x23 - Set BLE device name */
     // Persists to flash at 0x0806D000
 ```
 
-The command is gated like the other authority commands: USB always, BLE only
-while the device is not shared (one bond). A guest phone gets `0xE7` and the
-name is not changed. The same applies to `0x31` with payload `0x00`, which
-resets the name to the board default before rebooting.
+The command is gated like the other authority commands: USB always, a BLE link
+unlocked with `0x22 0x0E`, or BLE while the device is not shared (one bond). A
+guest phone on a locked link gets `0xE7` and the name is not changed. The same
+applies to `0x31` with payload `0x00`, which resets the name to the board
+default before rebooting.
 
 The runtime device name is constructed in `APP/peripheral.c::Peripheral_Init()`:
 - Reads from `g_ble_name.name` (initialized from flash or compile-time default)

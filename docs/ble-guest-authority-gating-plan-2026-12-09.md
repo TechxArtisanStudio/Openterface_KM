@@ -1,10 +1,17 @@
 # Guest (Temporary Share) Authority Gating Plan
 
+> **Superseded (2026-12-09):** the §2/§3 gate `bondCount <= 1` is wrong as an
+> identity test — an owner with a Mac and an iPhone always has two bonds and is
+> then locked out with no BLE-side way back. Read
+> [ble-owner-authority-plan-v2-2026-12-09.md](ble-owner-authority-plan-v2-2026-12-09.md)
+> instead. This document is kept for the requirement list and the command
+> inventory, which the v2 design reuses unchanged.
+
 - Date: 2026-12-09
-- Status: **Implemented (2026-12-09)** — the §4.1 core scope is in the firmware and
-  documented; keymod-plus / kvmgo / keymod-mini / minikvm all build clean. §6
-  bench matrix still to be run; §8 optional items not done; §5.7 companion apps
-  not changed (separate repositories).
+- Status: **Superseded by v2** — the §4.1 core scope shipped in the firmware
+  behind the old `bondCount <= 1` judgement; v2 replaces that judgement with a
+  per-link PIN unlock (`0x22 0x0E`) and keeps the command coverage. §6 bench
+  matrix still to be run; §8 optional items not done.
 - Related: [ble-pairing-and-sharing-mechanism.md](ble-pairing-and-sharing-mechanism.md),
   [ble-pairing-design.md](ble-pairing-design.md)
 - Suggested branch: `feature/ble-guest-authority-gating`

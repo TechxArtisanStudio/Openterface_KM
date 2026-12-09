@@ -241,6 +241,23 @@ uint8_t g_ble_led_state = 0;
 // Flag to route CH9329 responses via BLE notification instead of USB EP3
 static uint8_t g_ble_ch9329_response = 0;
 
+/* Link the command being dispatched arrived on. GAP_CONNHANDLE_INIT means the
+ * origin can no longer be identified (a frame that went through the deferred
+ * RingMemBLE path), which the authority gate treats as untrusted. */
+static uint16_t g_current_link = GAP_CONNHANDLE_INIT;
+
+/* Link that proved knowledge of the long-term PIN with 0x22 0x0E. The unlock
+ * is per-connection: dropping the link clears it, so it can never leak to the
+ * next peer that reuses the handle. */
+static uint16_t g_authorized_link = GAP_CONNHANDLE_INIT;
+
+/* Brute-force guard. The PIN is six digits (10^6 values) and a guest link is
+ * encrypted, so without a cap a guest could simply enumerate it. Five wrong
+ * tries retire the link; reconnecting resets the counter. */
+#define BLE_AUTHORITY_MAX_UNLOCK_FAILS 5u
+static uint16_t g_unlock_fail_link = GAP_CONNHANDLE_INIT;
+static uint8_t  g_unlock_fails = 0;
+
 /* A visibility change while a link is up is deferred: the stack rejects
  * advertising-parameter changes on an active connection. */
 static uint8_t g_adv_visibility_pending = 0;
@@ -490,15 +507,34 @@ uint8_t Peripheral_GetBleCh9329Response(void)
 }
 
 /*********************************************************************
+ * @fn      Peripheral_SetCurrentLink
+ *
+ * @brief   Tag the BLE link a command arrived on. Set at the top of the GATT
+ *          write handler and left in place while the command is dispatched
+ *          synchronously; the deferred ring path sets GAP_CONNHANDLE_INIT.
+ *
+ * @param   conn_handle - link the frame arrived on, or GAP_CONNHANDLE_INIT
+ */
+void Peripheral_SetCurrentLink(uint16_t conn_handle)
+{
+    g_current_link = conn_handle;
+}
+
+/*********************************************************************
  * @fn      Peripheral_AuthorityAllowed
  *
  * @brief   Gate for credential / identity / configuration commands over BLE.
  *          USB is always trusted (plugging in is proof of possession and the
- *          recovery path). Over BLE the sender can only be the owner while
- *          exactly one bond exists: with two or more bonds at least one guest
- *          bond is present, and the ROM exposes neither bond enumeration nor
- *          identity resolution (peer RPAs also rotate), so the owner cannot be
- *          told apart from a guest and the command is refused.
+ *          recovery path). Over BLE a link carries authority only after it
+ *          proved knowledge of the long-term PIN with 0x22 0x0E: a guest
+ *          bonded with the one-time invite code never learns that PIN, so it
+ *          cannot unlock, while the owner's other devices can.
+ *
+ *          Links that did not unlock keep the legacy rule (exactly one bond)
+ *          so an owner whose app predates 0x0E still works on a unit that has
+ *          never been shared. Frames whose origin link is unknown fail
+ *          closed: a guest could otherwise split a frame so it lands in the
+ *          deferred ring and is parsed with no link attached.
  */
 uint8_t Peripheral_AuthorityAllowed(void)
 {
@@ -509,6 +545,21 @@ uint8_t Peripheral_AuthorityAllowed(void)
         return 1u;
     }
     if (g_ble_ch9329_response != BLE_CH9329_RESP_BLE)
+    {
+        return 0u;
+    }
+    if (g_current_link == GAP_CONNHANDLE_INIT)
+    {
+        return 0u;
+    }
+    if (g_current_link == g_authorized_link)
+    {
+        return 1u;
+    }
+    /* An invite or an open handover window means a stranger may already hold
+     * an encrypted link: SMP encryption completes before the bond record is
+     * written, so the single-bond fallback below would briefly trust it. */
+    if (Peripheral_InviteActive() || g_window_open)
     {
         return 0u;
     }
@@ -1542,6 +1593,19 @@ static void Peripheral_LinkTerminated(gapRoleEvent_t *pEvent)
 {
     gapTerminateLinkEvent_t *event = (gapTerminateLinkEvent_t *)pEvent;
 
+    /* An unlock is bound to the link that proved the PIN. Handles are reused
+     * after a disconnect, so drop it here rather than risk the next peer
+     * inheriting management authority. */
+    if (event->connectionHandle == g_authorized_link)
+    {
+        g_authorized_link = GAP_CONNHANDLE_INIT;
+    }
+    if (event->connectionHandle == g_unlock_fail_link)
+    {
+        g_unlock_fail_link = GAP_CONNHANDLE_INIT;
+        g_unlock_fails = 0;
+    }
+
     if(event->connectionHandle == peripheralConnList.connHandle)
     {
         if (g_second_conn_handle != GAP_CONNHANDLE_INIT)
@@ -1844,6 +1908,10 @@ static void simpleProfileChangeCB(uint8_t paramID, uint8_t *pValue, uint16_t len
  */
 void ble_usb_ServiceEvt(uint16_t connection_handle, ble_usb_evt_t *p_evt)
 {
+    /* Commands are dispatched synchronously below, so tagging the link here
+     * gives the authority gate a trustworthy origin for the whole call. */
+    Peripheral_SetCurrentLink(connection_handle);
+
     switch(p_evt->type)
     {
         case BLE_USB_EVT_TX_NOTI_DISABLED:
@@ -2259,8 +2327,8 @@ void Peripheral_SecurityCommand(uint8_t addr, uint8_t cmd_code, uint8_t *pdata, 
             return;
 
         case 0x0A:  /* Issue a one-time invite passkey */
-            /* Authority command: a guest must not re-share the device. USB is
-             * the recovery path; over BLE this needs an unshared bond table. */
+            /* Authority command: a guest must not re-share the device. USB
+             * and a link unlocked with the PIN (0x22 0x0E) are allowed. */
             if (!Peripheral_AuthorityAllowed()) {
                 status = STATUS_ERR_DENIED;
                 CH9329_SendResponse(addr, cmd_code, &status, 1, 0);
@@ -2268,6 +2336,14 @@ void Peripheral_SecurityCommand(uint8_t addr, uint8_t cmd_code, uint8_t *pdata, 
             }
             if (data_len < 3) {
                 status = STATUS_ERR_PARAM;
+                CH9329_SendResponse(addr, cmd_code, &status, 1, 0);
+                return;
+            }
+            /* The factory PIN is public, so a guest could pair with it and
+             * become an "owner". Refuse to hand out an invite until the
+             * operator has set a private PIN (0x22 0x04). */
+            if (BLE_PairConfig_GetEffectivePin() == BLE_PAIR_DEFAULT_PIN) {
+                status = STATUS_ERR_DENIED;
                 CH9329_SendResponse(addr, cmd_code, &status, 1, 0);
                 return;
             }
@@ -2349,6 +2425,53 @@ void Peripheral_SecurityCommand(uint8_t addr, uint8_t cmd_code, uint8_t *pdata, 
             response[0] = STATUS_SUCCESS;
             response[1] = seconds;
             CH9329_SendResponse(addr, cmd_code, response, 2, 1);
+            return;
+
+        case 0x0E:  /* Unlock management authority on this link with the
+                     * long-term PIN. This is the key to the authority gate, so
+                     * it must stay reachable on a link that has no authority
+                     * yet (no Peripheral_AuthorityAllowed() check here). */
+            if (g_current_link == GAP_CONNHANDLE_INIT) {
+                /* Deferred ring path: the link cannot be attributed, so an
+                 * unlock could not be bound to a connection. */
+                status = STATUS_ERR_DENIED;
+                CH9329_SendResponse(addr, cmd_code, &status, 1, 0);
+                return;
+            }
+            if (g_unlock_fail_link != g_current_link) {
+                g_unlock_fail_link = g_current_link;
+                g_unlock_fails = 0;
+            }
+            if (g_unlock_fails >= BLE_AUTHORITY_MAX_UNLOCK_FAILS) {
+                /* Budget spent on this connection; reconnect to try again. */
+                status = STATUS_ERR_DENIED;
+                CH9329_SendResponse(addr, cmd_code, &status, 1, 0);
+                return;
+            }
+            if (data_len != 7) {
+                status = STATUS_ERR_PARAM;
+                CH9329_SendResponse(addr, cmd_code, &status, 1, 0);
+                return;
+            }
+            pin = 0;
+            for (i = 0; i < 6; i++) {
+                if (pdata[1 + i] < '0' || pdata[1 + i] > '9') {
+                    status = STATUS_ERR_PARAM;
+                    CH9329_SendResponse(addr, cmd_code, &status, 1, 0);
+                    return;
+                }
+                pin = pin * 10u + (uint32_t)(pdata[1 + i] - '0');
+            }
+            if (pin != BLE_PairConfig_GetEffectivePin()) {
+                g_unlock_fails++;
+                status = STATUS_ERR_DENIED;
+                CH9329_SendResponse(addr, cmd_code, &status, 1, 0);
+                return;
+            }
+            g_authorized_link = g_current_link;
+            g_unlock_fails = 0;
+            response[0] = STATUS_SUCCESS;
+            CH9329_SendResponse(addr, cmd_code, response, 1, 1);
             return;
 
         default:

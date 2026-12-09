@@ -99,11 +99,21 @@ void Peripheral_SetBleCh9329Response(uint8_t mode);
 uint8_t Peripheral_GetBleCh9329Response(void);
 
 /*
+ * Record which BLE link the command being dispatched arrived on, so the
+ * authority gate can tell an unlocked owner link from a guest link. Pass
+ * PERIPHERAL_NO_LINK for frames whose origin link can no longer be identified
+ * (the deferred RingMemBLE path), which the gate treats as untrusted.
+ */
+#define PERIPHERAL_NO_LINK 0xFFFEu /* == GAP_CONNHANDLE_INIT */
+void Peripheral_SetCurrentLink(uint16_t conn_handle);
+
+/*
  * Authority gate for credential / identity / configuration commands.
- * USB is always allowed. Over BLE the sender can only be the owner while
- * exactly one bond exists; with two or more bonds a guest bond is present and
- * the ROM offers no way to tell owner from guest link (no bond enumeration,
- * no identity resolution, peer RPAs rotate), so fail closed.
+ * USB is always trusted. Over BLE a link may act only when it was unlocked
+ * with the long-term PIN (0x22 0x0E). Links that never unlocked fall back to
+ * the legacy single-bond rule so a phone that has not been updated still
+ * works while the bond table holds exactly one record. Frames whose origin
+ * link is unknown fail closed.
  */
 uint8_t Peripheral_AuthorityAllowed(void);
 

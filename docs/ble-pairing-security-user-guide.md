@@ -13,9 +13,10 @@ No special tools are required for normal use.
 | Item | Default | Notes |
 | --- | --- | --- |
 | Pairing code (PIN) | `666666` | Exactly six digits, `000000` to `999999` |
-| Phones that can be paired | 1 | One phone, exclusive |
-| Read the current code back | Paired phone (not shared) or USB | Explicit query only, on an encrypted link |
-| Change the code | Paired phone (not shared) or USB | The current code is not required |
+| Phones that can be paired | 1 | One phone, exclusive; an advanced USB-only setting raises it |
+| Manage the device from a phone | Unlocked phone link, or USB | While shared (two or more phones), a phone link must be unlocked with the pairing code first — see section 5.1 |
+| Read the current code back | Paired phone (unlocked or not shared) or USB | Explicit query only, on an encrypted link |
+| Change the code | Paired phone (unlocked or not shared) or USB | The current code is not required |
 | Factory reset | BOOT button or command | Removes all phones and restores `666666` |
 
 ## 1. What the pairing code is
@@ -172,10 +173,35 @@ prevents new pairings. Use the remove/reset function to clear existing phones.
 one-time pairing code from a paired phone (or over USB). The phone that pairs
 with that code is a guest: it can control the KVM, but it cannot re-share the
 device, read or change the pairing code, erase the device, rename it, change
-the network settings, or reboot it. Those commands are refused over Bluetooth
-as soon as a guest is paired; use USB (or the 5-second BOOT reset) to manage the
-device while it is shared. Change the code away from `666666` before sharing:
-anyone who knows the factory code could otherwise pair as a full owner.
+the network settings, or reboot it. Change the code away from `666666` before
+sharing — anyone who knows the factory code could otherwise pair as a full
+owner, and the device refuses to issue a sharing code while the factory code is
+still in place.
+
+Being a guest is about the **connection**, not about the phone. The KVM cannot
+tell your phone from a guest one, because Bluetooth devices are not identifiable
+that way; instead, a connection earns management rights when someone types the
+pairing code into it. Your own phone therefore uses the code once per session,
+and a guest cannot, because a guest never learns it.
+
+### 5.1 Getting management access back while the device is shared
+
+As soon as a second phone is paired, management commands sent over Bluetooth
+answer "not permitted" — including from your own phone. That is the sharing
+state, and it is not a fault. Two ways back:
+
+1. **Enter the pairing code in the app (recommended).** The app offers an
+   unlock prompt when a command is refused, or you can open the security page
+   and choose *Unlock management access*. Enter the current pairing code; it
+   unlocks this Bluetooth connection only, until it disconnects. Five wrong
+   entries lock that connection until you reconnect. The code is never stored
+   on the device as a result of unlocking and nothing is written to flash.
+2. **Plug in USB.** USB is always trusted and needs no unlock. It is also the
+   recovery path if the code has been lost.
+
+A one-time sharing code is **not** a management unlock: a guest holding it
+gains control of the KVM but no ability to manage the device. The 5-second
+BOOT reset (section 6) is the last resort — it erases every pairing.
 
 ## 6. Factory reset
 
@@ -267,12 +293,17 @@ step is required after removing a pairing on the KVM side.
 
 **Can I pair more than one phone?**
 By default, no: one phone, exclusive. An advanced USB-only setting can raise the
-limit to up to four phones. A higher limit reduces exclusivity, so use it only
+limit to up to eight phones. A higher limit reduces exclusivity, so use it only
 if you really need it. Additional phones normally join through a one-time
 sharing code and are guests: they can control the KVM but cannot change the
 pairing code, rename the device, change the network settings, re-share it, or
-erase it. To perform those actions while a guest is paired, use USB or the
-5-second BOOT reset.
+erase it. Once a second phone is paired, even the owner's own phone has to
+unlock with the pairing code (section 5.1) before making those changes; USB
+needs no unlock.
+
+**My own phone suddenly says "not permitted".**
+A second phone has been paired, so the device is in the sharing state. Enter the
+pairing code in the app to unlock this connection (section 5.1), or use USB.
 
 ---
 
@@ -302,14 +333,23 @@ The checksum is the 8-bit sum of every byte before it. Responses use
 | Make the device always visible again | `57 AB 00 22 02 08 00 2E` | status |
 | Read the visibility setting | `57 AB 00 22 01 09 2E` | `status, visibility` |
 | Erase all phones and reset | `57 AB 00 22 01 02 27` | status, then reboot |
+| Unlock management access on the current Bluetooth link (code `123456`) | `57 AB 00 22 07 0E 31 32 33 34 35 36 6E` | status |
 
 Notes:
 
 - The code payload is always the sub-command `04` followed by six ASCII digits.
   For example, `123456` is `31 32 33 34 35 36`.
+- `0E` takes the same six ASCII digits and unlocks the link the frame arrived
+  on, so it is only useful over Bluetooth; it is deliberately not gated, since
+  it is what grants access. It answers `E7` for a wrong code, after five
+  consecutive wrong codes on one connection, and on any path where the frame
+  cannot be attributed to a single connection (for example a command split
+  across two GATT writes). The unlock lasts until the link drops.
 - Setting the phone limit **and the visibility setting** are accepted only over
   USB, because both change who can reach the device. Other security commands are
-  also accepted from a paired phone over an encrypted Bluetooth link.
+  also accepted from a paired phone over an encrypted Bluetooth link, provided
+  that link is unlocked (above) or the device has never been shared (one
+  paired phone).
 - Hiding after pairing (`08 01`) keeps advertising on so your paired phone still
   reconnects automatically; other phones can no longer see the name or connect.
   Before the first phone pairs, the device stays visible so pairing still works.
@@ -326,7 +366,7 @@ Status values:
 | `00` | Success |
 | `E3` | Unsupported command |
 | `E5` | Invalid parameter |
-| `E7` | Not permitted on this link (device is shared; use USB) |
+| `E7` | Not permitted on this link (device is shared and this link is locked; send `0E` with the code, or use USB) |
 | `E9` | Flash erase failed |
 | `EA` | Flash program failed |
 | `EB` | Flash verification failed |

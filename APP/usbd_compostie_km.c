@@ -895,6 +895,14 @@ void CH9329_RxBuffer_Add(uint8_t *data, uint16_t len) {
 void USB_DataRx_To_KMHandle(void) {
     // Step 1: Handle data from BLE ring buffer
 #ifdef ENABLE_BLE
+    /* These bytes were queued by the BLE write handler (frames it did not
+     * dispatch synchronously, including a deliberately split authority
+     * command). The origin link is no longer known and CH9329_RxBuffer_Add
+     * parses immediately, so tag the batch as BLE with no attributable link:
+     * the authority gate then denies those commands instead of mistaking them
+     * for USB traffic. */
+    Peripheral_SetBleCh9329Response(BLE_CH9329_RESP_BLE);
+    Peripheral_SetCurrentLink(PERIPHERAL_NO_LINK);
     while (RingMemBLE.CurrentLen > 0) {
         uint8_t temp[64];
         uint8_t len = (RingMemBLE.CurrentLen > sizeof(temp)) ? sizeof(temp) : (uint8_t)RingMemBLE.CurrentLen;
@@ -904,6 +912,7 @@ void USB_DataRx_To_KMHandle(void) {
             break;
         }
     }
+    Peripheral_SetBleCh9329Response(BLE_CH9329_RESP_USB);
 #endif /* ENABLE_BLE */
 
     // Step 2: Handle data from UART2 transmit buffer (EP5 OUT ring buffer)

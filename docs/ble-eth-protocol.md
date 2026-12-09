@@ -192,10 +192,11 @@ dual-page flash record).
 Response `0xA2` with a 1-byte status (`0x00` success, `0xE5` invalid
 parameters, `0xE9` flash error).
 
-SET_ECM_IP is authority-gated: it is accepted over BLE only while the device is
-unshared (one bond). With a guest bonded it answers `0xEA` and nothing is
-written; GET_ECM_IP stays readable. The CH9329 `0x26` path behaves the same and
-answers `0xE7`.
+SET_ECM_IP is authority-gated: over BLE it is accepted from a link unlocked with
+`0x22 0x0E` (send it on the same connection as the unlock), or while the device
+is unshared (one bond). Otherwise it answers `0xEA` and nothing is written;
+GET_ECM_IP stays readable. The CH9329 `0x26` path behaves the same and answers
+`0xE7`.
 
 **GET_ECM_IP request payload:** 1 byte `[sub_cmd]` — `0x00` all, `0x01` host
 side, `0x02` target side, `0x03` bridge link status, `0x05` target-side

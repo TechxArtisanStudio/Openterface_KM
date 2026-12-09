@@ -218,28 +218,30 @@ re-applied from that link's disconnect path.
 | Sub-command | Function | Request payload | Response | Permission |
 | --- | --- | --- | --- | --- |
 | `0x01` | Open pairing window (deprecated) | — | `E2` | — |
-| `0x02` | Factory reset security | none | status, then reboot | USB, or BLE while not shared |
+| `0x02` | Factory reset security | none | status, then reboot | USB, unlocked BLE link, or BLE while not shared |
 | `0x03` | Read bond status | none | status, count, max_bonds | USB / BLE |
-| `0x04` | Set pairing PIN | 6 ASCII bytes | status | USB, or BLE while not shared |
+| `0x04` | Set pairing PIN | 6 ASCII bytes | status | USB, unlocked BLE link, or BLE while not shared |
 | `0x05` | Set bond limit | 1 byte 1..8 | status | USB only |
 | `0x06` | Read bond limit | none | status, max_bonds | USB / BLE |
-| `0x07` | Read effective PIN | none | status + 6 ASCII bytes | USB, or BLE while not shared |
+| `0x07` | Read effective PIN | none | status + 6 ASCII bytes | USB, unlocked BLE link, or BLE while not shared |
 | `0x08` | Set post-pairing visibility | 1 byte 0/1 | status | USB only |
 | `0x09` | Read post-pairing visibility | none | status, visibility | USB / BLE |
-| `0x0A` | Issue one-time invite and auto-open the handover window | 2-byte TTL (30..600 s) | status + 6 ASCII digits + TTL | USB, or BLE while not shared |
-| `0x0B` | Cancel invite / handover window | none | status | USB, or BLE while not shared |
+| `0x0A` | Issue one-time invite and auto-open the handover window | 2-byte TTL (30..600 s) | status + 6 ASCII digits + TTL | USB, unlocked BLE link, or BLE while not shared; refused while the PIN is still `666666` |
+| `0x0B` | Cancel invite / handover window | none | status | USB, unlocked BLE link, or BLE while not shared |
 | `0x0C` | Query invite status | none | status, active, TTL remaining, window open (u8) | USB / BLE |
-| `0x0D` | Open the handover window (start adding a device) | 1-byte window seconds (10..60, clamped) | status, effective seconds | USB, or BLE while not shared |
+| `0x0D` | Open the handover window (start adding a device) | 1-byte window seconds (10..60, clamped) | status, effective seconds | USB, unlocked BLE link, or BLE while not shared |
+| `0x0E` | Unlock management authority on this connection | 6 ASCII bytes (the PIN) | status | Any encrypted BLE link (deliberately ungated) |
 
-"Not shared" means exactly one bond exists (`GAPBOND_BOND_COUNT <= 1`): the
-encrypted sender can then only be the owner. With two or more bonds a guest
-bond is present, and the ROM exposes neither bond enumeration nor identity
-resolution (peer RPAs also rotate), so owner and guest cannot be told apart and
-these authority commands are refused over BLE with `0xE7`. USB always passes.
+"Unlocked BLE link" means the connection that sent `0x22 0x0E` with the current
+PIN; the unlock lasts until that link drops. "Not shared" means exactly one
+bond exists (`GAPBOND_BOND_COUNT <= 1`), kept only as a compatibility path for
+devices that were never shared and for apps without `0x0E`. With two or more
+bonds, every credential/identity/configuration command is refused with `0xE7`
+unless the link unlocked first. USB always passes.
 The same gate covers `0x23` (rename), `0x26` (ECM IP), `0x31` (reboot / name
 reset) and the BLE-Eth `SET_ECM_IP` / `SET_DEFAULT` frames, which answer
 `0xEA` when refused. Control traffic (HID, tunnel data, read-only queries) is
-not affected. See `docs/ble-guest-authority-gating-plan-2026-12-09.md`.
+not affected. See `docs/ble-owner-authority-plan-v2-2026-12-09.md`.
 
 Disambiguation: `0x22` is also used for BLE-Eth ECM IP commands, whose
 payloads are 1/9/13/21 bytes long. The sub-commands above use 1, 2 or 3
@@ -382,30 +384,48 @@ address rotation does not cause false rejections — a rotated address outside
 the resolving list is treated as a new peer, and new peers are accepted once
 the window is closed anyway.
 
-### 7.6 Guest Authority Gate (2026-12-09)
+### 7.6 Owner Authority Gate (2026-12-09, revision 2)
 
-An invite-paired phone is a guest: it shares control, not management. Because
-the ROM offers neither bond enumeration nor identity resolution, and peer RPAs
-rotate, the firmware cannot tell an owner link from a guest link once both are
-bonded. The gate therefore keys off a state that is always knowable — the bond
-count:
+An invite-paired phone is a guest: it shares control, not management. The ROM
+offers neither bond enumeration nor identity resolution, and peer RPAs rotate,
+so the firmware cannot tell an owner link from a guest link by address.
+
+Revision 1 tried to key off the bond count (`authority <=> count <= 1`). That
+judgement cannot work: an owner with a Mac and an iPhone always has two bonds,
+iOS/Android "forget this device" leaves orphan bonds behind, and every share
+adds one more. The result was that the owner locked themselves out, with no
+way back over BLE at all (even `0x22 0x02` was refused).
+
+Revision 2 moves the test to **what the link proved**, not how many bonds
+exist:
 
 ```
-authority over BLE  <=>  GAPBOND_BOND_COUNT <= 1
+0x22 0x0E <6 ASCII digits>   ->  status        unlock this link with the PIN
+authority over BLE  <=>  origin is USB
+                      or  this link was unlocked with 0x0E
+                      or  count <= 1  (compatibility: never-shared device)
 ```
 
-With exactly one bond the only possible encrypted sender is the owner. With two
-or more bonds a guest bond exists, so every credential/identity/configuration
-command is refused over BLE (`0xE7`, or `0xEA` for BLE-Eth frames) and USB is
-the management path. Read-only queries and all control traffic keep working.
+A guest bonded with a one-time invite never learns the long-term PIN, so it
+cannot unlock; the owner's phones can, once per connection. The PIN travels
+only on the already-encrypted link, at the same trust level as the SMP pairing
+entry. The unlock dies with the connection — nothing is written to flash, and
+the handle cannot be inherited by the next peer. Five consecutive wrong codes
+retire the link; reconnecting resets the counter.
 
-Trade-off: while a guest bond exists, the owner also loses BLE authority
-(rename, network, PIN, revoke, further invites); recovery is USB or the 5 s
-BOOT reset. Change the PIN away from `666666` before sharing: a guest who knows
-the factory PIN could otherwise pair as an owner once a slot is free.
+Two holes are closed alongside: a frame whose origin link cannot be attributed
+(the deferred `RingMemBLE` path, e.g. a command split over two GATT writes) is
+refused rather than treated as USB, and `0x0A` refuses to issue an invite while
+the effective PIN is still the factory `666666`.
+
+Trade-off: while the device is shared, the owner must unlock once per session
+(app or `0x0E`); USB needs no unlock and stays the recovery path. Old apps
+without `0x0E` keep working on a never-shared device and need USB otherwise.
 
 Covered commands: `0x22` `0x02/0x04/0x07/0x0A/0x0B/0x0D`, `0x23`, `0x26`,
-`0x31`, BLE-Eth `SET_ECM_IP`, BLE-Eth `SET_DEFAULT`.
+`0x31`, BLE-Eth `SET_ECM_IP`, BLE-Eth `SET_DEFAULT`. `0x22 0x0E` itself is not
+gated — it is the key. Full design:
+`docs/ble-owner-authority-plan-v2-2026-12-09.md`.
 
 ## 8. Troubleshooting
 
@@ -418,7 +438,9 @@ Covered commands: `0x22` `0x02/0x04/0x07/0x0A/0x0B/0x0D`, `0x23`, `0x26`,
 | New phone cannot find the device while sharing | Window not open or expired: with the device still connected the ROM can only send non-connectable advertising (iOS does not show it) | `0x22 0x0A` opens the window automatically (the old phone drops first); `0x0C` for window state, `0x0D` to re-open |
 | Old phone cannot reconnect during the handover window | Reconnects are refused by design while the window is open (so the old phone cannot take the window back) | Resolves automatically at expiry (≤60 s); or send `0x0B` to cancel early |
 | Third phone cannot join after the handover | Bond or connection slots full (4 bonds / 2 links by default) | `0x22 0x03` for bonds, `0x22 0x05` to raise the limit; connection slots are fixed at 2 |
-| Guest gets "not permitted" (`0xE7` / `0xEA`) for PIN, invite, rename, network or reboot | The device is shared (two or more bonds); guest links have no authority by design | Use USB (always allowed) or the 5 s BOOT reset to unshare |
+| Guest gets "not permitted" (`0xE7` / `0xEA`) for PIN, invite, rename, network or reboot | The device is shared (two or more bonds) and this link is not unlocked | Send `0x22 0x0E` with the pairing code on the same connection, or use USB (§7.6) |
+| Owner's own phone gets "not permitted" after adding a second phone | Expected: authority is per connection once the device is shared | Unlock with `0x0E` (app prompt), or use USB. Not a fault, and no reset needed |
+| `0x0E` answers `0xE7` with the correct code | Five wrong codes already spent on this connection, or the frame could not be attributed (split across two GATT writes) | Reconnect (the counter resets) and send the frame in one write |
 | Device goes permanently silent after a disconnect | `GAP_END_DISCOVERABLE_DONE_EVENT` wiped the enable flag between stop and restart (fixed 2026-12-02: restart deferred to `SBP_ADV_RESTART_EVT`) | Update firmware; on reproduction watch whether the LED freezes on the disconnected colour |
 
 LED state legend: 0 = uninitialised, 1 = advertising, 2 = connected,
@@ -451,8 +473,13 @@ flash, 7 = handover window closing (fast blink).
 | T20 | Owner + guest bonded, guest sends `0x22 0x02/0x04/0x07/0x0A/0x0B/0x0D` | `0xE7` each; no bond/PIN/invite/link change, no reboot |
 | T21 | Owner + guest bonded, guest sends `0x23` / `0x31` | `0xE7`; name unchanged, no reboot |
 | T22 | Owner + guest bonded, guest sends `0x26` and BLE-Eth `SET_ECM_IP` / `SET_DEFAULT` | `0xE7` / `0xEA`; stored network config unchanged |
-| T23 | Guest reconnects after disconnect (bond persists, RPA rotated) | Still refused — gate depends on bond count, not addresses |
+| T23 | Guest reconnects after disconnect (bond persists, RPA rotated) | Still refused until it unlocks — authority is per connection, not per address |
 | T24 | USB `0x22 0x02` with a guest bonded, then BLE `0x0A` | Reset succeeds, then BLE authority works again (one bond) |
+| T25 | Two bonds (owner's Mac + iPhone), owner phone sends `0x23` without unlocking | `0xE7`; then `0x22 0x0E` with the correct PIN, resend `0x23` → succeeds |
+| T26 | Same link, five wrong `0x0E` codes, then the correct one | `0xE7` throughout; after reconnect the correct code unlocks |
+| T27 | Owner unlocks, then disconnects and reconnects | `0x23` is `0xE7` again — the unlock does not survive the link |
+| T28 | Guest sends `0x0E` with the factory PIN while the PIN is `666666` | Unlocks (it knows the PIN); hence `0x0A` refuses to issue invites until the PIN is changed |
+| T29 | `0x23` split across two GATT writes on a one-bond device | Refused — an unattributable frame is not treated as USB |
 
 ## 10. References
 
