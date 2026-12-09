@@ -530,6 +530,9 @@ static simpleProfileCBs_t Peripheral_SimpleProfileCBs = {
  *
  * @return  none
  */
+#if (BLE_PAIR_MAX_BONDS > BLE_SNV_NUM)
+#error "BLE_PAIR_MAX_BONDS exceeds BLE_SNV_NUM: the ROM has no sector for the extra slots"
+#endif
 static void Peripheral_RefreshPairingMode(void)
 {
     uint8_t bondCount = 0;
@@ -539,8 +542,8 @@ static void Peripheral_RefreshPairingMode(void)
     /* Pairing is accepted exactly while a bond slot is free. Existing bonds
      * keep reconnecting: they encrypt from a stored LTK and never send a
      * pairing request, so NO_PAIRING does not touch them. Sharing the device
-     * with a second phone therefore requires a free slot, which the default
-     * two-slot configuration provides. */
+     * with another phone therefore requires a free slot, which the default
+     * four-slot configuration provides. */
     pairMode = (bondCount >= BLE_PairConfig_GetMaxBonds())
                    ? GAPBOND_PAIRING_MODE_NO_PAIRING
                    : GAPBOND_PAIRING_MODE_WAIT_FOR_REQ;

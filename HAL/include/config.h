@@ -50,6 +50,12 @@
  BLE_SNV_ADDR                               - SNV information storage address, use end of data flash (Default: 0x77E00)
  BLE_SNV_NUM                                - Number of SNV information storage sectors equals the number of storable pairings (Default: 3)
                                             - If SNVNum parameter is configured, need to modify the flash size erased in Lib_Write_Flash function, size is SNVBlock*SNVNum
+ NOTE (Openterface): BLE_SNV_NUM is the real ceiling on bond slots. The app-level
+      slot limit in ble_pair_config.h must stay at or below it, otherwise the
+      extra slots are advertised but the ROM silently runs out of sectors and
+      pairing stops working. Each sector is one 256-byte fast page, so the
+      reservation is BLE_SNV_NUM * 256 bytes ending at 0x08078000. The 32 KB
+      data area (0x08070000-0x08077FFF) holds nothing else.
 
  【RTC】
  CLK_OSC32K                                 - RTC clock selection, must use external 32K if master role included (0 external (32768Hz), default: 1 internal (32000Hz), 2 internal (32768Hz))
@@ -100,10 +106,12 @@
 #define BLE_SNV                             TRUE
 #endif
 #ifndef BLE_SNV_ADDR
-#define BLE_SNV_ADDR                        0x08077C00
+/* 8 sectors x 256 B = 2 KB, ending exactly at the top of data flash
+ * (0x08078000). Each sector stores one bond. */
+#define BLE_SNV_ADDR                        0x08077800
 #endif
 #ifndef BLE_SNV_NUM
-#define BLE_SNV_NUM                         3
+#define BLE_SNV_NUM                         8
 #endif
 #ifndef CLK_OSC32K
 #define CLK_OSC32K                          1   // Do not modify this item here, must modify in project configuration preprocessor if master role is included

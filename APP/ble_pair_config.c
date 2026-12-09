@@ -184,6 +184,10 @@ BLE_PairStatus_t BLE_PairConfig_SetVisibility(uint8_t visibility)
 
 BLE_PairStatus_t BLE_PairConfig_ResetAll(void)
 {
-    return write_record(BLE_PAIR_MIN_BONDS, 0u, BLE_PAIR_DEFAULT_PIN,
+    /* Back to the factory default, not to the minimum. Writing the minimum
+     * here left a freshly reset unit with a single slot, so the first device
+     * to pair filled the table and NO_PAIRING locked everyone else out for
+     * good (the ROM cannot enumerate or delete an individual bond). */
+    return write_record(BLE_PAIR_DEFAULT_BONDS, 0u, BLE_PAIR_DEFAULT_PIN,
                         BLE_PAIR_VISIBILITY_ALWAYS);
 }

@@ -20,12 +20,19 @@
 #define BLE_PAIR_DEFAULT_PIN        666666u
 #define BLE_PAIR_PIN_MAX            999999u
 
-/** Bond slots: two phones by default (shared control), configurable 1..4.
- *  The BLE link DB holds PERIPHERAL_MAX_CONNECTION links, so the slot limit
- *  should stay at or below that to keep "pair a new phone" meaningful. */
-#define BLE_PAIR_DEFAULT_BONDS      2u
+/** Bond slots: four devices by default (a Mac plus a phone, or two phones
+ *  sharing control), configurable 1..8.
+ *
+ *  The ceiling is the ROM's bond storage, not the connection limit:
+ *  `BLE_SNV_NUM` (HAL/include/config.h) is the number of sectors the stack can
+ *  hold, and the WCH header states one sector is one storable pairing. Slots
+ *  beyond that count are advertised here but can never be filled. Connection
+ *  slots are a separate, smaller number (`PERIPHERAL_MAX_CONNECTION`, 2): only
+ *  two links exist at once, but every bonded device can come back later
+ *  without pairing again, which is what makes a slot free for the next one. */
+#define BLE_PAIR_DEFAULT_BONDS      4u
 #define BLE_PAIR_MIN_BONDS          1u
-#define BLE_PAIR_MAX_BONDS          4u
+#define BLE_PAIR_MAX_BONDS          8u
 
 /** Post-pairing scan visibility. Stored in the record's former padding byte:
  *  0 = always visible (factory default, current behaviour);
@@ -59,7 +66,7 @@ uint8_t BLE_PairConfig_HasPinOverride(void);
 /** Persist a new PIN override (0..999999). */
 BLE_PairStatus_t BLE_PairConfig_SetPin(uint32_t pin);
 
-/** Persist a new bond slot limit (1..4). */
+/** Persist a new bond slot limit (1..BLE_PAIR_MAX_BONDS). */
 BLE_PairStatus_t BLE_PairConfig_SetMaxBonds(uint8_t max_bonds);
 
 /** Post-pairing scan visibility: BLE_PAIR_VISIBILITY_ALWAYS or _BONDED. */
