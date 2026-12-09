@@ -170,13 +170,13 @@ sudo ipconfig set en20 DHCP
 ```
 
 - Each change writes flash. Avoid frequent changes in automated loops.
-- **Owner authority gate (2026-12-09, revision 2):** address changes over BLE are
-  refused unless the connection was unlocked with the pairing code
-  (`0x22 0x0E`), or the device has only one bond. CH9329 `0x26` answers `0xE7`;
-  BLE-ETH `SET_ECM_IP` and `SET_DEFAULT` answer `0xEA`. Read commands (`0x27`,
-  `GET_ECM_IP`, `GET_DEFAULT`) still work. Send `0x0E` with the code on the same
-  connection to regain access, or use USB (always allowed). See
-  [ble-owner-authority-plan-v2-2026-12-09.md](ble-owner-authority-plan-v2-2026-12-09.md).
+- **Authority (2026-12-09, revision 3 / "M1"):** address changes over BLE are
+  accepted from any bonded link — pairing already proved the peer knows the
+  pairing code or a valid invite. No unlock step. CH9329 `0x26` and BLE-ETH
+  `SET_ECM_IP` / `SET_DEFAULT` therefore succeed from the phone. Read commands
+  (`0x27`, `GET_ECM_IP`, `GET_DEFAULT`) are unaffected. Guest isolation (keeping
+  an invite-paired phone from changing addresses) is deferred to the M2 plan:
+  [ble-owner-authority-plan-m2-guest-isolation.md](ble-owner-authority-plan-m2-guest-isolation.md).
 
 ### 2.6 Firmware-Side Parameters
 

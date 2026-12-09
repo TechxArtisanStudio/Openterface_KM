@@ -33,16 +33,21 @@ The pairing configuration stores these values in a single Flash record:
   A factory reset writes this default back, not the minimum.
 - **No PIN override** by default
 
-### Authority gating (2026-12-09, revision 2)
+### Permission model (2026-12-09, revision 3 / "M1")
 
-`0x02`, `0x04` and `0x07` are authority commands: accepted over USB, over BLE
-from a link that unlocked itself with `0x22 0x0E` (payload = the pairing code),
-or over BLE while the device is not shared (`GAPBOND_BOND_COUNT <= 1`). With
-two or more bonds the ROM cannot tell an owner link from a guest link, so
-everything is refused with `STATUS_ERR_DENIED` (`0xE7`) until the link unlocks.
-The same gate covers `0x23` (rename), `0x26` (ECM IP), `0x31` (reboot / name
-reset) and the BLE-Eth `SET_ECM_IP` / `SET_DEFAULT` frames (`0xEA`). Read-only
-`0x03/0x06/0x09` stay available on BLE. See
+Pairing is the credential: a peer that completed SMP pairing proved it knows the
+pairing code or a valid one-time invite, so `0x02`, `0x04`, `0x07`, `0x0A`,
+`0x23`, `0x26`, `0x31` and the BLE-Eth `SET_ECM_IP` / `SET_DEFAULT` frames are
+accepted over USB **and over any bonded BLE link**, with no unlock step.
+`0x22 0x0E` still validates the code but no longer changes permissions; it is
+kept for revision-2 apps and for the M2 guest whitelist.
+
+Revisions 1 and 2 are retired: v1 counted bonds (one share locked the owner
+out), v2 demanded `0x22 0x0E` on every connection (a correctly paired phone got
+`0xE7` even after entering the right code in the pairing dialog). Guest
+isolation — preventing an invite-paired phone from renaming or re-sharing — is
+the subject of `ble-owner-authority-plan-m2-guest-isolation.md`. Read-only
+`0x03/0x06/0x09` were never gated. See
 `docs/ble-owner-authority-plan-v2-2026-12-09.md`.
 
 ### PIN Override Operations
@@ -119,11 +124,8 @@ case CMD_BLE_SET_NAME:  /* 0x23 - Set BLE device name */
     // Persists to flash at 0x0806D000
 ```
 
-The command is gated like the other authority commands: USB always, a BLE link
-unlocked with `0x22 0x0E`, or BLE while the device is not shared (one bond). A
-guest phone on a locked link gets `0xE7` and the name is not changed. The same
-applies to `0x31` with payload `0x00`, which resets the name to the board
-default before rebooting.
+Accepted over USB and over any bonded BLE link (M1). `0x31` with payload `0x00`
+behaves the same and resets the name to the board default before rebooting.
 
 The runtime device name is constructed in `APP/peripheral.c::Peripheral_Init()`:
 - Reads from `g_ble_name.name` (initialized from flash or compile-time default)

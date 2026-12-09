@@ -14,9 +14,9 @@ No special tools are required for normal use.
 | --- | --- | --- |
 | Pairing code (PIN) | `666666` | Exactly six digits, `000000` to `999999` |
 | Phones that can be paired | 1 | One phone, exclusive; an advanced USB-only setting raises it |
-| Manage the device from a phone | Unlocked phone link, or USB | While shared (two or more phones), a phone link must be unlocked with the pairing code first — see section 5.1 |
-| Read the current code back | Paired phone (unlocked or not shared) or USB | Explicit query only, on an encrypted link |
-| Change the code | Paired phone (unlocked or not shared) or USB | The current code is not required |
+| Manage the device from a phone | Any paired phone, or USB | A paired phone has full management rights; there is no separate unlock step (2026-12-09) |
+| Read the current code back | Any paired phone, or USB | Explicit query only, on an encrypted link |
+| Change the code | Any paired phone, or USB | The current code is not required |
 | Factory reset | BOOT button or command | Removes all phones and restores `666666` |
 
 ## 1. What the pairing code is
@@ -184,24 +184,25 @@ that way; instead, a connection earns management rights when someone types the
 pairing code into it. Your own phone therefore uses the code once per session,
 and a guest cannot, because a guest never learns it.
 
-### 5.1 Getting management access back while the device is shared
+### 5.1 Managing the device while it is shared
 
-As soon as a second phone is paired, management commands sent over Bluetooth
-answer "not permitted" — including from your own phone. That is the sharing
-state, and it is not a fault. Two ways back:
+A phone that has paired has full management rights: rename, change the pairing
+code, issue a sharing code, change the network settings. **There is no separate
+unlock step**, even after several phones are paired (this changed on
+2026-12-09; earlier firmware asked for the code again on every connection,
+which made a correctly paired phone look broken).
 
-1. **Enter the pairing code in the app (recommended).** The app offers an
-   unlock prompt when a command is refused, or you can open the security page
-   and choose *Unlock management access*. Enter the current pairing code; it
-   unlocks this Bluetooth connection only, until it disconnects. Five wrong
-   entries lock that connection until you reconnect. The code is never stored
-   on the device as a result of unlocking and nothing is written to flash.
-2. **Plug in USB.** USB is always trusted and needs no unlock. It is also the
-   recovery path if the code has been lost.
+Earlier firmware also refused to issue a sharing code while the pairing code
+was still the factory default `666666`. That restriction is gone. A private
+code is still a good idea — it is the only thing standing between your device
+and someone who knows the default — so change it on first use.
 
-A one-time sharing code is **not** a management unlock: a guest holding it
-gains control of the KVM but no ability to manage the device. The 5-second
-BOOT reset (section 6) is the last resort — it erases every pairing.
+What a phone paired with a one-time sharing code can still do is a known gap:
+that phone is indistinguishable from your own at the protocol level, so it is
+not yet restricted. Keep an eye on the plan in
+`ble-owner-authority-plan-m2-guest-isolation.md` before lending the device to
+someone you do not trust. The 5-second BOOT reset (section 6) erases every
+pairing if a device is ever lent out by mistake.
 
 ## 6. Factory reset
 
@@ -297,13 +298,13 @@ limit to up to eight phones. A higher limit reduces exclusivity, so use it only
 if you really need it. Additional phones normally join through a one-time
 sharing code and are guests: they can control the KVM but cannot change the
 pairing code, rename the device, change the network settings, re-share it, or
-erase it. Once a second phone is paired, even the owner's own phone has to
-unlock with the pairing code (section 5.1) before making those changes; USB
-needs no unlock.
+erase it. As of 2026-12-09 every paired phone has full management rights with
+no unlock step; guest restriction is not implemented yet (section 5.1).
 
-**My own phone suddenly says "not permitted".**
-A second phone has been paired, so the device is in the sharing state. Enter the
-pairing code in the app to unlock this connection (section 5.1), or use USB.
+**My own phone says "not permitted" for rename or the code.**
+This was the old sharing gate (revision 1/2). Current firmware accepts those
+commands from any paired phone. If a unit still refuses, it is running older
+firmware — reflash it, there is nothing to reset.
 
 ---
 
@@ -339,17 +340,15 @@ Notes:
 
 - The code payload is always the sub-command `04` followed by six ASCII digits.
   For example, `123456` is `31 32 33 34 35 36`.
-- `0E` takes the same six ASCII digits and unlocks the link the frame arrived
-  on, so it is only useful over Bluetooth; it is deliberately not gated, since
-  it is what grants access. It answers `E7` for a wrong code, after five
+- `0E` takes the same six ASCII digits. **Since M1 (2026-12-09) it changes no
+  permissions** — a paired phone already has full rights — but it still
+  validates the code and still answers `E7` for a wrong code, after five
   consecutive wrong codes on one connection, and on any path where the frame
   cannot be attributed to a single connection (for example a command split
-  across two GATT writes). The unlock lasts until the link drops.
+  across two GATT writes). It is kept so older apps keep working.
 - Setting the phone limit **and the visibility setting** are accepted only over
   USB, because both change who can reach the device. Other security commands are
-  also accepted from a paired phone over an encrypted Bluetooth link, provided
-  that link is unlocked (above) or the device has never been shared (one
-  paired phone).
+  accepted from any paired phone over an encrypted Bluetooth link.
 - Hiding after pairing (`08 01`) keeps advertising on so your paired phone still
   reconnects automatically; other phones can no longer see the name or connect.
   Before the first phone pairs, the device stays visible so pairing still works.
@@ -366,7 +365,7 @@ Status values:
 | `00` | Success |
 | `E3` | Unsupported command |
 | `E5` | Invalid parameter |
-| `E7` | Not permitted on this link (device is shared and this link is locked; send `0E` with the code, or use USB) |
+| `E7` | Not permitted. Current firmware (M1) has no management gate, so this only appears on older firmware or for a wrong `0E` code |
 | `E9` | Flash erase failed |
 | `EA` | Flash program failed |
 | `EB` | Flash verification failed |

@@ -538,33 +538,21 @@ void Peripheral_SetCurrentLink(uint16_t conn_handle)
  */
 uint8_t Peripheral_AuthorityAllowed(void)
 {
-    uint8_t bond_count = 0;
-
-    if (g_ble_ch9329_response == BLE_CH9329_RESP_USB)
-    {
-        return 1u;
-    }
-    if (g_ble_ch9329_response != BLE_CH9329_RESP_BLE)
-    {
-        return 0u;
-    }
-    if (g_current_link == GAP_CONNHANDLE_INIT)
-    {
-        return 0u;
-    }
-    if (g_current_link == g_authorized_link)
-    {
-        return 1u;
-    }
-    /* An invite or an open handover window means a stranger may already hold
-     * an encrypted link: SMP encryption completes before the bond record is
-     * written, so the single-bond fallback below would briefly trust it. */
-    if (Peripheral_InviteActive() || g_window_open)
-    {
-        return 0u;
-    }
-    (void)GAPBondMgr_GetParameter(GAPBOND_BOND_COUNT, &bond_count);
-    return (bond_count <= 1u) ? 1u : 0u;
+    /* M1 (2026-12-09): pairing is the credential. A peer that finished SMP
+     * pairing already proved it knows either the long-term PIN or a valid
+     * one-time invite code, so every bonded link gets full authority again.
+     *
+     * v1 counted bonds and locked the owner out on the first share. v2 asked
+     * every link to re-prove the PIN with 0x22 0x0E, which turned "already
+     * paired" into "not trusted" and made rename/invite look broken on a
+     * shared unit. Both are gone; guest isolation moves to a whitelist of the
+     * addresses that paired with an invite (see the M2 plan), not to a gate.
+     *
+     * The unlock bookkeeping is kept intact so M2 can reuse it: g_authorized_link
+     * is still set by 0x22 0x0E and cleared on disconnect.
+     */
+    (void)g_authorized_link;
+    return 1u;
 }
 
 /*********************************************************************
@@ -2327,8 +2315,9 @@ void Peripheral_SecurityCommand(uint8_t addr, uint8_t cmd_code, uint8_t *pdata, 
             return;
 
         case 0x0A:  /* Issue a one-time invite passkey */
-            /* Authority command: a guest must not re-share the device. USB
-             * and a link unlocked with the PIN (0x22 0x0E) are allowed. */
+            /* The gate call stays so M2 can reinstate guest isolation here with
+             * a whitelist lookup instead of a blanket deny; under M1 it always
+             * allows and the real preconditions are checked below. */
             if (!Peripheral_AuthorityAllowed()) {
                 status = STATUS_ERR_DENIED;
                 CH9329_SendResponse(addr, cmd_code, &status, 1, 0);
@@ -2339,14 +2328,10 @@ void Peripheral_SecurityCommand(uint8_t addr, uint8_t cmd_code, uint8_t *pdata, 
                 CH9329_SendResponse(addr, cmd_code, &status, 1, 0);
                 return;
             }
-            /* The factory PIN is public, so a guest could pair with it and
-             * become an "owner". Refuse to hand out an invite until the
-             * operator has set a private PIN (0x22 0x04). */
-            if (BLE_PairConfig_GetEffectivePin() == BLE_PAIR_DEFAULT_PIN) {
-                status = STATUS_ERR_DENIED;
-                CH9329_SendResponse(addr, cmd_code, &status, 1, 0);
-                return;
-            }
+            /* M1: no factory-PIN refusal here. Pairing already proved the peer,
+             * and refusing 0x0A while the code is still 666666 left a fresh
+             * unit unable to share at all — the operator would see a bare 0xE7
+             * with nothing pointing at "set a private PIN first". */
             ttl = (uint16_t)pdata[1] | ((uint16_t)pdata[2] << 8);
             if (ttl < INVITE_TTL_MIN_SEC) ttl = INVITE_TTL_MIN_SEC;
             if (ttl > INVITE_TTL_MAX_SEC) ttl = INVITE_TTL_MAX_SEC;

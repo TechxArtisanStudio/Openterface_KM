@@ -65,7 +65,7 @@ The response payload is usually a 1-byte status for write-like commands, or a st
 | `0xE4` | Checksum error |
 | `0xE5` | Parameter error |
 | `0xE6` | Frame / execution error |
-| `0xE7` | Command not permitted on this link (device is shared and this link is not unlocked; send `0x22 0x0E` with the pairing code, or use USB) |
+| `0xE7` | Command not permitted on this link (legacy gate, revision 1/2 only — current firmware accepts configuration commands from any completed pairing) |
 | `0xE9` | Flash page erase failed (hardware fault) |
 | `0xEA` | Flash word program failed (hardware fault) |
 | `0xEB` | Flash write-back verification failed (data mismatch) |
@@ -197,39 +197,43 @@ The payload is a single sub-command byte; responses follow the standard
 | Sub-cmd | Name | Allowed origin | Response payload |
 | --- | --- | --- | --- |
 | `0x01` | Open pairing window — **deprecated** | — | `E2` parameter error; this model has no pairing window |
-| `0x02` | Factory-reset security (erase bonds, clear PIN override, slot limit and visibility) | USB, a BLE link unlocked with `0x0E`, or encrypted BLE while unshared | status; schedules a reboot |
+| `0x02` | Factory-reset security (erase bonds, clear PIN override, slot limit and visibility) | Any link — USB or BLE (M1: pairing is the credential) | status; schedules a reboot |
 | `0x03` | Bond status | USB, BLE | status, bond count (u8), configured max bonds (u8) |
-| `0x04` | Set pairing PIN | USB, a BLE link unlocked with `0x0E`, or encrypted BLE while unshared | status; payload is exactly six ASCII digits, never echoed |
+| `0x04` | Set pairing PIN | Any link — USB or BLE (M1: pairing is the credential) | status; payload is exactly six ASCII digits, never echoed |
 | `0x05` | Set max bonds (1..8, clamped; default 4) | USB only | status |
 | `0x06` | Read max bonds | USB, BLE | status, max bonds (u8) |
-| `0x07` | Read effective PIN | USB, a BLE link unlocked with `0x0E`, or encrypted BLE while unshared | status + six ASCII digits |
+| `0x07` | Read effective PIN | Any link — USB or BLE (M1: pairing is the credential) | status + six ASCII digits |
 | `0x08` | Set post-pairing visibility: `0x00` always visible (default), `0x01` bonded devices only | USB only | status |
 | `0x09` | Read post-pairing visibility | USB, BLE | status, visibility (u8) |
-| `0x0A` | Issue one-time invite passkey AND open the handover window | USB, a BLE link unlocked with `0x0E`, or encrypted BLE while unshared. Refused with `0xE7` while the effective PIN is still the factory `666666` | TTL, 2 bytes little-endian, clamped 30..600 s | status, 6 ASCII digits, TTL echo (u16 LE). On a live link the handover window opens automatically with the default 30 s duration: the current link is dropped ~400 ms after the response leaves and the device advertises openly and connectably (a peripheral advertising while connected can only be non-connectable, so phones can never join through it). On an idle device the invite alone forces open advertising. The code is consumed by the first successful pairing that uses it |
-| `0x0B` | Cancel the outstanding invite / handover window | USB, a BLE link unlocked with `0x0E`, or encrypted BLE while unshared | status. Also closes an open handover window and revokes a scheduled old-link drop; the normal visibility policy resumes |
+| `0x0A` | Issue one-time invite passkey AND open the handover window | Any link — USB or BLE (M1: pairing is the credential). Refused with `0xE7` while the effective PIN is still the factory `666666` | TTL, 2 bytes little-endian, clamped 30..600 s | status, 6 ASCII digits, TTL echo (u16 LE). On a live link the handover window opens automatically with the default 30 s duration: the current link is dropped ~400 ms after the response leaves and the device advertises openly and connectably (a peripheral advertising while connected can only be non-connectable, so phones can never join through it). On an idle device the invite alone forces open advertising. The code is consumed by the first successful pairing that uses it |
+| `0x0B` | Cancel the outstanding invite / handover window | Any link — USB or BLE (M1: pairing is the credential) | status. Also closes an open handover window and revokes a scheduled old-link drop; the normal visibility policy resumes |
 | `0x0C` | Invite status | USB, BLE | status, invite active (u8), remaining seconds (u16 LE), handover window open (u8) |
-| `0x0D` | Open the handover window ("start adding a device") — request payload: window seconds (u8, clamped 10..60) | USB, a BLE link unlocked with `0x0E`, or encrypted BLE while unshared | status, effective window seconds (u8). With a link up, the current link is dropped ~400 ms after the response leaves and the device advertises openly and connectably for the window duration; an idle device starts advertising immediately. While the window is open the previous owner's reconnect is refused; when it lapses the normal visibility policy resumes and the owner simply reconnects. Bonds are never erased |
-| `0x0E` | Unlock management authority on this link — payload: exactly six ASCII digits (the pairing code) | Any encrypted BLE link. **Not** gated: this command is the key to the gate | status. Success marks the *connection the command arrived on* as authoritative until it drops; the unlock never persists across a disconnect and is never written to flash. Five consecutive wrong codes retire the link (`0xE7` to everything, including further `0x0E`); reconnecting resets the counter. USB needs no unlock and remains the recovery path. Added 2026-12-09, firmware ≥ this release |
+| `0x0D` | Open the handover window ("start adding a device") — request payload: window seconds (u8, clamped 10..60) | Any link — USB or BLE (M1: pairing is the credential) | status, effective window seconds (u8). With a link up, the current link is dropped ~400 ms after the response leaves and the device advertises openly and connectably for the window duration; an idle device starts advertising immediately. While the window is open the previous owner's reconnect is refused; when it lapses the normal visibility policy resumes and the owner simply reconnects. Bonds are never erased |
+| `0x0E` | Unlock management authority on this link — payload: exactly six ASCII digits (the pairing code) | Any encrypted BLE link | status. **Compatibility only since M1 (2026-12-09):** unlocking no longer changes what a link may do, because every completed pairing already has full authority. The command still validates the code, still retires the link after five consecutive failures and still never persists across a disconnect — kept so revision-2 apps keep working and so the M2 guest whitelist can reuse the bookkeeping |
 
-**Owner authority gate (2026-12-09, revision 2).** "Encrypted BLE while
-unshared" means exactly one bond exists. That single-bond fallback is only a
-compatibility path: with two or more bonds the WCH ROM exposes neither bond
-enumeration nor identity resolution and peer addresses rotate, so a guest link
-cannot be told apart from the owner's second device. Authority over BLE
-therefore comes from `0x0E` — the pairing code is something a guest bonded with
-a one-time invite never learns, and it travels only on the already-encrypted
-link. Credential and configuration commands (`0x02`, `0x04`, `0x07`, `0x0A`,
-`0x0B`, `0x0D`, `0x23`, `0x26`, `0x31`, and BLE-ETH `SET_ECM_IP` /
-`SET_DEFAULT`, which answer `0xEA` because `0xE7` means CONN_FULL in that
-protocol) are accepted from USB, from an unlocked link, or from a single-bond
-device; everything else answers `0xE7`. Two further rules close the obvious
-holes: a frame whose origin link cannot be identified (the deferred ring path,
-e.g. a command split across two GATT writes) is treated as untrusted, and while
-the factory PIN is unchanged `0x0A` refuses to hand out an invite. Read-only
-`0x03`/`0x06`/`0x09`/`0x27` stay available, and control traffic (HID, BLE-ETH
-tunnel) is unaffected. Full design:
-`docs/ble-owner-authority-plan-v2-2026-12-09.md` (supersedes
-`docs/ble-guest-authority-gating-plan-2026-12-09.md`).
+**Permission model (2026-12-09, revision 3 — "M1").** Pairing is the
+credential. A peer that completed SMP pairing proved it knew either the
+long-term pairing code or a valid one-time invite code, so every bonded link
+has full authority: rename (`0x23`), PIN (`0x04`), invite (`0x0A`), slot limit
+(`0x05`), reset (`0x02`), ECM addresses (`0x26`) and reboot (`0x31`) all work
+from BLE without any further proof.
+
+Two earlier revisions are retired and must not be reimplemented:
+
+- *revision 1* derived authority from `GAPBOND_BOND_COUNT <= 1`. One share made
+  the count 2 forever, so the owner lost rename and the PIN, and the only
+  escape (`0x02`, erase all bonds) sat behind the same gate.
+- *revision 2* required `0x22 0x0E` on each connection. It turned "already
+  paired" into "not trusted", so a correctly paired phone got `0xE7` on every
+  management command and the app reported it as "firmware does not support
+  invites".
+
+What revision 3 does **not** do is separate a guest (paired with a one-time
+code) from the owner's own devices: the WCH ROM exposes neither bond
+enumeration nor identity resolution, so the two are indistinguishable at
+runtime. A guest therefore has the same authority as the owner until the
+address-whitelist design in `docs/ble-owner-authority-plan-m2-guest-isolation.md`
+lands. Control traffic (HID, BLE-ETH tunnel) is unaffected in every revision.
 
 Visibility `0x01` keeps advertising running so an already bonded phone reconnects,
 but applies the BLE white list to scan requests and connections and removes the
@@ -250,9 +254,7 @@ This is an Openterface extension for dynamic BLE device name configuration. The 
 - Single byte status (`0x00` = success, `0xE5` = parameter error, `0xE9` = flash erase failed, `0xEA` = flash program failed, `0xEB` = flash verification failed)
 - Response command byte uses `cmd | 0x80` for success, `cmd | 0xC0` for error (matches protocol convention)
 
-**Authority gate:** accepted over USB, over a BLE link unlocked with `0x22 0x0E`,
-or over BLE while the device is unshared (one bond). A shared device on a
-locked link answers `0xE7` and the name is unchanged.
+**Authority:** accepted over USB and over any bonded BLE link (M1).
 
 **Examples:**
 
@@ -301,10 +303,8 @@ This is an Openterface extension for configuring the ECM network IP addresses. H
 
 **Availability:** Only available when the firmware is built with ECM bridge support (modes 4, 5, 6, 7). If ECM is not compiled in, the command returns `0xE3` (unsupported command).
 
-**Authority gate:** accepted over USB, over a BLE link unlocked with `0x22 0x0E`,
-or over BLE while the device is unshared (one bond). A shared device on a
-locked link answers `0xE7` and the stored addresses are unchanged; `0x27`
-reads remain available to a guest.
+**Authority:** accepted over USB and over any bonded BLE link (M1); `0x27`
+reads stay available to everyone.
 
 **Payload format:**
 
@@ -664,10 +664,7 @@ This is an Openterface extension for triggering a full system reboot. It is prim
 - Response command byte uses `cmd | 0x80` for success, `cmd | 0xC0` for error
 - Device reboots immediately after sending response
 
-**Authority gate:** accepted over USB, over a BLE link unlocked with `0x22 0x0E`,
-or over BLE while the device is unshared (one bond). A shared device on a
-locked link answers `0xE7` and does not reboot; this also protects the `0x00`
-payload, which would reset the BLE name.
+**Authority:** accepted over USB and over any bonded BLE link (M1).
 
 **Examples:**
 

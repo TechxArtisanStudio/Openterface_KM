@@ -221,9 +221,15 @@ class Session:
     async def rename(self, name: bytes, chunks: int = 1) -> Optional[int]:
         return status_of(await self.send(CMD_BLE_SET_NAME, name, chunks=chunks, timeout=2.0))
 
-    async def issue_invite(self, ttl: int = 60) -> Optional[int]:
+    async def issue_invite(self, ttl: int = 60):
+        """0x22 0x0A — returns (status, code) with the six digits it minted."""
         payload = bytes([SUB_ISSUE_INVITE, ttl & 0xFF, (ttl >> 8) & 0xFF])
-        return status_of(await self.send(CMD_BLE_SECURITY, payload))
+        resp = await self.send(CMD_BLE_SECURITY, payload)
+        status = status_of(resp)
+        code = None
+        if status == STATUS_OK and resp and len(resp["payload"]) >= 7:
+            code = resp["payload"][1:7].decode("ascii", errors="replace")
+        return status, code
 
 
 async def find_device(name: str, timeout: float = 6.0):
@@ -406,17 +412,25 @@ async def run(args, report: Report):
             print("\n--- G5: 0x22 0x0A with the factory PIN (hardening) ---")
             # 0x0A only proves anything when the sender has authority, otherwise
             # the reply is the generic gate denial and the hardening is untested.
-            status = await session.issue_invite(60)
+            status, code = await session.issue_invite(args.invite_ttl)
             if not unlocked:
                 report.add("G5 invite on factory PIN", None,
                            f"link not unlocked, got {describe(status)} — inconclusive")
             elif effective_pin == DEFAULT_PIN:
-                report.add("G5 invite on factory PIN", status == STATUS_DENIED,
-                           f"{describe(status)} (expected denial while PIN is {DEFAULT_PIN})")
+                # M1 removed the factory-PIN refusal: a fresh unit must be able
+                # to share, otherwise there is no way to hand out a code at all.
+                report.add("G5 invite on factory PIN", status == STATUS_OK,
+                           f"PIN is the factory default; got {describe(status)}"
+                           + (f", code {code}" if code else ""))
             else:
-                report.add("G5 invite on factory PIN", None,
-                           f"PIN is {effective_pin}, not the factory default; "
-                           f"got {describe(status)}")
+                # A private PIN is set and the link is unlocked: the command must
+                # work, which is also the check that 0x0A kept its frame format.
+                report.add("G5 invite on factory PIN", status == STATUS_OK,
+                           f"PIN is {effective_pin}; got {describe(status)}"
+                           + (f", code {code}" if code else ""))
+                if code:
+                    print(f"  one-time code {code} (valid {args.invite_ttl}s) — redeem it on the "
+                          "guest phone before it expires; the link drops now.")
             await session.drain()
             # Issuing an invite opens the handover window and drops this link.
             if status == STATUS_OK:
@@ -435,10 +449,9 @@ async def run(args, report: Report):
         if args.rename:
             print(f"\n--- Rename (0x23) to {args.rename_to!r} ---")
             status = await session.rename(args.rename_to.encode())
-            if unlocked or not shared:
-                report.add("Rename after unlock", status == STATUS_OK, describe(status))
-            else:
-                report.add("Rename while locked", status == STATUS_DENIED, describe(status))
+            # M1: pairing is the credential, so a bonded link renames without
+            # any unlock. A 0xE7 here means the unit still runs revision 1/2.
+            report.add("Rename without unlock", status == STATUS_OK, describe(status))
             if status == STATUS_OK:
                 print("  Device reboots in ~500 ms; reconnect to verify the name.")
         else:
@@ -463,6 +476,20 @@ async def run(args, report: Report):
                                else "still allowed — the unlock leaked across the link")
                 await again.drain()
                 await again.client.disconnect()
+
+        # ---- optional: factory-reset the security config ------------------ #
+        if args.erase:
+            print("\n--- 0x22 0x02 erase all bonds + reset pairing config ---")
+            if not unlocked:
+                report.add("Erase bonds", None, "needs --unlock; not sent")
+            else:
+                status = status_of(
+                    await session.send(CMD_BLE_SECURITY, bytes([SUB_ERASE_ALL])))
+                report.add("Erase bonds", status == STATUS_OK, describe(status))
+                if status == STATUS_OK:
+                    print("  rebooting: 0 bonds, limit 4, PIN 666666, visibility always.")
+                    print("  This Mac is unbonded afterwards — pair from the phone now.")
+                    await asyncio.sleep(2.5)
 
     finally:
         try:
@@ -490,6 +517,12 @@ def main():
                              "restore the previous name in a second run")
     parser.add_argument("--split-rename", action="store_true",
                         help="G6: send the rename frame in two GATT writes")
+    parser.add_argument("--erase", action="store_true",
+                        help="0x22 0x02: erase every bond and reset the pairing "
+                             "config (slot limit 4, PIN back to 666666). Needs "
+                             "--unlock; the device reboots and this Mac is unbonded.")
+    parser.add_argument("--invite-ttl", type=int, default=60, metavar="SEC",
+                        help="lifetime of the code minted by --test-invite (default 60)")
     parser.add_argument("--set-pin", default=None, metavar="CODE",
                         help="change the pairing code via 0x22 0x04 after unlocking "
                              "(needs --unlock; used to verify the G5 hardening)")

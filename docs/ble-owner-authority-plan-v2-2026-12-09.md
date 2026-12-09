@@ -1,9 +1,11 @@
 # 管理权判据 v2：用固定 PIN 解锁当前链路
 
 - 日期：2026-12-09
-- 状态：**已实现（固件）**——`keymod-plus` / `keymod-mini` / `kvmgo` / `minikvm`
-  四个目标编译通过（0 警告），实现记录见 §10；G0–G8 台架矩阵与 App 侧配套见
-  §7 / §6，App 改动在 `Openterface_KeyCmd_iOS` 仓库中同步落地。
+- 状态：**已被 §12（M1）取代**。本方案的 revision 2 曾在四个目标上编译通过并在
+  KeyMod-T 上跑过 G0–G8，但真机随即暴露出设计缺陷：用正确配对码完成配对的手机
+  仍然拿不到管理权。§12 撤销了门禁，改为「配对即凭据」；访客隔离移交给
+  `ble-owner-authority-plan-m2-guest-isolation.md`。以下 §1–§11 保留为决策记录，
+  **不要据此实现**。
 - 替代：`ble-guest-authority-gating-plan-2026-12-09.md` §2/§3 的 `bondCount <= 1` 判据
 - 关联：`ble-pairing-and-sharing-mechanism.md`、`ble-pairing-design.md`
 - 适用：所有 `ENABLE_BLE` 构建（KeyMod / KVM-GO / MiniKVM）
@@ -199,3 +201,57 @@ G8（需同时插 USB）。三者都依赖物理状态变更，留待整理设�
 
 台架脚本为此新增 `--set-pin CODE`（内部 `0x22 0x04`，需配合 `--unlock`），并把 G5 挪到解锁之后：
 解锁前发 `0x0A` 只会拿到门禁的 `0xE7`，测不到硬化本身。
+
+### 11.1 现场发现：`limit=1` 会让邀请码整体失效（2026-12-09）
+
+现象：签发邀请码成功（`0x0A` → `0x00` + 6 位码），但手机仍然「无法配对」。
+
+原因不在 `0x0A`，而在 `Peripheral_RefreshPairingMode()`：
+
+```
+pairMode = (bondCount >= GetMaxBonds()) ? NO_PAIRING : WAIT_FOR_REQ
+```
+
+该机 `bonds=2 / limit=1` → `NO_PAIRING`，SMP 配对直接被固件关闭，`PasscodeCB`
+（返回邀请码的那段）根本不会被调用。`limit=1` 是旧固件写进
+`0x0806A000` 的残留值，刷写新固件不会覆盖这个扇区。
+
+处置：`0x22 0x02`（`Peripheral_FactoryResetSecurity` → `BLE_PairConfig_ResetAll`）
+把槽位上限写回 `BLE_PAIR_DEFAULT_BONDS = 4`、清空 bond、配对码回到 `666666`，
+比 USB 单独发 `0x22 0x05 04` 更彻底，且只要当前链路已解锁就能执行。
+
+教训：任何「发码成功但配对失败」的现场，先读 `0x22 0x03` 看
+`bondCount >= maxBonds`；只要成立，邀请码、握手窗口、广播都无从生效。
+
+## 12. M1（2026-12-09）：撤回门禁，改为「配对即凭据」
+
+v2（revision 2）上线当天即被真机推翻。现场现象：
+
+- 手机用正确的配对码完成系统配对，发 `0x23` 改名仍得到 `0xE7`；
+- 手机发 `0x0A` 邀请码同样得到 `0xE7`，App 把状态翻译成「此固件不支持邀请码」；
+- 只有先发一条 App 根本不存在的 `0x22 0x0E` 才能恢复，用户无从触发。
+
+根因不是实现错误，而是判据选错：revision 2 检验的是「这条链路有没有重新证明自己」，
+而配对本身已经是最强的证明。把「已配对」重新定义为「未受信」，必然制造这种自相矛盾的现场。
+
+### 改动
+
+| 位置 | 改动 |
+|---|---|
+| `Peripheral_AuthorityAllowed()` | 直接 `return 1u`（USB 与任何已完成配对的 BLE 链路同权）；不再读 bond 计数、不再读 unlock 状态 |
+| `0x0A` | 删除出厂码硬化（原先 `GetEffectivePin() == 666666 → 0xE7`），新设备可立即分享 |
+| `0x0E` | 保留并继续校验配对码、继续 5 次限流，但**不再影响权限**，仅供 revision 2 的 App 兼容，以及 M2 复用其记账 |
+| 延迟解析隔离 | 保留（分包帧仍不被当作 USB），与权限模型无关 |
+
+构建：四目标全绿、0 警告；`keymod-plus` text 228700 B（M1 前 228972 B）。
+
+### 代价（已知缺口）
+
+访客（邀请码配对）与机主设备在协议层不可区分，因此**访客暂时同权**。
+隔离方案见 `ble-owner-authority-plan-m2-guest-isolation.md`，其中 §3 的地址稳定性实验是前置条件。
+
+### 教训
+
+判断管理权要用**身份**（哪条 bond、当初用什么凭据建立），不要用**可数/可问的东西**
+（bond 数量、每次连接的再次证明）。ROM 不给身份的时候，宁可在文档里明说缺口，
+也不要造一个「看起来有权限模型、实际拦不住也放不过」的门禁。
