@@ -65,6 +65,7 @@ The response payload is usually a 1-byte status for write-like commands, or a st
 | `0xE4` | Checksum error |
 | `0xE5` | Parameter error |
 | `0xE6` | Frame / execution error |
+| `0xE7` | Command not permitted on this link (device is shared; use USB) |
 | `0xE9` | Flash page erase failed (hardware fault) |
 | `0xEA` | Flash word program failed (hardware fault) |
 | `0xEB` | Flash write-back verification failed (data mismatch) |
@@ -196,18 +197,29 @@ The payload is a single sub-command byte; responses follow the standard
 | Sub-cmd | Name | Allowed origin | Response payload |
 | --- | --- | --- | --- |
 | `0x01` | Open pairing window — **deprecated** | — | `E2` parameter error; this model has no pairing window |
-| `0x02` | Factory-reset security (erase bonds, clear PIN override, slot limit and visibility) | USB, encrypted BLE | status; schedules a reboot |
+| `0x02` | Factory-reset security (erase bonds, clear PIN override, slot limit and visibility) | USB, or encrypted BLE while unshared | status; schedules a reboot |
 | `0x03` | Bond status | USB, BLE | status, bond count (u8), configured max bonds (u8) |
-| `0x04` | Set pairing PIN | USB, encrypted BLE | status; payload is exactly six ASCII digits, never echoed |
+| `0x04` | Set pairing PIN | USB, or encrypted BLE while unshared | status; payload is exactly six ASCII digits, never echoed |
 | `0x05` | Set max bonds (1..4, clamped) | USB only | status |
 | `0x06` | Read max bonds | USB, BLE | status, max bonds (u8) |
-| `0x07` | Read effective PIN | USB, encrypted BLE | status + six ASCII digits |
+| `0x07` | Read effective PIN | USB, or encrypted BLE while unshared | status + six ASCII digits |
 | `0x08` | Set post-pairing visibility: `0x00` always visible (default), `0x01` bonded devices only | USB only | status |
 | `0x09` | Read post-pairing visibility | USB, BLE | status, visibility (u8) |
-| `0x0A` | Issue one-time invite passkey AND open the handover window | USB, encrypted BLE | TTL, 2 bytes little-endian, clamped 30..600 s | status, 6 ASCII digits, TTL echo (u16 LE). On a live link the handover window opens automatically with the default 30 s duration: the current link is dropped ~400 ms after the response leaves and the device advertises openly and connectably (a peripheral advertising while connected can only be non-connectable, so phones can never join through it). On an idle device the invite alone forces open advertising. The code is consumed by the first successful pairing that uses it |
-| `0x0B` | Cancel the outstanding invite / handover window | USB, encrypted BLE | status. Also closes an open handover window and revokes a scheduled old-link drop; the normal visibility policy resumes |
+| `0x0A` | Issue one-time invite passkey AND open the handover window | USB, or encrypted BLE while unshared | TTL, 2 bytes little-endian, clamped 30..600 s | status, 6 ASCII digits, TTL echo (u16 LE). On a live link the handover window opens automatically with the default 30 s duration: the current link is dropped ~400 ms after the response leaves and the device advertises openly and connectably (a peripheral advertising while connected can only be non-connectable, so phones can never join through it). On an idle device the invite alone forces open advertising. The code is consumed by the first successful pairing that uses it |
+| `0x0B` | Cancel the outstanding invite / handover window | USB, or encrypted BLE while unshared | status. Also closes an open handover window and revokes a scheduled old-link drop; the normal visibility policy resumes |
 | `0x0C` | Invite status | USB, BLE | status, invite active (u8), remaining seconds (u16 LE), handover window open (u8) |
-| `0x0D` | Open the handover window ("start adding a device") — request payload: window seconds (u8, clamped 10..60) | USB, encrypted BLE | status, effective window seconds (u8). With a link up, the current link is dropped ~400 ms after the response leaves and the device advertises openly and connectably for the window duration; an idle device starts advertising immediately. While the window is open the previous owner's reconnect is refused; when it lapses the normal visibility policy resumes and the owner simply reconnects. Bonds are never erased |
+| `0x0D` | Open the handover window ("start adding a device") — request payload: window seconds (u8, clamped 10..60) | USB, or encrypted BLE while unshared | status, effective window seconds (u8). With a link up, the current link is dropped ~400 ms after the response leaves and the device advertises openly and connectably for the window duration; an idle device starts advertising immediately. While the window is open the previous owner's reconnect is refused; when it lapses the normal visibility policy resumes and the owner simply reconnects. Bonds are never erased |
+
+**Guest authority gate (2026-12-09).** "Encrypted BLE while unshared" means
+exactly one bond exists on the device. With two or more bonds at least one
+guest bond (created by an invite code) is present; the WCH ROM exposes neither
+bond enumeration nor identity resolution and peer addresses rotate, so an
+owner link cannot be distinguished from a guest link. Every credential or
+configuration command is therefore refused on BLE with `0xE7` (USB always
+passes): `0x02`, `0x04`, `0x07`, `0x0A`, `0x0B`, `0x0D`, `0x23`, `0x26` and
+`0x31`. Read-only `0x03`/`0x06`/`0x09`/`0x27` stay available, and control
+traffic (HID, BLE-ETH tunnel) is unaffected. Full design:
+`docs/ble-guest-authority-gating-plan-2026-12-09.md`.
 
 Visibility `0x01` keeps advertising running so an already bonded phone reconnects,
 but applies the BLE white list to scan requests and connections and removes the
@@ -227,6 +239,9 @@ This is an Openterface extension for dynamic BLE device name configuration. The 
 
 - Single byte status (`0x00` = success, `0xE5` = parameter error, `0xE9` = flash erase failed, `0xEA` = flash program failed, `0xEB` = flash verification failed)
 - Response command byte uses `cmd | 0x80` for success, `cmd | 0xC0` for error (matches protocol convention)
+
+**Authority gate:** accepted over USB, or over BLE only while the device is
+unshared (one bond). A shared device answers `0xE7` and the name is unchanged.
 
 **Examples:**
 
@@ -274,6 +289,10 @@ After sending a successful `0x23` command, the device will reboot automatically.
 This is an Openterface extension for configuring the ECM network IP addresses. Host-side changes take effect without a physical replug or reboot: the firmware briefly re-enumerates the host-facing USB controller on its own (see note 1 below). The configuration is persisted to flash and survives power cycles.
 
 **Availability:** Only available when the firmware is built with ECM bridge support (modes 4, 5, 6, 7). If ECM is not compiled in, the command returns `0xE3` (unsupported command).
+
+**Authority gate:** accepted over USB, or over BLE only while the device is
+unshared (one bond). A shared device answers `0xE7` and the stored addresses
+are unchanged; `0x27` reads remain available to a guest.
 
 **Payload format:**
 
@@ -632,6 +651,10 @@ This is an Openterface extension for triggering a full system reboot. It is prim
 - Single byte status (`0x00` = success, `0xE9` = flash erase failed when resetting BLE name)
 - Response command byte uses `cmd | 0x80` for success, `cmd | 0xC0` for error
 - Device reboots immediately after sending response
+
+**Authority gate:** accepted over USB, or over BLE only while the device is
+unshared (one bond). A shared device answers `0xE7` and does not reboot; this
+also protects the `0x00` payload, which would reset the BLE name.
 
 **Examples:**
 

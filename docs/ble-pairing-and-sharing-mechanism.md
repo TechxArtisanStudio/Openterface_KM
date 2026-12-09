@@ -12,13 +12,14 @@ code state as of 2026-12-03 and is kept in sync with the implementation.
 | Central | The device that initiates a connection, usually a phone or PC |
 | Peripheral | The BLE slave running this firmware, i.e. the KVM controller |
 | bond | Long-term key record (LTK/IRK etc.) saved in NV/Flash after successful pairing |
-| max_bonds | Maximum number of stored bonds, range 1..4, default 2 |
+| max_bonds | Maximum number of stored bonds, range 1..8, default 4 |
 | White list | Link-layer filter table; only listed addresses may scan/connect, depending on the filter policy |
 | Resolving list | Stores peer IRKs to recognise rotating random private addresses |
 | advData | Advertising packet data, visible to passive scanners |
 | scanRspData | Scan response data, only returned to active scan requests |
 | Connection slots | Peripheral connections the stack can maintain at once; currently 2 (primary + shared-control link) |
 | Handover window | A short advertising window (10..60 s) opened by `0x22 0x0D` for the second phone to join |
+| Guest | A phone bonded with a one-time invite. Shares control, has no authority commands (section 7.6) |
 
 Key code locations:
 
@@ -67,8 +68,25 @@ Key points:
 - Factory PIN: `666666`.
 - An override PIN can be set via `0x22 0x04`, range 0..999999, must be 6 ASCII digits.
 - `GetEffectivePin()` returns the override PIN (if set) or the factory PIN.
-- `max_bonds` can be set via `0x22 0x05`, range 1..4, USB only; **default 2**,
-  matching `PERIPHERAL_MAX_CONNECTION=2` — two phones can each bond and share control.
+- `max_bonds` can be set via `0x22 0x05`, range 1..8, USB only; **default 4**.
+  The real ceiling is the ROM's bond storage, not the connection limit: the WCH
+  header defines `BLE_SNV_NUM` as "number of SNV information storage sectors
+  equals the number of storable pairings", and `HAL/include/config.h` reserves 8
+  sectors (`0x08077800`..`0x08077FFF`, one 256-byte fast page each). Slots beyond
+  that would be advertised but never fillable, so `peripheral.c` refuses to
+  compile when `BLE_PAIR_MAX_BONDS > BLE_SNV_NUM`. Concurrent links stay capped at
+  `PERIPHERAL_MAX_CONNECTION = 2`; extra slots only mean more devices can return
+  later without pairing again.
+- **Moving the reservation costs the existing bonds.** `BLE_SNV_NUM` and
+  `BLE_SNV_ADDR` are compile-time, and the stack reads only the address it was
+  built with. A unit updated from an image with 3 sectors at `0x08077C00` finds
+  an empty reservation at `0x08077800` and reports zero bonds, so every device
+  has to pair once more after that update. Nothing else in the data area moves.
+- **Sectors are necessary, not sufficient.** `libwchble.a` is prebuilt, so its own
+  bond table size is not in the source. If pairing fails while `0x22 0x03` still
+  reports `count < max_bonds`, the ceiling is inside the library rather than the
+  SNV reservation: set `max_bonds` to the reported count with `0x22 0x05`, which
+  keeps `NO_PAIRING` honest instead of letting pairings fail one at a time.
 - `0x22 0x03` reads the current bond count and configured slot count.
 
 ### 3.2 Flash Record Layout
@@ -80,7 +98,7 @@ levelling.
 | --- | --- | --- |
 | 0x00 | magic | `0x50454C42`, ASCII "BLEP" |
 | 0x04 | record_version | Fixed at 1 |
-| 0x05 | max_bonds | 1..4, default 2 |
+| 0x05 | max_bonds | 1..8, default 4 |
 | 0x06 | has_pin_override | 0 or 1 |
 | 0x07 | visibility | 0 = always visible, 1 = bonded-only |
 | 0x08 | pin_override | 0..999999, 0 when no override |
@@ -104,8 +122,10 @@ pairMode = (bondCount >= BLE_PairConfig_GetMaxBonds())
 ```
 
 This is the key constraint of the sharing mechanism: with the default
-`max_bonds=2`, the first two phones pair normally; from the third phone on,
+`max_bonds=4`, the first four devices pair normally; from the fifth on,
 the limit must be raised via `0x22 0x05` or an older device removed first.
+There is no eviction: the ROM cannot enumerate or delete a single bond, so a
+full table is a hard stop rather than a rolling window.
 
 ## 4. Advertising and Visibility
 
@@ -198,18 +218,28 @@ re-applied from that link's disconnect path.
 | Sub-command | Function | Request payload | Response | Permission |
 | --- | --- | --- | --- | --- |
 | `0x01` | Open pairing window (deprecated) | — | `E2` | — |
-| `0x02` | Factory reset security | none | status, then reboot | USB or encrypted BLE |
+| `0x02` | Factory reset security | none | status, then reboot | USB, or BLE while not shared |
 | `0x03` | Read bond status | none | status, count, max_bonds | USB / BLE |
-| `0x04` | Set pairing PIN | 6 ASCII bytes | status | USB or encrypted BLE |
-| `0x05` | Set bond limit | 1 byte 1..4 | status | USB only |
+| `0x04` | Set pairing PIN | 6 ASCII bytes | status | USB, or BLE while not shared |
+| `0x05` | Set bond limit | 1 byte 1..8 | status | USB only |
 | `0x06` | Read bond limit | none | status, max_bonds | USB / BLE |
-| `0x07` | Read effective PIN | none | status + 6 ASCII bytes | USB or encrypted BLE |
+| `0x07` | Read effective PIN | none | status + 6 ASCII bytes | USB, or BLE while not shared |
 | `0x08` | Set post-pairing visibility | 1 byte 0/1 | status | USB only |
 | `0x09` | Read post-pairing visibility | none | status, visibility | USB / BLE |
-| `0x0A` | Issue one-time invite and auto-open the handover window | 2-byte TTL (30..600 s) | status + 6 ASCII digits + TTL | USB or encrypted BLE |
-| `0x0B` | Cancel invite / handover window | none | status | USB or encrypted BLE |
+| `0x0A` | Issue one-time invite and auto-open the handover window | 2-byte TTL (30..600 s) | status + 6 ASCII digits + TTL | USB, or BLE while not shared |
+| `0x0B` | Cancel invite / handover window | none | status | USB, or BLE while not shared |
 | `0x0C` | Query invite status | none | status, active, TTL remaining, window open (u8) | USB / BLE |
-| `0x0D` | Open the handover window (start adding a device) | 1-byte window seconds (10..60, clamped) | status, effective seconds | USB or encrypted BLE |
+| `0x0D` | Open the handover window (start adding a device) | 1-byte window seconds (10..60, clamped) | status, effective seconds | USB, or BLE while not shared |
+
+"Not shared" means exactly one bond exists (`GAPBOND_BOND_COUNT <= 1`): the
+encrypted sender can then only be the owner. With two or more bonds a guest
+bond is present, and the ROM exposes neither bond enumeration nor identity
+resolution (peer RPAs also rotate), so owner and guest cannot be told apart and
+these authority commands are refused over BLE with `0xE7`. USB always passes.
+The same gate covers `0x23` (rename), `0x26` (ECM IP), `0x31` (reboot / name
+reset) and the BLE-Eth `SET_ECM_IP` / `SET_DEFAULT` frames, which answer
+`0xEA` when refused. Control traffic (HID, tunnel data, read-only queries) is
+not affected. See `docs/ble-guest-authority-gating-plan-2026-12-09.md`.
 
 Disambiguation: `0x22` is also used for BLE-Eth ECM IP commands, whose
 payloads are 1/9/13/21 bytes long. The sub-commands above use 1, 2 or 3
@@ -246,8 +276,14 @@ reconnects (second slot)".
 
 Both credentials mix freely: pair with the invite when one was issued, or with
 the fixed PIN otherwise. The only gate is bond slots: once
-`bondCount >= max_bonds`, the pairing mode is `NO_PAIRING` (default 2 slots —
-two phones share the device with zero configuration).
+`bondCount >= max_bonds`, the pairing mode is `NO_PAIRING` (default 4 slots —
+two phones share the device with zero configuration, and a Mac plus a phone
+leaves two spare).
+
+Invite-paired phones are **guests**: they can control (HID / tunnel / reads) but
+cannot re-share, change or read the PIN, wipe the device, rename it, reconfigure
+the network, or reboot it. Authority commands are refused over BLE as soon as
+two or more bonds exist (section 7.6), and USB remains the management path.
 
 ### 7.3 The Handover Window
 
@@ -346,6 +382,31 @@ address rotation does not cause false rejections — a rotated address outside
 the resolving list is treated as a new peer, and new peers are accepted once
 the window is closed anyway.
 
+### 7.6 Guest Authority Gate (2026-12-09)
+
+An invite-paired phone is a guest: it shares control, not management. Because
+the ROM offers neither bond enumeration nor identity resolution, and peer RPAs
+rotate, the firmware cannot tell an owner link from a guest link once both are
+bonded. The gate therefore keys off a state that is always knowable — the bond
+count:
+
+```
+authority over BLE  <=>  GAPBOND_BOND_COUNT <= 1
+```
+
+With exactly one bond the only possible encrypted sender is the owner. With two
+or more bonds a guest bond exists, so every credential/identity/configuration
+command is refused over BLE (`0xE7`, or `0xEA` for BLE-Eth frames) and USB is
+the management path. Read-only queries and all control traffic keep working.
+
+Trade-off: while a guest bond exists, the owner also loses BLE authority
+(rename, network, PIN, revoke, further invites); recovery is USB or the 5 s
+BOOT reset. Change the PIN away from `666666` before sharing: a guest who knows
+the factory PIN could otherwise pair as an owner once a slot is free.
+
+Covered commands: `0x22` `0x02/0x04/0x07/0x0A/0x0B/0x0D`, `0x23`, `0x26`,
+`0x31`, BLE-Eth `SET_ECM_IP`, BLE-Eth `SET_DEFAULT`.
+
 ## 8. Troubleshooting
 
 | Symptom | Most likely cause | Check |
@@ -356,7 +417,8 @@ the window is closed anyway.
 | Wrong pairing code | Invite expired or already consumed; or the fixed PIN was changed | `0x22 0x0C` for the invite; `0x22 0x07` for the effective PIN |
 | New phone cannot find the device while sharing | Window not open or expired: with the device still connected the ROM can only send non-connectable advertising (iOS does not show it) | `0x22 0x0A` opens the window automatically (the old phone drops first); `0x0C` for window state, `0x0D` to re-open |
 | Old phone cannot reconnect during the handover window | Reconnects are refused by design while the window is open (so the old phone cannot take the window back) | Resolves automatically at expiry (≤60 s); or send `0x0B` to cancel early |
-| Third phone cannot join after the handover | Bond or connection slots full (2 each by default) | `0x22 0x03` for bonds, `0x22 0x05` to raise the limit; connection slots are fixed at 2 |
+| Third phone cannot join after the handover | Bond or connection slots full (4 bonds / 2 links by default) | `0x22 0x03` for bonds, `0x22 0x05` to raise the limit; connection slots are fixed at 2 |
+| Guest gets "not permitted" (`0xE7` / `0xEA`) for PIN, invite, rename, network or reboot | The device is shared (two or more bonds); guest links have no authority by design | Use USB (always allowed) or the 5 s BOOT reset to unshare |
 | Device goes permanently silent after a disconnect | `GAP_END_DISCOVERABLE_DONE_EVENT` wiped the enable flag between stop and restart (fixed 2026-12-02: restart deferred to `SBP_ADV_RESTART_EVT`) | Update firmware; on reproduction watch whether the LED freezes on the disconnected colour |
 
 LED state legend: 0 = uninitialised, 1 = advertising, 2 = connected,
@@ -385,6 +447,12 @@ flash, 7 = handover window closing (fast blink).
 | T16 | `visibility=1`, new phone pairs then disconnects | White list + hidden name restored, unpaired devices refused |
 | T17 | Primary link drops with both phones online | Shared-control link is promoted, device keeps working |
 | T18 | Factory reset | Bonds, PIN override, slots, visibility, invite and window all reset to defaults |
+| T19 | One bond (owner only), BLE `0x0A` | Succeeds — sharing flow unchanged |
+| T20 | Owner + guest bonded, guest sends `0x22 0x02/0x04/0x07/0x0A/0x0B/0x0D` | `0xE7` each; no bond/PIN/invite/link change, no reboot |
+| T21 | Owner + guest bonded, guest sends `0x23` / `0x31` | `0xE7`; name unchanged, no reboot |
+| T22 | Owner + guest bonded, guest sends `0x26` and BLE-Eth `SET_ECM_IP` / `SET_DEFAULT` | `0xE7` / `0xEA`; stored network config unchanged |
+| T23 | Guest reconnects after disconnect (bond persists, RPA rotated) | Still refused — gate depends on bond count, not addresses |
+| T24 | USB `0x22 0x02` with a guest bonded, then BLE `0x0A` | Reset succeeds, then BLE authority works again (one bond) |
 
 ## 10. References
 

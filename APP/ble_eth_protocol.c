@@ -14,6 +14,7 @@
 #include "include/default_target_config.h"
 #include "include/ecm_ip_config.h"
 #include "include/ecm_bridge.h"
+#include "include/peripheral.h"
 #include "ch32v20x_usbfs_device.h"
 #include <string.h>
 #include "debug.h"
@@ -685,6 +686,16 @@ static void dispatch_frame(const ble_eth_frame_t *frame)
             break;
         }
 
+#ifdef ENABLE_BLE
+        if (!Peripheral_AuthorityAllowed()) {
+            uint8_t rsp[1] = { BLE_ETH_STATUS_DENIED };
+            uint8_t buf[16];
+            uint16_t len = build_frame(buf, addr, BLE_ETH_CMD_SET_DEFAULT_RESP, rsp, 1);
+            tx_queue_push_front(buf, len);
+            break;
+        }
+#endif
+
         const uint8_t *ip = frame->payload;
         uint16_t port = ((uint16_t)frame->payload[4] << 8) | frame->payload[5];
 
@@ -737,6 +748,16 @@ static void dispatch_frame(const ble_eth_frame_t *frame)
             tx_queue_push_front(buf, len);
             break;
         }
+
+#ifdef ENABLE_BLE
+        if (!Peripheral_AuthorityAllowed()) {
+            uint8_t rsp[1] = { BLE_ETH_STATUS_DENIED };
+            uint8_t buf[16];
+            uint16_t len = build_frame(buf, addr, BLE_ETH_CMD_SET_ECM_IP_RESP, rsp, 1);
+            tx_queue_push_front(buf, len);
+            break;
+        }
+#endif
 
         uint8_t sub_cmd = frame->payload[0];
         uint8_t status = BLE_ETH_STATUS_SUCCESS;

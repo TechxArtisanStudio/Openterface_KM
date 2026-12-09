@@ -172,6 +172,8 @@ back.
   a 1-byte status.
 - GET_DEFAULT request has no payload, response `0xA1` with a 7-byte payload:
   `[IP 4][port 2][enabled 1]`.
+- SET_DEFAULT is authority-gated: over BLE it is refused with `0xEA` while the
+  device is shared (two or more bonds). GET_DEFAULT stays readable.
 
 #### SET_ECM_IP (`0x22`) / GET_ECM_IP (`0x23`) - ECM Network Configuration
 
@@ -189,6 +191,11 @@ dual-page flash record).
 
 Response `0xA2` with a 1-byte status (`0x00` success, `0xE5` invalid
 parameters, `0xE9` flash error).
+
+SET_ECM_IP is authority-gated: it is accepted over BLE only while the device is
+unshared (one bond). With a guest bonded it answers `0xEA` and nothing is
+written; GET_ECM_IP stays readable. The CH9329 `0x26` path behaves the same and
+answers `0xE7`.
 
 **GET_ECM_IP request payload:** 1 byte `[sub_cmd]` — `0x00` all, `0x01` host
 side, `0x02` target side, `0x03` bridge link status, `0x05` target-side
@@ -368,6 +375,8 @@ Fragment 2 (8 bytes data, payload_len=11=0x0B):
 | `0xE6` | FRAME_ERR | Frame format error |
 | `0xE7` | CONN_FULL | No free connection slots |
 | `0xE8` | NO_ROUTE | Cannot reach destination |
+| `0xE9` | INTERNAL_ERR | Internal error |
+| `0xEA` | DENIED | Not permitted on this link (device is shared; use USB) |
 
 ## Connection Lifecycle
 

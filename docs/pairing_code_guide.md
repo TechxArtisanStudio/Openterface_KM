@@ -19,17 +19,29 @@ The pairing configuration stores these values in a single Flash record:
 |-------|------|-------------|
 | magic | 4 bytes | `0x50454C42` ("BLEP") |
 | record_version | 1 byte | Version number (currently 1) |
-| max_bonds | 1 byte | Maximum bond slots (1-4) |
+| max_bonds | 1 byte | Maximum bond slots (1-8, default 4) |
 | has_pin_override | 1 byte | Whether a PIN override is set (0 or 1) |
-| padding | 1 byte | Alignment padding |
+| visibility | 1 byte | Post-pairing scan visibility: 0 = always visible, 1 = bonded devices only |
 | pin_override | 4 bytes | Custom PIN code (6 digits max, 0 if no override) |
 | sequence | 4 bytes | Write sequence number (starts at 1) |
 | crc | 4 bytes | FNV-1a CRC over all fields except crc |
 
 ### Default Values (Factory)
 - **Default PIN**: `666666` (`BLE_PAIR_DEFAULT_PIN`)
-- **Default max_bonds**: `1` (`BLE_PAIR_MIN_BONDS`)
+- **Default max_bonds**: `4` (`BLE_PAIR_DEFAULT_BONDS`); the hard ceiling is
+  `BLE_SNV_NUM` sectors (8) because the ROM stores one bond per SNV sector.
+  A factory reset writes this default back, not the minimum.
 - **No PIN override** by default
+
+### Authority gating (2026-12-09)
+
+`0x02`, `0x04` and `0x07` are authority commands: accepted over USB, or over
+BLE only while the device is not shared (`GAPBOND_BOND_COUNT <= 1`). With two
+or more bonds a guest bond exists and the ROM cannot tell owner from guest
+link, so BLE is refused with `STATUS_ERR_DENIED` (`0xE7`). The same gate covers
+`0x23` (rename), `0x26` (ECM IP), `0x31` (reboot / name reset) and the BLE-Eth
+`SET_ECM_IP` / `SET_DEFAULT` frames (`0xEA`). Read-only `0x03/0x06/0x09` stay
+available on BLE. See `docs/ble-guest-authority-gating-plan-2026-12-09.md`.
 
 ### PIN Override Operations
 
@@ -53,7 +65,7 @@ case 0x07:  /* Read the effective PIN as six ASCII digits */
 
 ### Bond Slot Limit Operations
 
-Configure maximum number of bonded devices (1-4):
+Configure maximum number of bonded devices (1-8):
 
 ```c
 // Set slot limit
@@ -72,7 +84,7 @@ case 0x06:  /* Read slot limit */
 CH9329 command `0x22` sub-function `0x02` erases:
 - All bonds
 - PIN override
-- Resets max_bonds to 1
+- Resets max_bonds to the default (4)
 
 ```c
 case 0x02:  /* Erase all bonds + PIN override + slot limit */
@@ -104,6 +116,11 @@ case CMD_BLE_SET_NAME:  /* 0x23 - Set BLE device name */
     // pdata[1..n] = new name bytes
     // Persists to flash at 0x0806D000
 ```
+
+The command is gated like the other authority commands: USB always, BLE only
+while the device is not shared (one bond). A guest phone gets `0xE7` and the
+name is not changed. The same applies to `0x31` with payload `0x00`, which
+resets the name to the board default before rebooting.
 
 The runtime device name is constructed in `APP/peripheral.c::Peripheral_Init()`:
 - Reads from `g_ble_name.name` (initialized from flash or compile-time default)
@@ -248,7 +265,7 @@ The `matches_device()` function accepts `name_matches` and `service_uuid` as con
 3. Host initiates connection
 4. Firmware handles security request (0x22)
 5. PIN entry: 666666 default, or overridden PIN if configured
-6. Bonding: 1-4 bonds possible, configured via 0x05/0x06
+6. Bonding: 1-8 bonds possible (default 4), configured via 0x05/0x06
 7. Connection encrypted with paired LTK
 ```
 

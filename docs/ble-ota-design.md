@@ -24,7 +24,7 @@
 | 当前固件 | 219,292 B ≈ **214.2K**（2026-11-10 构建） | `build/openterface-km-firmware.bin` |
 | 其中 BLE 协议栈 | **198.1K**（202,812 B .text，`libwchble.a` Flash 版库，链接进 app 镜像） | map 文件逐段求和 |
 | 应用自身代码 | ≈ 16K | 214.2K − 198.1K |
-| bond 存储（SNV） | 数据区 **0x08077C00**，3×256B 块，`BLE_SNV=TRUE` | [config.h:103](file:///Users/txa/project/Openterface_KM/HAL/include/config.h#L103)、[MCU.c:110](file:///Users/txa/project/Openterface_KM/HAL/MCU.c#L110) |
+| bond 存储（SNV） | 数据区 **0x08077800**，8×256B 块，`BLE_SNV=TRUE`（2026-12 由 0x08077C00 / 3 块前移） | [config.h:113](file:///Users/txa/project/Openterface_KM/HAL/include/config.h#L113)、[MCU.c:110](file:///Users/txa/project/Openterface_KM/HAL/MCU.c#L110) |
 | RAM | data+bss 50,924 B / 64K，空闲堆隙 ≈ 14.6K | [internal-memory-usage.md](internal-memory-usage.md) |
 | Flash 写 API | 4K 页擦除 + 256B 页快速编程，SNV 已在用 | `Lib_Write_Flash`，[MCU.c:64-72](file:///Users/txa/project/Openterface_KM/HAL/MCU.c#L64-L72) |
 | 向量表重定位 | startup 用链接符号 `_vector_base` 写 `mtvec`（模式 3），**改链接偏移即自动重定位**，无需额外代码 | [startup_ch32v20x_D8W.S:266-269](file:///Users/txa/project/Openterface_KM/SRC/Startup/startup_ch32v20x_D8W.S#L266-L269) |
@@ -58,7 +58,7 @@ A 的空间账（为什么必须压缩）：不压缩需要 app 214K + 暂存 21
 | `BLENAMECFG` | 0x6D000 | 4K | 不变 |
 | `DEFTCFG` | 0x6E000 | 4K | 不变 |
 | `USBMODECFG` | 0x6F000 | 4K | 不变 |
-| 数据区 | 0x70000–0x77FFF | 32K | SNV bond @0x77C00，**OTA 任何路径不得触碰** |
+| 数据区 | 0x70000–0x77FFF | 32K | SNV bond @0x77800–0x77FFF，**OTA 任何路径不得触碰** |
 
 约束：
 - 压缩镜像 ≤ 160K（打包工具强制检查）。heatshrink 对 RISC-V 固件典型压缩率 50–65%，214K → 110–140K，留有余量；M0 实测确认。
@@ -195,7 +195,7 @@ notify 事件：进度（每 4K 一次：已写字节/总字节）、错误码�
 - [ ] 实测 4K 擦除 + 256B 快速编程耗时（擦 224K / 写 224K 总时长）
 - [ ] heatshrink 与 LZ4 对当前 214K bin 的压缩率、解压速度对比，定算法
 - [ ] 最小实验：hello 固件链接到 0x2000，boot 跳转验证 mtvec 自动重定位
-- [ ] 确认 SNV（0x77C00）与配置页在实验擦写后完好（读回 bond 记录）
+- [ ] 确认 SNV（0x77800–0x77FFF）与配置页在实验擦写后完好（读回 bond 记录）
 
 ### M1 分区与 boot
 - [ ] app 链接脚本改 0x2000/224K；新建 boot 工程与链接脚本（8K）

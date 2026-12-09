@@ -52,6 +52,7 @@ extern "C" {
 #define BLE_ETH_STATUS_CONN_FULL    0xE7U
 #define BLE_ETH_STATUS_NO_ROUTE     0xE8U
 #define BLE_ETH_STATUS_INTERNAL_ERR 0xE9U
+#define BLE_ETH_STATUS_DENIED       0xEAU
 
 /* ======================== Commands =======================================
  *

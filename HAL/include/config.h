@@ -132,7 +132,7 @@
 #define BLE_TX_POWER                        LL_TX_POWEER_0_DBM
 #endif
 #ifndef PERIPHERAL_MAX_CONNECTION
-#define PERIPHERAL_MAX_CONNECTION           1
+#define PERIPHERAL_MAX_CONNECTION           2
 #endif
 #ifndef CENTRAL_MAX_CONNECTION
 #define CENTRAL_MAX_CONNECTION              3

@@ -38,7 +38,7 @@ bonding 参数名义上开着，实际任何路人手机都能操控设备。逐
 ## 3. 设计原则
 
 1. **PIN = 信任根**。初始 6 位 PIN `666666`，可改为私有 PIN；`MITM=TRUE` + `GAPBOND_IO_CAP_DISPLAY_ONLY`。设备无屏无键，PIN 只从手机侧输入；设置时不回显，仅允许经 USB 或已加密 BLE 用 `0x22 0x07` 显式读回（2026-11-12 起，见 §8）——读回只对已绑定的现任手机开放，未加密链路拿不到。
-2. **准入压在协议栈层**，不靠藏广播、不靠应用层判断。应用层判断只作纵深兜底（因为 ROM 行为不可读，见 P1）。
+2. **准入压在协议栈层**，不靠藏广播、不靠应用层判断。应用层判断只作纵深兜底（因为 ROM 行为不可读，见 P1）。2026-11-26 追加可选项：默认仍不藏广播；`0x22 0x08` 打开"仅已绑定可连"后，广播保留但用白名单门控连接与扫描请求、名字从 advData 移到 scanRsp，属于用户显式选定的纵深加强，不改变默认模型（见 §16）。
 3. **UI 极简**：无配对窗口、无短按、无多色 LED。绑定槽空则随时可配，占用则拒绝。
 4. **改安全参数分级授权**：绑定上限只走 USB（它决定访问模型）；改 PIN 可以走 USB 或已加密 BLE（现任手机自己）；已认证 BLE 链路还能解绑自己。
 5. **失败可恢复**：清除 override 后 666666 永远可用（恢复码语义）；USB 通路始终可用。
@@ -80,11 +80,11 @@ GAPBondMgr_SetParameter(GAPBOND_PERI_PAIRING_MODE /*0x400*/, 1, &mode);
 
 | 项 | 值 |
 |---|---|
-| 默认 | **1**（一台手机，排他） |
-| 可配范围 | 1..4，固件钳位。上界 4 有依据：`GATT_MAX_NUM_CONN = 4`（[wchble.h:647](file:///Users/txa/project/Openterface_KM/LIB/wchble.h#L647)），CCCCD 数组也开的 4 项 |
+| 默认 | **4**（2026-12 由 2 抬到 4；1 槽会让第一台设备占满即 `NO_PAIRING`，见下方说明） |
+| 可配范围 | 1..8，固件钳位。上界 8 的依据是 ROM 的 bond 存储而不是连接数：WCH 头文件写明 `BLE_SNV_NUM`「等于可存储的配对数量」（[config.h:51](file:///Users/txa/project/Openterface_KM/HAL/include/config.h#L51)），本工程开 8 个扇区（每扇区 256 B 快页）。`peripheral.c` 里有 `#if BLE_PAIR_MAX_BONDS > BLE_SNV_NUM` 的编译期护栏，抬高上限必须先抬 `BLE_SNV_NUM` 并前移 `BLE_SNV_ADDR` |
 | 存储 | Flash 记录（§9），断电保持 |
 
-ROM 栈自身的 bond 容量上限未公开（P2）。默认 1 意味着**这个未知量不再阻塞发版**——协议栈不可能支持少于 1 个 bond。只有用户主动调到 4 时才需要那组多手机实测。
+ROM 栈的 bond 容量上限此前标注为未公开（P2），现已在 WCH 头文件里找到明确说明：容量 = `BLE_SNV_NUM` 个扇区，一扇区一个 bond。本工程把它从 3 抬到 8，应用层上限随之从 4 抬到 8；两侧由编译期护栏绑定，不会再出现「声明 4 槽、ROM 只存 3 条」的错配。多手机实测仍建议在调到 8 之后补一次。
 
 ### 5.3 上限的精确语义：只门控新配对，不驱逐存量
 
@@ -177,20 +177,22 @@ M2 合入后用户反馈鼠标出现 1–2 s 延迟。根因不在报文通路�
 | 子命令 | 语义 | 载荷/应答 | 链路要求 |
 |---|---|---|---|
 | `0x01` | 原"开配对窗口"——**废弃** | 返回 `STATUS_ERR_PARAM` | — 本模型没有配对窗口概念 |
-| `0x02` | 擦除全部 bond + 清 PIN override + 上限回 1（= 出厂重置安全参数） | 应答 `[status]` | USB **或**加密 BLE（§6.1 交接路径） |
+| `0x02` | 擦除全部 bond + 清 PIN override + 上限回默认 4 + 可见性回 0（= 出厂重置安全参数） | 应答 `[status]` | USB **或**加密 BLE（§6.1 交接路径） |
 | `0x03` | bond 状态 | 应答 `[status, count, max_bonds]`，count 读 `GAPBOND_BOND_COUNT`，max 读 RAM 缓存 | USB 或加密 BLE |
 | `0x04` | **新**：设置 PIN override | 6 字节 ASCII 数字，校验 0..999999 | USB 或加密 BLE，**不回显 PIN** |
-| `0x05` | **新**：设置绑定上限 | 1 字节，钳位 1..4 | **仅 USB**（原则 4） |
+| `0x05` | **新**：设置绑定上限 | 1 字节，钳位 1..8 | **仅 USB**（原则 4） |
 | `0x06` | **新**：读绑定上限 | 应答 `[status, max_bonds]` | USB 或加密 BLE |
 | `0x07` | **新**（2026-11-12）：读有效 PIN | 应答 `[status]` + 6 字节 ASCII（override 或 `666666`） | USB 或加密 BLE；旧固件返回 `E2` |
+| `0x08` | **新**（2026-11-26）：设置配对后可见性 | 1 字节：0=始终可见（默认），1=仅已绑定可连 | **仅 USB**（改变准入模型）；越界返回 `E2` |
+| `0x09` | **新**（2026-11-26）：读配对后可见性 | 应答 `[status, visibility]` | USB 或加密 BLE |
 
-注意与 BLE-Eth ECM IP 命令的字节复用消歧规则：`0x22 [0x03]` 保留给 CH9329 bond 查询，`0x22 [0x04]+9/13/21B` 等形状走 BLE-Eth（[peripheral.c:201-234](file:///Users/txa/project/Openterface_KM/APP/peripheral.c#L201-L234)）。新增 0x04/0x05/0x06 单字节子命令必须复核不与 `Peripheral_IsBleEthEcmIpFrame` 的形状判据冲突——0x04 已被 ECM "reset to defaults" 占用，故 PIN 子命令的判据必须靠长度区分（PIN 是 6 字节 ASCII，非 9/13/21）。这是实现时的具体坑，测试矩阵 T11 覆盖。
+注意与 BLE-Eth ECM IP 命令的字节复用消歧规则：`0x22 [0x03]` 保留给 CH9329 bond 查询，`0x22 [0x04]+9/13/21B` 等形状走 BLE-Eth（[peripheral.c:201-234](file:///Users/txa/project/Openterface_KM/APP/peripheral.c#L201-L234)）。新增 0x04/0x05/0x06 单字节子命令必须复核不与 `Peripheral_IsBleEthEcmIpFrame` 的形状判据冲突——0x04 已被 ECM "reset to defaults" 占用，故 PIN 子命令的判据必须靠长度区分（PIN 是 6 字节 ASCII，非 9/13/21）。`0x08/0x09` 是 2 字节载荷（subcmd + 1 字节值/无值），`buf[4]==2` 不匹配 ECM 的 `buf[4]==1` 或 9/13/21 判据，无需额外处理。测试矩阵 T11 覆盖。
 
 ## 9. Flash 记录
 
 页已用到 `0x0806B000..0x0806F000`（[ble_name_config.c:16-19](file:///Users/txa/project/Openterface_KM/APP/ble_name_config.c#L16-L19)、[ecm_ip_config.h:17-26](file:///Users/txa/project/Openterface_KM/APP/include/ecm_ip_config.h#L17-L26)）。**下一张空闲页 `0x0806A000`** 放本记录。
 
-PIN override 与 max_bonds 合并成一条记录，不要开两页：
+PIN override、max_bonds 与可见性合并成一条记录，不要开两页：
 
 ```c
 #define BLE_PAIR_MAGIC     0x50454C42u  /* "BLEP" */
@@ -199,16 +201,16 @@ PIN override 与 max_bonds 合并成一条记录，不要开两页：
 typedef struct {
     uint32_t magic;
     uint8_t  version;
-    uint8_t  max_bonds;          /* 1..4，默认 1 */
+    uint8_t  max_bonds;          /* 1..8，默认 4 */
     uint8_t  has_pin_override;
-    uint8_t  rsvd;
+    uint8_t  visibility;         /* 原 padding：0=始终可见，1=仅已绑定可连 */
     uint32_t pin_override;       /* 0..999999 */
-    uint16_t seq;                /* 写序号，防旧记录胜出 */
+    uint32_t sequence;           /* 写序号，防旧记录胜出 */
     uint32_t crc;                /* FNV-1a，同 ble_name_config 模式 */
-} BLE_PairConfig_t;
+} __attribute__((packed)) BLE_PairConfig_Record_t;
 ```
 
-新增 `APP/ble_pair_config.c` + `APP/include/ble_pair_config.h`，接口对齐 `usb_mode_config` 风格：`BLE_PairConfig_Init/Get/SetMax/GetEffectivePin/SetPinOverride/ClearPinOverride`。无效/损坏记录 → 落默认值 `{max=1, no override}` 并在下次写时自愈。整页重写即可，该页写频极低（改 PIN/上限是人工操作），不需要磨损均衡。
+2026-11-26 起 `visibility` 占用原来的 `padding` 字节：字段位置、magic、version、CRC 覆盖范围均不变，旧固件读新记录会忽略该字节、仍按默认值工作，因此无需版本迁移或新 Flash 页。新增 `APP/ble_pair_config.c` + `APP/include/ble_pair_config.h`，接口对齐 `usb_mode_config` 风格：`BLE_PairConfig_Init/GetMaxBonds/GetEffectivePin/HasPinOverride/SetPin/SetMaxBonds/GetVisibility/SetVisibility/ResetAll`。无效/损坏记录 → 落默认值 `{max=1, no override, visibility=0}` 并在下次写时自愈。整页重写即可，该页写频极低（改 PIN/上限/可见性是人工操作），不需要磨损均衡。
 
 ## 10. LED 与广播
 
@@ -231,7 +233,7 @@ typedef struct {
 
 1. 按下 → 20 ms 消抖，开始计时；
 2. 持续按住 **5 s**（[button.c:81](file:///Users/txa/project/Openterface_KM/APP/button.c#L81)）→ 进入待确认，PC7 **100 ms 急闪**，提示松手；
-3. 松开 → 20 ms 消抖后执行 `Peripheral_FactoryResetSecurity()`（擦全部 bond → 清 PIN override → 上限回 1），再 `Peripheral_ScheduleSystemReset(500)` 重启（[button.c:99](file:///Users/txa/project/Openterface_KM/APP/button.c#L99)）；
+3. 松开 → 20 ms 消抖后执行 `Peripheral_FactoryResetSecurity()`（擦全部 bond → 清 PIN override → 上限回默认 4），再 `Peripheral_ScheduleSystemReset(500)` 重启（[button.c:99](file:///Users/txa/project/Openterface_KM/APP/button.c#L99)）；
 4. 未满 5 s 松开 → 静默取消，状态不变。
 
 **为什么是"松手后"才重启**：按住时 BOOT0 为高，此刻 `NVIC_SystemReset()` 会让芯片复位后直接进 ROM ISP，而不是跑固件。把重启放到松手之后（BOOT0 已回低）才安全。LED 急闪因此同时承担两个语义："请松手"和"松手即执行"。
@@ -286,7 +288,7 @@ USB `0x22 0x02`（[peripheral.c](file:///Users/txa/project/Openterface_KM/APP/pe
 | T4 | 配对后重启 | 已绑定手机免输入直接加密重连（验证 P1b；满员下调到 1 也要验） |
 | T5 | 占用中第二台配对 | **失败**（`NO_PAIRING` 生效） |
 | T6 | App 解绑 → 系统"忽略设备" → 新手机用 666666 配对 | 全程不需要 USB（§6.1 主路径成立） |
-| T7 | USB `0x22 0x02` | bond 清空、PIN override 清、上限回 1、666666 可配 |
+| T7 | USB `0x22 0x02` | bond 清空、PIN override 清、上限回默认 4、666666 可配 |
 | T8 | `0x22 0x05` 从 BLE 发 | 拒绝；从 USB 发成功 |
 | T9 | `0x22 0x05` 钳位 | 写 0 → 1；写 255 → 4；断电重启保持 |
 | T10 | 上限 4 配 3 台后调回 1 | 3 台存量重连仍成功，新配对被拒（§5.3） |
@@ -326,3 +328,35 @@ P1、P1b 不成立则 M1 的机制需重做，开工第 0 步就该在台上验�
 | iOS 系统层残留 bond 记录 | App 解绑引导必须包含"忽略此设备"步骤（T6） |
 | `0x22` 与 BLE-Eth 命令字节继续复用 | 新子命令一律用长度形状区分，T11 守门；长期看应给安全命令换独立命令字节 |
 | BLE 吞吐上限（MTU 60，约 36.5 kbit/s） | 与本方案无关，但 PIN 校验/命令往返都在同一条链路上，勿在其上再叠握手层 |
+| 白名单同步依赖 ROM 的 `GAPBOND_AUTO_SYNC_WL` 行为（§16） | 上线前台架 P5 必验；不成立时回退到配对时手动 `LL_AddWhiteListDevice` |
+
+## 16. 配对后可见性（2026-11-26 实施）
+
+默认 `visibility=0`，行为与 M1/M2 完全一致。用户经 USB `0x22 0x08 0x01` 打开后：
+
+- 未配对（bond=0）仍全名广播，首次配对体验不变；
+- 一旦有 bond，`Peripheral_ApplyAdvVisibility()` 停广播 → `GAPBOND_AUTO_SYNC_WL=TRUE`（同时 `GAPBOND_AUTO_SYNC_RL=TRUE`，让手机轮换的私有地址可被 IRK 解析）→ `GAPROLE_ADV_FILTER_POLICY=GAP_FILTER_POLICY_WHITE(0x03)` → 重建广播数据 → 开广播。非白名单设备的扫描请求不应答、连接请求被拒；
+- 设备名从 advData 移到 scanRspData（白名单手机仍可读到）。空槽时 advData 恢复全名；
+- 所有会重开广播的路径统一走 `Peripheral_RefreshAdvVisibility()`：开机、配对成功、断连、出厂重置、`0x19` 切信道、测试模式结束、改名。连接中改配置会置 pending，等断连再应用。
+
+实施文件：`APP/ble_pair_config.c/.h`（记录字段 + Get/Set）、`APP/peripheral.c`（策略与命令）。构建已通过（keymod-plus，FLASH 227828/440 KB，RAM 53168/64 KB）。
+
+顺带修复：`scanRspData[31]` 在 20 字节名字 + 连接区间字段下会写 32 字节溢出。名字上限保持 20，改为**放不下时省略可选的 TX power 结构**（`GAP_ADTYPE_POWER_LEVEL`），名字与连接区间都保留；名字 ≤19 时 TX power 仍在。
+
+新增验证项：
+
+| # | 用例 | 预期 |
+|---|---|---|
+| T23 | 默认 visibility=0，未配对/已配对 | 行为与改动前一致，手机 B 能扫到全名 |
+| T24 | USB `0x22 0x08 0x01` 后未配对 | 手机 B 仍能扫到全名，可配对 |
+| T25 | 手机 A 配对成功并断开 | A 自动重连成功；B 被动扫描只见无名字的 0xFFF0，主动扫描拿不到 scanRsp，连接被拒 |
+| T26 | 改名 / 切信道 / 测试模式结束后 | 隐藏策略仍生效，名字不回灌 advData |
+| T27 | BLE 链路下发 `0x08` | 返回 E2；`0x09` 在 USB 与加密 BLE 上均返回当前值 |
+| T28 | `0x22 0x02` 重置 | visibility 回 0，全名广播恢复，白名单清空 |
+| T29 | 20 字节名字 | scanRspData 不溢出，无 power level 项；19 字节名字仍有 power level |
+
+新增前提：
+
+| ID | 前提 | 若不成立 | 何时验 |
+|---|---|---|---|
+| P5 | ROM 的 `GAPBOND_AUTO_SYNC_WL=1` 确实把 bond 地址写入白名单，且掉电重连后仍在 | 退路：配对成功时从 `gapEstLinkReqEvent_t.devAddrType/devAddr` 手动 `LL_AddWhiteListDevice`，重置时 `LL_ClearWhiteList`；多槽/随机地址需额外验证 | 发版前台架，T25 |

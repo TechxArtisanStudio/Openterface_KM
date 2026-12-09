@@ -99,6 +99,15 @@ void Peripheral_SetBleCh9329Response(uint8_t mode);
 uint8_t Peripheral_GetBleCh9329Response(void);
 
 /*
+ * Authority gate for credential / identity / configuration commands.
+ * USB is always allowed. Over BLE the sender can only be the owner while
+ * exactly one bond exists; with two or more bonds a guest bond is present and
+ * the ROM offers no way to tell owner from guest link (no bond enumeration,
+ * no identity resolution, peer RPAs rotate), so fail closed.
+ */
+uint8_t Peripheral_AuthorityAllowed(void);
+
+/*
  * Handle BLE security commands (pairing, bonding, etc.)
  * Called from CH9329 command dispatcher for CMD_BLE_SECURITY (0x22)
  */

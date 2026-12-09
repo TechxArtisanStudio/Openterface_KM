@@ -170,6 +170,12 @@ sudo ipconfig set en20 DHCP
 ```
 
 - Each change writes flash. Avoid frequent changes in automated loops.
+- **Guest authority gate (2026-12-09):** address changes over BLE are refused
+  while the device is shared (an invite-paired guest is bonded). CH9329 `0x26`
+  answers `0xE7`; BLE-ETH `SET_ECM_IP` and `SET_DEFAULT` answer `0xEA`. Read
+  commands (`0x27`, `GET_ECM_IP`, `GET_DEFAULT`) still work. Use USB (always
+  allowed) or the 5-second BOOT reset to manage a shared device. See
+  [ble-guest-authority-gating-plan-2026-12-09.md](ble-guest-authority-gating-plan-2026-12-09.md).
 
 ### 2.6 Firmware-Side Parameters
 

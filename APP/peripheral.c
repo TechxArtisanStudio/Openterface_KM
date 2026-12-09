@@ -490,6 +490,33 @@ uint8_t Peripheral_GetBleCh9329Response(void)
 }
 
 /*********************************************************************
+ * @fn      Peripheral_AuthorityAllowed
+ *
+ * @brief   Gate for credential / identity / configuration commands over BLE.
+ *          USB is always trusted (plugging in is proof of possession and the
+ *          recovery path). Over BLE the sender can only be the owner while
+ *          exactly one bond exists: with two or more bonds at least one guest
+ *          bond is present, and the ROM exposes neither bond enumeration nor
+ *          identity resolution (peer RPAs also rotate), so the owner cannot be
+ *          told apart from a guest and the command is refused.
+ */
+uint8_t Peripheral_AuthorityAllowed(void)
+{
+    uint8_t bond_count = 0;
+
+    if (g_ble_ch9329_response == BLE_CH9329_RESP_USB)
+    {
+        return 1u;
+    }
+    if (g_ble_ch9329_response != BLE_CH9329_RESP_BLE)
+    {
+        return 0u;
+    }
+    (void)GAPBondMgr_GetParameter(GAPBOND_BOND_COUNT, &bond_count);
+    return (bond_count <= 1u) ? 1u : 0u;
+}
+
+/*********************************************************************
  * PROFILE CALLBACKS
  */
 
@@ -1847,7 +1874,11 @@ void ble_usb_ServiceEvt(uint16_t connection_handle, ble_usb_evt_t *p_evt)
                 (Peripheral_IsBleEthCommandByte(data[3]) ||
                  Peripheral_IsBleEthEcmIpFrame(data, len)))
             {
+                /* Tag the origin like the CH9329 branch does so authority
+                 * checks inside the BLE-Eth parser can see this came from BLE. */
+                Peripheral_SetBleCh9329Response(BLE_CH9329_RESP_BLE);
                 BLE_Eth_Parse(data, len);
+                Peripheral_SetBleCh9329Response(BLE_CH9329_RESP_USB);
                 tmos_set_event(Peripheral_TaskID, SBP_PROCESS_BLEETH_TX_EVT);
             }
             else if (has_frame_header && Peripheral_IsCh9329CommandByte(data[3]))
@@ -1865,8 +1896,11 @@ void ble_usb_ServiceEvt(uint16_t connection_handle, ble_usb_evt_t *p_evt)
             else
             {
                 /* Unrecognised frame — let both parsers see it for backward
-                 * compatibility with non-CH9329 legacy streams. */
+                 * compatibility with non-CH9329 legacy streams. Still BLE
+                 * origin: keep the authority gate aware of it. */
+                Peripheral_SetBleCh9329Response(BLE_CH9329_RESP_BLE);
                 BLE_Eth_Parse(data, len);
+                Peripheral_SetBleCh9329Response(BLE_CH9329_RESP_USB);
                 tmos_set_event(Peripheral_TaskID, SBP_PROCESS_BLEETH_TX_EVT);
 
                 if(Peripheral_IsCh9329ModeCommandFrame(data, len))
@@ -2100,6 +2134,11 @@ void Peripheral_SecurityCommand(uint8_t addr, uint8_t cmd_code, uint8_t *pdata, 
             return;
 
         case 0x02:  /* Erase all bonds + PIN override + slot limit + visibility */
+            if (!Peripheral_AuthorityAllowed()) {
+                status = STATUS_ERR_DENIED;
+                CH9329_SendResponse(addr, cmd_code, &status, 1, 0);
+                return;
+            }
             Peripheral_FactoryResetSecurity();
             response[0] = STATUS_SUCCESS;
             CH9329_SendResponse(addr, cmd_code, response, 1, 1);
@@ -2116,6 +2155,11 @@ void Peripheral_SecurityCommand(uint8_t addr, uint8_t cmd_code, uint8_t *pdata, 
             return;
 
         case 0x04:  /* Set PIN override: exactly six ASCII digits */
+            if (!Peripheral_AuthorityAllowed()) {
+                status = STATUS_ERR_DENIED;
+                CH9329_SendResponse(addr, cmd_code, &status, 1, 0);
+                return;
+            }
             if (data_len != 7) {
                 status = STATUS_ERR_PARAM;
                 CH9329_SendResponse(addr, cmd_code, &status, 1, 0);
@@ -2172,6 +2216,11 @@ void Peripheral_SecurityCommand(uint8_t addr, uint8_t cmd_code, uint8_t *pdata, 
             return;
 
         case 0x07:  /* Read the effective PIN as six ASCII digits */
+            if (!Peripheral_AuthorityAllowed()) {
+                status = STATUS_ERR_DENIED;
+                CH9329_SendResponse(addr, cmd_code, &status, 1, 0);
+                return;
+            }
             pin = BLE_PairConfig_GetEffectivePin();
             response[0] = STATUS_SUCCESS;
             for (i = 0; i < 6; i++) {
@@ -2210,9 +2259,14 @@ void Peripheral_SecurityCommand(uint8_t addr, uint8_t cmd_code, uint8_t *pdata, 
             return;
 
         case 0x0A:  /* Issue a one-time invite passkey */
-            /* BLE frames reach this handler only on an encrypted link; USB is
-             * the recovery path. RESP_NONE means there is no authorised origin. */
-            if (Peripheral_GetBleCh9329Response() == BLE_CH9329_RESP_NONE || data_len < 3) {
+            /* Authority command: a guest must not re-share the device. USB is
+             * the recovery path; over BLE this needs an unshared bond table. */
+            if (!Peripheral_AuthorityAllowed()) {
+                status = STATUS_ERR_DENIED;
+                CH9329_SendResponse(addr, cmd_code, &status, 1, 0);
+                return;
+            }
+            if (data_len < 3) {
                 status = STATUS_ERR_PARAM;
                 CH9329_SendResponse(addr, cmd_code, &status, 1, 0);
                 return;
@@ -2250,6 +2304,11 @@ void Peripheral_SecurityCommand(uint8_t addr, uint8_t cmd_code, uint8_t *pdata, 
             return;
 
         case 0x0B:  /* Cancel the outstanding invite / handover window */
+            if (!Peripheral_AuthorityAllowed()) {
+                status = STATUS_ERR_DENIED;
+                CH9329_SendResponse(addr, cmd_code, &status, 1, 0);
+                return;
+            }
             Peripheral_ClearInvite();
             Peripheral_CloseHandoverWindow();
             /* A pending link drop is revoked with the window. If the link is
@@ -2273,7 +2332,12 @@ void Peripheral_SecurityCommand(uint8_t addr, uint8_t cmd_code, uint8_t *pdata, 
 
         case 0x0D:  /* Open the handover window: drop the old link and let the
                      * invited phone (or a fixed-PIN user) connect. */
-            if (Peripheral_GetBleCh9329Response() == BLE_CH9329_RESP_NONE || data_len < 2) {
+            if (!Peripheral_AuthorityAllowed()) {
+                status = STATUS_ERR_DENIED;
+                CH9329_SendResponse(addr, cmd_code, &status, 1, 0);
+                return;
+            }
+            if (data_len < 2) {
                 status = STATUS_ERR_PARAM;
                 CH9329_SendResponse(addr, cmd_code, &status, 1, 0);
                 return;

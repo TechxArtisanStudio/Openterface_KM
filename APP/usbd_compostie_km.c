@@ -340,6 +340,15 @@ void CH9329_DispatchCommand(uint8_t addr, uint8_t cmd_code, uint8_t* pdata, uint
                 uint8_t status = STATUS_SUCCESS;
                 char name[21] = {0};
 
+#ifdef ENABLE_BLE
+                /* A shared device must not be renamed by the guest. */
+                if (!Peripheral_AuthorityAllowed()) {
+                    status = STATUS_ERR_DENIED;
+                    CH9329_SendResponse(addr, cmd_code, &status, 1, 0);
+                    break;
+                }
+#endif
+
                 /* Debug output removed - was causing latency in command path */
                 /* PRINT("CMD_BLE_SET_NAME reached! data_len=%d\n", data_len); */
 
@@ -397,6 +406,16 @@ void CH9329_DispatchCommand(uint8_t addr, uint8_t cmd_code, uint8_t* pdata, uint
         case CMD_SYSTEM_RESET:
             {
                 uint8_t status = STATUS_SUCCESS;
+
+#ifdef ENABLE_BLE
+                /* Payload 0x00 resets the BLE name, and a guest must not be
+                 * able to reboot or rename the shared device. */
+                if (!Peripheral_AuthorityAllowed()) {
+                    status = STATUS_ERR_DENIED;
+                    CH9329_SendResponse(addr, cmd_code, &status, 1, 0);
+                    break;
+                }
+#endif
 
 #ifdef ENABLE_BLE
                 // Check if payload contains 0x00 (reset to default name)
@@ -511,6 +530,15 @@ void CH9329_DispatchCommand(uint8_t addr, uint8_t cmd_code, uint8_t* pdata, uint
         // ECM IP configuration commands (0x26/0x27)
         case CMD_SET_ECM_IP_CONFIG:
         {
+#ifdef ENABLE_BLE
+            /* A shared device must not have its network reconfigured by the
+             * guest. USB always passes (recovery path). */
+            if (!Peripheral_AuthorityAllowed()) {
+                uint8_t denied = STATUS_ERR_DENIED;
+                CH9329_SendResponse(addr, cmd_code, &denied, 1, 0);
+                break;
+            }
+#endif
 #if USB_WORK_MODE_COMPILES_BRIDGE_ECM
             uint8_t status = STATUS_SUCCESS;
             bool send_response_now = true;
