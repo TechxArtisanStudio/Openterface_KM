@@ -1,17 +1,23 @@
 # Guest (Temporary Share) Authority Gating Plan
 
-> **Superseded (2026-12-09):** the §2/§3 gate `bondCount <= 1` is wrong as an
+> **Superseded (2026-12-09, updated 2026-12-10):** the §2/§3 gate `bondCount <= 1` is wrong as an
 > identity test — an owner with a Mac and an iPhone always has two bonds and is
-> then locked out with no BLE-side way back. Read
-> [ble-owner-authority-plan-v2-2026-12-09.md](ble-owner-authority-plan-v2-2026-12-09.md)
-> instead. This document is kept for the requirement list and the command
-> inventory, which the v2 design reuses unchanged.
+> then locked out with no BLE-side way back. The current model is revision 4
+> ("M2"): the verdict comes from **which credential the link paired with**, and
+> an invite-paired link is a RAM-only guest. Read
+> [ble-owner-authority-plan-m2-guest-isolation.md](ble-owner-authority-plan-m2-guest-isolation.md)
+> for the model and
+> [ble-guest-authority-closure-plan.md](ble-guest-authority-closure-plan.md) for
+> what is still open. This document is kept for the requirement list and the
+> command inventory, which every later revision reuses unchanged.
 
 - Date: 2026-12-09
-- Status: **Superseded by v2** — the §4.1 core scope shipped in the firmware
-  behind the old `bondCount <= 1` judgement; v2 replaces that judgement with a
-  per-link PIN unlock (`0x22 0x0E`) and keeps the command coverage. §6 bench
-  matrix still to be run; §8 optional items not done.
+- Status: **Superseded** — the §4.1 core scope shipped in the firmware, but the
+  judgement it shipped with has been replaced twice (`bondCount <= 1` → per-link
+  `0x22 0x0E` unlock → per-pairing credential). The command inventory is still
+  the reference: note that `0x30`, `0x33` and `0x19` are listed here but were
+  never actually gated — that is the P0 item in the closure plan. §6 bench
+  matrix partly run (see M2-1..M2-16); §8 optional items not done.
 - Related: [ble-pairing-and-sharing-mechanism.md](ble-pairing-and-sharing-mechanism.md),
   [ble-pairing-design.md](ble-pairing-design.md)
 - Suggested branch: `feature/ble-guest-authority-gating`

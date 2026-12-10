@@ -65,7 +65,7 @@ The response payload is usually a 1-byte status for write-like commands, or a st
 | `0xE4` | Checksum error |
 | `0xE5` | Parameter error |
 | `0xE6` | Frame / execution error |
-| `0xE7` | Command not permitted on this link (legacy gate, revision 1/2 only — current firmware accepts configuration commands from any completed pairing) |
+| `0xE7` | Command not permitted on this link — the link paired with a **one-time invite code** (M2 guest). Owner links and USB are never refused. See the permission model under `0x22` |
 | `0xE9` | Flash page erase failed (hardware fault) |
 | `0xEA` | Flash word program failed (hardware fault) |
 | `0xEB` | Flash write-back verification failed (data mismatch) |
@@ -190,7 +190,8 @@ This is an Openterface-specific extension for the DS18B20 temperature sensor pat
 
 ### `0x22` BLE Security
 
-Openterface extension managing BLE pairing and bonds (see `docs/ble-security.md`).
+Openterface extension managing BLE pairing and bonds (see
+`docs/ble-pairing-and-sharing-mechanism.md`).
 The payload is a single sub-command byte; responses follow the standard
 `cmd | 0x80` (success) / `cmd | 0xC0` (error) encoding.
 
@@ -205,7 +206,7 @@ The payload is a single sub-command byte; responses follow the standard
 | `0x07` | Read effective PIN | USB, or an owner BLE link (paired with the long-term code — M2) | status + six ASCII digits |
 | `0x08` | Set post-pairing visibility: `0x00` always visible (default), `0x01` bonded devices only | USB only | status |
 | `0x09` | Read post-pairing visibility | USB, BLE | status, visibility (u8) |
-| `0x0A` | Issue one-time invite passkey AND open the handover window | USB, or an owner BLE link (paired with the long-term code — M2) | TTL, 2 bytes little-endian, clamped 30..600 s | status, 6 ASCII digits, TTL echo (u16 LE). **Side effect (M2):** issuing a code turns off `GAPBOND_BOND_AUTO`, so the bond produced by this code lives in RAM and never reaches SNV — it ends with the power rail. It stays off for the rest of the power cycle once a guest actually pairs. On a live link the handover window opens automatically with the default 30 s duration: the current link is dropped ~400 ms after the response leaves and the device advertises openly and connectably (a peripheral advertising while connected can only be non-connectable, so phones can never join through it). On an idle device the invite alone forces open advertising. The code is consumed by the first successful pairing that uses it |
+| `0x0A` | Issue one-time invite passkey AND open the handover window | USB, or an owner BLE link (paired with the long-term code — M2) | TTL, 2 bytes little-endian, clamped 30..600 s | status, 6 ASCII digits, TTL echo (u16 LE). **Side effect (M2, corrected 2026-12-10):** the invite no longer changes pairing state when it is *issued*. `Peripheral_PasscodeCB` decides persistence from the credential it is about to hand out, so `GAPBOND_BOND_AUTO` is turned off only for the single pairing that redeems this code — that bond lives in RAM and never reaches SNV, and it ends with the power rail. The owner's own bond and the owner's next pairing are unaffected. (Before the fix the flag stayed off until a reboot, which silently denied the owner its own bond — see `docs/ble-owner-authority-plan-m2-guest-isolation.md` §2.1.) On a live link the handover window opens automatically with the default 30 s duration: the current link is dropped ~400 ms after the response leaves and the device advertises openly and connectably (a peripheral advertising while connected can only be non-connectable, so phones can never join through it). On an idle device the invite alone forces open advertising. The code is consumed by the first successful pairing that uses it |
 | `0x0B` | Cancel the outstanding invite / handover window | USB, or an owner BLE link (paired with the long-term code — M2) | status. Also closes an open handover window and revokes a scheduled old-link drop; the normal visibility policy resumes |
 | `0x0C` | Invite status | USB, BLE | status, invite active (u8), remaining seconds (u16 LE), handover window open (u8) |
 | `0x0D` | Open the handover window ("start adding a device") — request payload: window seconds (u8, clamped 10..60) | USB, or an owner BLE link (paired with the long-term code — M2) | status, effective window seconds (u8). With a link up, the current link is dropped ~400 ms after the response leaves and the device advertises openly and connectably for the window duration; an idle device starts advertising immediately. While the window is open the previous owner's reconnect is refused; when it lapses the normal visibility policy resumes and the owner simply reconnects. Bonds are never erased |
@@ -224,11 +225,12 @@ The verdict is recorded once, at the moment a bond is actually created
 of that link. It is a property of the link, not a proof repeated per connection.
 Note that the ROM reports `PAIRING_STATE_BONDED` for an already-bonded peer
 reconnecting as well, so the guest test keys off `PAIRING_STATE_STARTED`; a
-reconnect never runs SMP and therefore never turns the owner into a guest. The
-guest's bond is
-also never written to SNV (`GAPBOND_BOND_AUTO = 0` from the moment the invite is
-issued), so it disappears with the power rail: unplugging the unit ends the
-share. USB is always full authority — it is the recovery path.
+reconnect never runs SMP and therefore never turns the owner into a guest.
+Persistence is decided at the same moment, from the same credential
+(`Peripheral_SetBondPersistence()` called from `Peripheral_PasscodeCB`): an
+invite-paired bond is RAM-only and never written to SNV, an owner bond always is,
+and one guest session therefore cannot cost the owner its bond. USB is always
+full authority — it is the recovery path.
 
 Three earlier revisions are retired and must not be reimplemented:
 
@@ -243,10 +245,12 @@ Three earlier revisions are retired and must not be reimplemented:
   a guest from the owner at all.
 
 Known limit of revision 4: a guest that disconnects and reconnects **before**
-the power cycle comes back as an indistinguishable link and has full authority
-again. The WCH ROM exposes neither bond enumeration nor `bond → connection`
-mapping, so the verdict cannot be reattached after the handle is released.
-Details and the alternatives considered are in
+the power cycle comes back as an encrypted link that is hard to tell apart. The
+link is matched against `g_guest_addr` (the address the guest paired from) on
+reconnect, but that is best-effort, not a guarantee — peer RPAs rotate and the
+WCH ROM exposes neither bond enumeration nor `bond → connection` mapping.
+Assume a same-power-cycle reconnect is **not reliably gated**; the real boundary
+is the power cycle. Details and the alternatives considered are in
 `docs/ble-owner-authority-plan-m2-guest-isolation.md` §5. Control traffic (HID,
 BLE-ETH tunnel) is unaffected in every revision.
 

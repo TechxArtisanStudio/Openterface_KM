@@ -1,33 +1,55 @@
 #!/usr/bin/env python3
 """
-Bench test for the owner-authority gate (2026-12-09, revision 2).
+Bench test for the owner-authority gate (2026-12-10, revision 4 = "M2").
 
-Revision 1 asked "does the device have exactly one bond?" to decide whether a
-BLE sender was the owner. That locked the owner out as soon as a second phone
-was paired. Revision 2 asks "did this connection prove the pairing code?"
-(`0x22 0x0E`) instead. This script drives the scenarios from
-docs/ble-owner-authority-plan-v2-2026-12-09.md §7.
+Current model (revision 4): authority follows **which credential this link
+paired with**. Pairing with the long-term code (default `666666`) is the
+credential — full management rights, no unlock step. Pairing with a one-time
+invite code (`0x22 0x0A`) makes the link a guest: HID and the BLE-ETH tunnel
+work, management commands answer `0xE7`, and the guest's bond is RAM-only so it
+dies with the power rail.
+
+Retired models, kept only so the flags below make sense:
+- revision 1 asked "does the device have exactly one bond?" (a second phone
+  locked the owner out);
+- revision 2 asked "did this connection prove the code via `0x22 0x0E`?", which
+  turned "already paired" into "not trusted";
+- revision 3 ("M1") gave every bonded link full authority, leaving the guest gap
+  open.
+
+So `--unlock` is a *compatibility probe*, not a prerequisite: on an owner link
+it succeeds and changes nothing, and on a guest link it succeeds and still
+changes nothing (`0xE7` keeps coming back), because the verdict is latched at
+pairing time. The assertions that matter now are: an owner link is never
+refused, a guest link is always refused, and a rename split across two GATT
+writes inherits its origin link instead of being mistaken for USB.
 
 Usage:
     # basic probe: bond count + whether this link already has authority
     python3 tests/test_guest_authority_gate.py --name KeyMod
 
-    # shared device: expect 0xE7, then unlock and retry
+    # compatibility check: 0x0E succeeds but must not change anything
     python3 tests/test_guest_authority_gate.py --name KeyMod --unlock
 
-    # brute-force guard: burn the budget with wrong codes first
+    # brute-force guard: burn the 0x0E budget with wrong codes first
     python3 tests/test_guest_authority_gate.py --name KeyMod --wrong-unlock 5 --unlock
 
     # unattributable-frame check (G6): rename split over two GATT writes
     python3 tests/test_guest_authority_gate.py --name KeyMod --split-rename
 
     # full run including the destructive rename at the end
-    python3 tests/test_guest_authority_gate.py --name KeyMod --unlock --rename
+    python3 tests/test_guest_authority_gate.py --name KeyMod --rename
 
 The phone must already be bonded before running: bleak does not perform SMP
 pairing, so pair from the system Bluetooth settings first (or have the owner
-phone do it). The script never pairs, never erases bonds, and the only
-persistent change it can make is the rename, which is opt-in.
+phone do it) — and pair with the credential whose behaviour you want to observe.
+The script never pairs, never erases bonds, and the only persistent change it
+can make is the rename, which is opt-in.
+
+macOS note: bleak scanning currently aborts with SIGABRT(134) unless the python
+binary holds Bluetooth permission (System Settings → Privacy & Security →
+Bluetooth). The USB-side matrix in docs/ble-guest-authority-closure-plan.md §8
+does not have that problem and can be run first.
 """
 
 import argparse

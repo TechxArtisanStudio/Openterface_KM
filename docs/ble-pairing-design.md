@@ -4,7 +4,9 @@
 - Baseline: `main` @ `1ee6c00`
 - Applies to: `ENABLE_BLE` boards such as KeyMod (`BOARD_VERSION=3`); the current KVM-GO release has no Bluetooth
 - Status: **M1 + M2 + long-press button implemented** (see §12); M3 is app-side work only; P1/P1b/P3 in §14 still need bench verification
-- Decision history: 2026-11-03 settled the PIN model and the "no pairing window" principle; 2026-11-09 the limit went from 4 to **1** (user: "one phone is safer"), and the same day it was decided the limit becomes **a configurable item stored in flash**, which turns single-binding from a hard constraint into the default setting; 2026-11-10 the initial PIN was fixed at **666666 across all devices** (user request) and implementation started
+- Decision history: 2026-11-03 settled the PIN model and the "no pairing window" principle; 2026-11-09 the limit went from 4 to **1** (user: "one phone is safer"), and the same day it was decided the limit becomes **a configurable item stored in flash**, which turns single-binding from a hard constraint into the default setting; 2026-11-10 the initial PIN was fixed at **666666 across all devices** (user request) and implementation started; 2026-12 the default went back to **8** (user: "the default bond count should be the maximum, unlimited — only distinguish temporary from permanent"); 2026-12-10 fixed two owner lock-outs in M2, and `GAPBOND_BOND_AUTO` changed from "one switch until reboot" to "decided per pairing", see §5.1
+
+> **This document records the design process, not the current behaviour.** The single-binding arguments in §5.4, §6 and §10 are the 2026-11 trade-off, superseded by "8 slots by default + separate temporary/permanent codes"; for current authority and sharing semantics see `ble-pairing-and-sharing-mechanism.md` and `ble-owner-authority-plan-m2-guest-isolation.md`.
 
 ---
 
@@ -61,7 +63,9 @@ Keeping the passcode callback NULL is a deliberate choice: with `DISPLAY_ONLY` +
 
 Add a runtime override (stored in flash, §9). Reset clears the override → 666666 works again. The new PIN is only delivered over USB or an encrypted BLE link, and the firmware never echoes it.
 
-## 5. Bond policy: single binding by default, configurable limit
+## 5. Bond policy: 8 slots by default, configurable limit
+
+> The 2026-11 design was "1 slot by default (single binding)". That setting is retired: single binding turns "switching phones" into an operation that has to be handed over explicitly, whereas what really needs defending against is "a passer-by connecting without a credential" — which the PIN plus the credential type at pairing time already solves, with no need to cut slots. The default is now 8, configurable 1..8.
 
 ### 5.1 The predicate
 
@@ -74,33 +78,49 @@ uint8_t mode = (cnt >= g_pair_cfg.max_bonds) ? GAPBOND_PAIRING_MODE_NO_PAIRING /
 GAPBondMgr_SetParameter(GAPBOND_PERI_PAIRING_MODE /*0x400*/, 1, &mode);
 ```
 
-Companion parameters: `GAPBOND_ERASE_AUTO(0x41E) = 0` **must be turned off explicitly** (default on = silently wipe old bonds, see §1); keep the default `GAPBOND_BOND_AUTO(0x418) = 1` so bonds survive power loss.
+Companion parameters: `GAPBOND_ERASE_AUTO(0x41E) = 0` **must be turned off explicitly** (default on = silently wipe old bonds, see §1); `GAPBOND_BOND_AUTO(0x418)` is **not a constant — it is decided per pairing** (M2, corrected 2026-12-10):
+
+```c
+/* Peripheral_PasscodeCB(): the credential decides persistence, same source as the guest verdict */
+if (Peripheral_InviteActive()) {
+    Peripheral_SetBondPersistence(0);   /* one-time share code -> RAM-only, gone on power loss */
+    passcode = g_inviteToken;
+} else {
+    Peripheral_SetBondPersistence(1);   /* permanent pairing code -> written to SNV */
+    passcode = BLE_PairConfig_GetEffectivePin();
+}
+```
+
+`GAPBOND_BOND_AUTO` is a **table-wide switch** — there is no "applies to one bond only" form — so it must be set immediately before `GAPBOND_PasscodeRsp()`; what that SMP exchange writes is what it governs. **Never turn it off inside `0x22 0x0A` and rely on a reboot to restore it**: that was the first M2 implementation, and it turned the owner's own bond RAM-only within the same power cycle, showing up as "after using a temporary code, renaming with 666666 is rejected"; root cause and fix in `ble-owner-authority-plan-m2-guest-isolation.md` §2.1 / §4.3. The default state in the current implementation is always "persistable", with only the pairing currently being redeemed as the exception.
 
 ### 5.2 The limit is configurable
 
 | Item | Value |
 |---|---|
-| Default | **1** (one phone, exclusive) |
-| Configurable range | 1..4, clamped by the firmware. The upper bound of 4 is justified: `GATT_MAX_NUM_CONN = 4` ([wchble.h:647](file:///Users/txa/project/Openterface_KM/LIB/wchble.h#L647)), and the CCCD array is sized 4 as well |
+| Default | **8** (was 4; briefly 1 in 2026-11; raised to 8 in 2026-12 at the user's request, i.e. full capacity. One slot means the first device fills it and the next pairing sees `NO_PAIRING`, see below) |
+| Configurable range | 1..8, clamped by the firmware. The upper bound of 8 follows from the ROM's bond storage, not from the connection count: the WCH header states `BLE_SNV_NUM` "equals the number of bonds that can be stored" ([config.h:51](file:///Users/txa/project/Openterface_KM/HAL/include/config.h#L51)), and this project opens 8 sectors (each a 256 B fast page). `peripheral.c` carries a compile-time guard `#if BLE_PAIR_MAX_BONDS > BLE_SNV_NUM`; raising the limit requires raising `BLE_SNV_NUM` and moving `BLE_SNV_ADDR` forward |
 | Storage | flash record (§9), retained across power loss |
+| Relation to the temporary code | The limit exists **only** to backstop the ROM's SNV sectors; it is no longer used to "tell the owner from a guest". A bond created by a one-time share code is RAM-only (§5.1) — it occupies neither an SNV sector nor a slot, and `0x22 0x0A` bypasses the slot limit while an invite is active (`pairMode` stays `WAIT_FOR_REQ`) |
 
-The ROM stack's own bond capacity is not published (P2). A default of 1 means **that unknown no longer blocks release** — the stack cannot possibly support fewer than one bond. Only when a user deliberately raises it to 4 does that multi-phone test matrix become necessary.
+The ROM stack's bond capacity was previously marked unpublished (P2); it is now stated explicitly in the WCH header: capacity = `BLE_SNV_NUM` sectors, one bond per sector. This project raised it from 3 to 8, and the application default moved to 8 with it; the compile-time guard binds the two sides, so the "declare 4 slots, ROM stores only 3" mismatch cannot recur. A multi-phone measurement is still recommended after moving to 8.
 
 ### 5.3 Exact semantics of the limit: gate new pairings only, never evict existing ones
 
-Lowering the limit **performs no cleanup at all**. Limit lowered from 4 to 1 with 3 devices already bound: those 3 reconnect by starting encryption directly with their stored LTK, which does not go through the pairing path and is unaffected by `NO_PAIRING` (premise P1b needs measurement); only new pairings are refused.
+Lowering the limit **performs no cleanup at all**. Limit lowered from 8 to 1 with 3 devices already bound: those 3 reconnect by starting encryption directly with their stored LTK, which does not go through the pairing path and is unaffected by `NO_PAIRING` (premise P1b needs measurement); only new pairings are refused.
 
 If the user wants "the limit is the current access list", they go through an explicit `0x22 0x02` full erase and re-bind. **The firmware never performs implicit over-limit cleanup** — it is hard to troubleshoot and violates principle 3.
 
-### 5.4 Old problems that single binding removes
+### 5.4 Old problems the single-binding setting removed (historical)
+
+> The argument below is from the 2026-11 decision to default to 1 slot; it is kept to explain why single binding was dropped. The default is now 8 slots, so these items describe the behaviour when a user deliberately sets the limit to 1.
 
 - The whole idea of "add phones 2-4 without a gesture" disappears.
 - The "all 4 lose their bonds while full → new phone locked out" edge case disappears: the slot is either empty or occupied, a two-state machine.
 - The regret of per-device revocation disappears: there is one slot, and `GAPBOND_ERASE_ALLBONDS` is revocation. `ERASE_SINGLEBOND(0x417)` is unnecessary (it could never enumerate anyway; the public API gives a count, not a list).
 
-## 6. The cost of single binding: handover is explicit, and there is an eviction window
+## 6. Switching phones when the slots are full (historically "the cost of single binding")
 
-This is the only trade-off that needs a decision here, so state it clearly.
+> With 8 slots by default, the scenario in this section only arises when the slots really are full (8 devices); switching phones day to day is just pairing, no handover needed. It is kept because "erase → forget this device → re-pair" is still the right sequence for the scarce case.
 
 ### 6.1 Switching phones (main path, no USB needed)
 

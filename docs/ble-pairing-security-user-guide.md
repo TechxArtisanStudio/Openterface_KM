@@ -211,13 +211,22 @@ keyboard and mouse, use the network tunnel, and read status, but it cannot renam
 the device, change the pairing code, change the network settings, issue another
 sharing code, or reboot it — those commands are refused with `0xE7`. The verdict
 is decided once, when the phone pairs, and the guest's pairing record is kept in
-RAM only: unplug the device and that phone can no longer connect. See
+RAM only: unplug the device and that phone can no longer connect. Issuing a
+sharing code does **not** affect your own pairing — your phone stays paired
+normally, and your next pairing is written to flash as usual. See
 `ble-owner-authority-plan-m2-guest-isolation.md` for the full model.
 
+When the guest's link ends, the app deletes the device from its own list rather
+than trying to reconnect to a pairing that no longer exists. The device stays
+discoverable, so the next thing the guest does is pair again — with a new code
+from you. That is the intended flow: lending is one session, not one device.
+
 One limit is worth knowing: a guest that disconnects and reconnects **without a
-power cycle** comes back as an ordinary link and regains full authority. Unplug
-and replug the device after lending it if that matters. The 5-second BOOT reset
-(section 6) still erases every pairing if a device is ever lent out by mistake.
+power cycle** can come back as an ordinary link and regain full authority. The
+firmware tries to match the reconnecting address against the address the guest
+paired from, but that is best-effort and must not be relied on. Unplug and replug
+the device after lending it if that matters. The 5-second BOOT reset (section 6)
+still erases every pairing if a device is ever lent out by mistake.
 
 ## 6. Factory reset
 

@@ -1,6 +1,7 @@
 # M2 — 临时码：一次会话 + 无管理权
 
-状态：**已实现**（2026-12-09，固件 revision 4）。四目标编译通过，0 警告。
+状态：**已实现**（2026-12-09，固件 revision 4；2026-12-10 修正两处机主锁死，见 §2.1 与 §4.3）。
+四目标编译通过，0 警告。
 
 M1（revision 3）把「配对即凭证」做到了位，但留下一个缺口：**用一次性邀请码配对进来的手机与机主同权，
 而且断电之后还在**。本文记录 M2 的语义、实现与已知边界。
@@ -24,10 +25,23 @@ M1（revision 3）把「配对即凭证」做到了位，但留下一个缺口�
 
 `GAPBOND_BOND_AUTO`（`0x418`，Write Only）控制 bond 是否自动落盘。默认 `TRUE`。
 
+这个开关是**整表级**的，不是"对某一条 bond 生效"，所以唯一要紧的问题是什么时候关。
+当前实现让**每次配对开始前**自己决定（`Peripheral_PasscodeCB`）：
+
+```c
+if (Peripheral_InviteActive()) {
+    Peripheral_SetBondPersistence(0);   /* 访客：bond 只进 RAM */
+    passcode = g_inviteToken;
+} else {
+    Peripheral_SetBondPersistence(1);   /* 机主：bond 必须进 SNV */
+    passcode = BLE_PairConfig_GetEffectivePin();
+}
 ```
-0x22 0x0A 签发邀请码  →  GAPBOND_BOND_AUTO = FALSE
-访客配对完成          →  不再恢复（保持到重启）
-```
+
+`0x22 0x0A` **不再**碰这个开关（初版会关，那正是 §2.1 的病灶）。整个固件只有
+`Peripheral_SetBondPersistence()` 一个写点，调用方两处：`Peripheral_PasscodeCB`（每次配对
+按凭证决定）和 `Peripheral_ClearInvite()`（`g_guest_bond_seen == 0` 时恢复默认的可持久化——
+已经躺在 RAM 里的访客记录不该被顺手刷进 SNV）。
 
 效果：
 
@@ -35,19 +49,27 @@ M1（revision 3）把「配对即凭证」做到了位，但留下一个缺口�
 |---|---|
 | 访客断开后重连（未断电） | 用 RAM 里的 LTK 正常连上，KVM 可用 |
 | 拔插 dongle / 掉电 | RAM 表清零，SNV 里从来没写过 → 连不上 |
-| 机主的 bond | 早已在 Flash，不受影响 |
-| Flash 写入 | 零 |
+| 机主的 bond | 一定进 SNV，分享与否都不影响 |
+| Flash 写入 | 访客会话零写入 |
 
-两个细节决定这个机制是否可靠：
+### 2.1 为什么不是"一关到底到重启"（2026-12-10 修正）
 
-1. **在签发时布防，不是配对时**。两者相隔几秒，落在这中间的 bond 也不该持久化。
-2. **一旦真的有访客 bond 进了 RAM，就锁存到重启**。`Peripheral_ClearInvite()` 里恢复
-   `BOND_AUTO` 的条件是 `g_guest_bond_seen == 0`：邀请码过期或 `0x0B` 取消时没有访客，
-   立即恢复不影响任何人；但一旦 `g_guest_bond_seen` 置位，恢复就可能让后续的 bond 更新
-   把整张 RAM 表刷进 SNV——访客会跟着活过断电，整个设计就白做了。
+初版把 `BOND_AUTO` 一直关到重启，理由是：一旦有访客 bond 进了 RAM，后续任何 bond 更新
+都可能把整张表刷进 SNV，访客会跟着活过断电。
 
-代价：签发过邀请码、且访客真的连过之后，本次上电周期内机主再配新设备不会持久化。
-属于可接受的退化（很少同时发生），且重启即恢复。
+这个防御本身是对的，代价却打在机主身上——**签发过邀请码、且访客真的连过之后，本次上电
+周期内机主再配任何设备都不会持久化**。真机（KeyMod-T）的完整链：
+
+1. 访客用过临时码 → 本轮 `BOND_AUTO` 锁在 `FALSE`
+2. 机主用 `666666` 重新配对 → 配对成功，但 bond 只进 RAM
+3. 机主改名 → `0x23` 成功，设备按设计重启
+4. 重启后 bond 没了，手机还留着旧 LTK → 加密失败 → iOS 报配对错误
+5. 用户看到的只有「改名之后就连不上了」，没有任何入口能自己恢复
+
+所以持久化改成**按单次配对决定**，窗口从"整个上电周期"缩到"一次 SMP 交换"。
+
+残留风险（**未实测**）：如果 ROM 在写机主记录时把整张 RAM 表一起 flush，访客 bond 会
+跟着进 SNV。台架判据见 §6 M2-16。
 
 ## 3. 访客限权怎么实现
 
@@ -157,16 +179,57 @@ ROM 在**任一链路在线**时会把 `GAPBOND_ERASE_ALLBONDS` 挂起，等链�
 
 验证：修复后机主重连仍可读 PIN、改名、发码，邀请码在重连后保持有效（见 §6 M2-12/M2-13）。
 
+## 4.3 台架抓到的回归：机主用长期码重配后仍被判访客（2026-12-10）
+
+真机（KeyMod-T）：手机先用临时码当过访客，之后用 `666666` 重新配对，改名仍然返回
+`0xE7`。App 侧把 `0xE7` 当作访客证据，于是把设备标记成"分享已结束"、清掉自动重连目标，
+用户看到的是"改名之后连不上了"。
+
+根因：`Peripheral_LinkEstablished()` 每建立一条链路都按地址重放访客判定——
+
+```c
+if (g_guest_addr_valid && tmos_memcmp(g_guest_addr, event->devAddr, B_ADDR_LEN))
+    g_guest_link = event->connectionHandle;
+```
+
+而 `g_guest_addr_valid` 只在断电和恢复出厂时清零。于是"这个地址当过访客"被当成了本上电
+周期内的永久判决，**不检查这次配对用的是哪个码**。
+
+修法：一次真的跑过 SMP、且不是邀请码消耗掉的配对，就是设备能拿到的最强机主证据，直接
+退休地址标记：
+
+```c
+if (Peripheral_InviteActive() && Peripheral_IsNewBond(connectionHandle)) {
+    /* 访客：登记 handle / 地址，消耗邀请码 */
+} else if (g_pairing_link == connectionHandle) {
+    g_guest_addr_valid = 0;
+    tmos_memset(g_guest_addr, 0, B_ADDR_LEN);
+    if (g_guest_link == connectionHandle) g_guest_link = GAP_CONNHANDLE_INIT;
+}
+```
+
+判据必须是 `g_pairing_link`（收到过 `PAIRING_STATE_STARTED`），不能用 `BONDED`：访客用
+RAM bond 重连时 ROM 同样上报 `BONDED`，拿它当判据会把一张已作废的临时码提升成机主。
+
 ## 5. 已知边界（必须写进用户文档）
 
 1. **访客断开后重连，会重新变成「不可知」链路**。`g_guest_link` 随断开清零，而 RAM bond
    让访客能连回来——重连后的链路在协议层与机主无法区分，因此**拥有全权**。
    这是「不建立绑定 + 允许重连」这个组合的直接代价：ROM 不提供 bond 枚举，也不提供
-   `bond → 连接` 的映射，地址比对又依赖 iOS 的 RPA 是否被 controller 解析（未验证）。
-   若要求「重连后仍受限」，只能在「断电前不允许重连」和「做地址表 + 实测 RPA」之间二选一。
-2. 访客能看到设备名、能读 IP 与 bond 计数（只读）。
+   `bond → 连接` 的映射，地址比对又依赖对端是否上报稳定身份地址。
+
+   `g_guest_addr` 是尽力而为的兜底，**不能当作保证**：实测 macOS 重连后上报的地址与上次
+   不同，比对落空而不是误判（`Peripheral_IsOwnerAddr()` 判为不同设备）。这种情况下的
+   行为是"访客重连变机主"，不是"机主被误拒"——2026-12-10 之前它两个方向都会错。
+
+   若要求"重连后仍受限"，只能在"断电前不允许重连"和"换一套配对模型"之间二选一，
+   见 `ble-guest-authority-closure-plan.md`。
+2. 访客能看到设备名、能读 IP 与 bond 计数（只读），以及广播参数（`0x19` 只读）。
 3. 访客能用 HID 完全控制被控机——这就是分享的本意。
 4. 设备被访客物理带走时本方案不提供任何保护。
+5. `0x30`（USB 人格）、`0x33`（bootloader）、`0x19`（广播参数写入）目前**没有门控**，
+   访客仍可发送。M2 之前这不是问题（访客本来就有全权），M2 之后它成了边界上的缺口，
+   收口方案见 `ble-guest-authority-closure-plan.md` §2。
 
 ## 6. 台架验证
 
@@ -179,25 +242,32 @@ ROM 在**任一链路在线**时会把 `GAPBOND_ERASE_ALLBONDS` 挂起，等链�
 | M2-5 | 断开重连（未断电） | 连得上（RAM bond 有效） |
 | M2-6 | 拔插 dongle | **连不上**，需新临时码 |
 | M2-7 | 断电后机主重连 | 正常，全权 |
-| M2-8 | 签发邀请码但不使用，TTL 过期 | `BOND_AUTO` 已恢复；随后用长期码配对能持久化 |
+| M2-8 | 签发邀请码但不使用，TTL 过期 | 签发本身**不再改动** `BOND_AUTO`；随后用长期码配对正常持久化（§2.1） |
 | M2-9 | 访客用拆包方式把 `0x23` 挤进延迟路径 | 仍 `0xE7` |
 | M2-10 | `0x22 0x02`（有链路在线） | 先回 `0x00`，约 0.5 s 后断链，再重启；`0x22 0x03` 显示 `0 / 8` —— 见 §4.1 |
 | M2-11 | 5 s BOOT 长按（有链路在线） | 同 M2-10：先断链，再以空 bond 表重启 |
 | M2-12 | 发码后让窗口过期，**机主手机**重连 | 机主仍有全权（读 PIN / 改名 / 发码全通），邀请码**未被消耗**（`0x0C` 仍 `active=1`） |
 | M2-13 | 发码后机主重连，再由访客用该码配对 | 访客被正确判成 `0xE7`，机主链路不受影响 |
+| M2-14 | 手机先用临时码当访客，再用 `666666` 重新配对，然后改名 | `0x00`，设备名改变（§4.3）。**当前固件已修** |
+| M2-15 | 机主配对 → 改名（重启）→ 重连 | 重连成功，`0x22 0x03` 的 bond 数与改名前后一致（§2.1）。USB 已实测 2 → 2 |
+| M2-16 | 访客连上 → 机主在本周期内重新用长期码配对 → 断电 → 访客再连 | 访客**连不上**。若连得上，说明 ROM 写机主记录时 flush 了整张 RAM 表，§2.1 的按单次配对方案不成立 |
 
-M2-5 / M2-6 需要人工拔插，其余可用 `tests/test_guest_authority_gate.py` 覆盖。
+M2-5 / M2-6 / M2-15 / M2-16 需要人工拔插或手机，其余可用 `tests/test_guest_authority_gate.py` 覆盖。
+USB 侧的管理命令矩阵可用 `docs/ble-guest-authority-closure-plan.md` §8 的清单手工跑。
 
 ## 7. 改动清单
 
 | 文件 | 改动 |
 |---|---|
-| `APP/peripheral.c` | `g_guest_link` / `g_guest_ram_mode` / `g_guest_bond_seen` / `g_ring_link`；门禁改为默认拒绝 + 访客判定；`0x0A` 布防 `BOND_AUTO=0`；`PairStateCB` 登记访客；`LinkTerminated` 清访客；`ClearInvite` 条件恢复持久化；`FactoryResetSecurity` 复位全部新状态；`RefreshPairingMode` 让邀请码绕过槽位上限；新增 `Peripheral_GetRingLink()` |
+| `APP/peripheral.c` | `g_guest_link` / `g_guest_ram_mode` / `g_guest_bond_seen` / `g_ring_link`；门禁改为默认拒绝 + 访客判定；`0x0A` 记邀请凭证（**不再**改 `BOND_AUTO`，见 §2.1）；`PairStateCB` 登记访客；`LinkTerminated` 清访客；`FactoryResetSecurity` 复位全部新状态；`RefreshPairingMode` 让邀请码绕过槽位上限；新增 `Peripheral_GetRingLink()` |
 | `APP/include/peripheral.h` | 导出 `Peripheral_GetRingLink()`，更新门禁注释 |
 | `APP/usbd_compostie_km.c` | 环形缓冲出队改用真实链路，而不是 `PERIPHERAL_NO_LINK` |
 | `APP/include/ble_pair_config.h` | 默认槽位 4 → 8 |
 | `APP/peripheral.c`（§4.1） | `g_erase_bonds_pending` / `g_erase_retries`；`FactoryResetSecurity` 记账；`SBP_SYSTEM_RESET_EVT` 先断链、再擦 bond、最后重启 |
 | `APP/peripheral.c`（§4.2） | `g_pairing_link` / `g_invite_bond_base` / `Peripheral_IsNewBond()`；`PairStateCB` 改判据并只在真出现新绑定时消耗邀请码；`0x0A` 快照 bond 数 |
+| `APP/peripheral.c`（§2.1，2026-12-10） | 新增 `Peripheral_SetBondPersistence()`；`Peripheral_PasscodeCB` 按本次凭证决定 `BOND_AUTO`；`Peripheral_ClearInvite()` 走同一个 helper |
+| `APP/peripheral.c`（§4.3，2026-12-10） | `PairStateCB` 新增 `else if (g_pairing_link == handle)` 分支，退休 `g_guest_addr` / `g_guest_addr_valid` |
+| `KeyCmd/Managers/BLEManager.swift`（App） | 访客墓碑 `ble_no_auto_connect_uuids`；`PairingIssue.guestShareEnded`；`finalizeConnection` 清墓碑；访客断链不再设全局 `suppressAutoReconnect` |
 
 ## 8. 被否决的路径（决策记录，不要据此实现）
 
@@ -205,7 +275,7 @@ M2-5 / M2-6 需要人工拔插，其余可用 `tests/test_guest_authority_gate.p
 |---|---|
 | v1：`bond_count <= 1` 推断机主 | 第一次分享后判据永久失效，机主自己被锁死 |
 | v2：`0x22 0x0E` 每次连接解锁 | 把「已配对」当成「不可信」，改名/发码在共享态直接报错 |
-| 访客地址白名单 | 依赖 iOS RPA 是否被解析，WCH 无文档；实验失败则整个功能做不了 |
+| 访客地址白名单 | **已实现为兜底，但不可依赖**：实测 macOS 重连上报的地址会变，判据落空。见 §5.1 |
 | 物理按键开管理窗口 | 产品不接受按键操作 |
 | 设备令牌 + 挑战应答 | 需要新协议、App 同步发版、密钥存储路径，相对本需求过重 |
-| 临时码配对时关闭 bonding | 断开即无法重连，比用户要的语义更严；且 `PAIRING_STATE_BONDED` 不再触发，会连带破坏现有配对后处理 |
+| 临时码配对时关闭 bonding | **2026-12-10 重新评估**：当初的否决理由是"断开即无法重连，比用户要的语义更严"，但用户明确要的就是"一次会话、断链即失效"。若 CH32V208 在 `GAPBOND_PERI_BONDING_ENABLED=FALSE` 时确实不交换 LTK，这一步能一次性删掉 §2 的整机持久化开关、§4.3 的地址标记和 App 侧的墓碑。待实测，见 `ble-guest-authority-closure-plan.md` |

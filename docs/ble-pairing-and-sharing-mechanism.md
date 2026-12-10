@@ -244,12 +244,21 @@ control path (HID, BLE-ETH tunnel, ping/info, read-only queries) and is refused
 `SET_ECM_IP` / `SET_DEFAULT` frames. The verdict is recorded once, when the bond
 completes, and lives for that link only.
 
-The guest's bond is never written to SNV (`GAPBOND_BOND_AUTO = 0` from the
-moment the invite is issued), so unplugging the unit ends the share — the guest
-cannot reconnect after a power cycle and needs a new invite code. See
-`docs/ble-owner-authority-plan-m2-guest-isolation.md` for the full model and
-its known limit (a guest that reconnects before the power cycle is
-indistinguishable from an owner).
+The guest's bond is never written to SNV. `GAPBOND_BOND_AUTO` is decided per
+pairing, not per power cycle: `Peripheral_PasscodeCB` turns persistence off when
+an invite is live and back on when the peer is proving the long-term PIN, so a
+guest's record stays in RAM while an owner's always reaches Flash. Unplugging
+the unit ends the share — the guest cannot reconnect after a power cycle and
+needs a new invite code. See `docs/ble-owner-authority-plan-m2-guest-isolation.md`
+for the full model, §2.1 for why the switch is not latched until reboot, and its
+known limit (a guest that reconnects before the power cycle is indistinguishable
+from an owner).
+
+On the phone side the same verdict is mirrored: a link that ever answers `0xE7`
+gets tombstoned in `ble_no_auto_connect_uuids`, the app stops auto-connecting to
+it and drops its pairing history, and the device stays in the discovery list so
+the next attempt pairs from scratch. A completed pairing clears the tombstone
+again, so an owner who later hands that phone a permanent code is not locked out.
 
 Disambiguation: `0x22` is also used for BLE-Eth ECM IP commands, whose
 payloads are 1/9/13/21 bytes long. The sub-commands above use 1, 2 or 3
@@ -436,17 +445,25 @@ still got `0xE7` on every management command, and the app rendered that as
 "firmware does not support invite codes". Revision 3 ("M1") went the other way
 and gave every bonded link full authority, which left the guest gap open.
 
-**Guest lifetime.** The invite turns off `GAPBOND_BOND_AUTO`, so the bond it
-produces is kept in RAM and never reaches SNV: reconnecting works while the
-unit is powered, unplugging ends it. Flash is never written, so there is no
-wear and nothing to clean up later.
+**Guest lifetime.** The invite turns off `GAPBOND_BOND_AUTO` **for the single
+pairing that redeems it** — `Peripheral_PasscodeCB` sets persistence from the
+credential it is about to hand out, and `Peripheral_SetBondPersistence()` is the
+only place that touches the flag. The bond it produces is kept in RAM and never
+reaches SNV: reconnecting works while the unit is powered, unplugging ends it.
+Flash is never written, so there is no wear and nothing to clean up later. The
+owner's next pairing simply turns persistence back on, so one guest session no
+longer costs the owner its own bond (that was the 2026-12-10 regression, see
+`docs/ble-owner-authority-plan-m2-guest-isolation.md` §2.1).
 
 **Known limit.** A guest that disconnects and reconnects *before* the power
-cycle comes back as an ordinary encrypted link and has full authority again.
-Nothing in the ROM exposes `bond → connection`, and peer RPAs rotate, so the
-verdict cannot be reattached to a new handle. Closing that would require either
-forbidding reconnection or an address whitelist plus a hardware test of how the
-controller reports iOS RPAs. Both are recorded in
+cycle comes back as an ordinary encrypted link. `g_guest_addr` (the address the
+guest paired from) is consulted on reconnect as a best-effort re-attach, but it
+is not a guarantee: peer RPAs rotate, the ROM exposes no `bond → connection`
+mapping, and a guest that has never paired on this power cycle leaves nothing to
+match against. Treat a same-power-cycle reconnect as **not reliably gated** — it
+may still get full authority. The real boundary is the power cycle. Closing the
+gap properly would require either forbidding reconnection entirely or tracking
+resolvable private addresses through the controller; both are recorded in
 `docs/ble-owner-authority-plan-m2-guest-isolation.md` §5.
 
 **Still true from earlier revisions:** a frame whose origin link cannot be
@@ -500,15 +517,18 @@ flash, 7 = handover window closing (fast blink).
 | T18 | Factory reset | Bonds, PIN override, slots, visibility, invite and window all reset to defaults |
 | T19 | One bond (owner only), BLE `0x0A` | Succeeds — sharing flow unchanged |
 | T20 | **Owner** bonded link sends `0x22 0x04` / `0x23` without unlocking | Both succeed — pairing with the long-term code is the credential, there is no unlock step |
-| T21 | Owner bonded link sends `0x0A` while the PIN is still `666666` | Succeeds and returns a 6-digit code; the invite turns `GAPBOND_BOND_AUTO` off until it expires or is redeemed |
+| T21 | Owner bonded link sends `0x0A` while the PIN is still `666666` | Succeeds and returns a 6-digit code. Issuing the invite does **not** touch persistence — only the pairing that redeems it does, so the owner's existing bond and the owner's next pairing behave normally |
 | T22 | Unlock with `0x0E` on link A, then send `0x23` on link B | Both succeed on owner links; the unlock changes nothing. A guest link stays refused either way — `0x0E` cannot upgrade it |
 | T23 | Guest (invite-paired) sends `0x23` / `0x0A` | Refused with `0xE7` — the verdict is bound to the pairing | 
 | T24 | Five wrong `0x0E` codes, then a management command on an owner link | All succeed; `0x0E` is validation only, so its failure budget gates nothing | 
-| T25 | `0x23` split across two GATT writes | Refused — an unattributable frame is not treated as USB | 
+| T25 | `0x23` split across two GATT writes | Both parts inherit the link that queued them (`Peripheral_GetRingLink()`), so the frame is attributed: **owner succeeds, guest gets `0xE7`**. Only when that link has since dropped is the frame refused as unattributable — it is never mistaken for USB | 
 | T26 | `bondCount >= maxBonds`, then issue an invite | Pairing succeeds — an active invite bypasses the slot cap (`pairMode` stays `WAIT_FOR_REQ`), and the RAM-only guest bond does not consume a slot. Before M2 this returned a code nobody could redeem |
 | T27 | Guest bonded and sends `0x23`; owner's own phone sends `0x23` | Guest gets `0xE7`; the owner succeeds without any unlock — the two links are judged independently |
 | T28 | Two bonds, a phone connected, `0x22 0x02` | Answer `0x00`, disconnect ~0.5 s later, reboot; `0x22 0x03` afterwards reads count 0 — the erase really landed |
 | T29 | Five-second BOOT hold with a phone connected | Same as T28: the link drops first, then the unit reboots with an empty bond table |
+| T30 | Guest pairs with an invite, then **the owner's own phone** pairs with the long-term PIN and renames | Rename succeeds — persistence was turned back on by the owner's pairing. Regression fixed 2026-12-10 (`88b6032`); M2-14 |
+| T31 | Owner renames (`0x23` → reboot), then reconnects and reads `0x22 0x03` | The reboot does not cost the bond: count is unchanged. Verified over USB 2026-12-10 (2 → 2); M2-15 |
+| T32 | Guest pairs, then the owner pairs with the long-term PIN, then power cycle | Owner still reconnects. The guest's RAM-only bond is gone, and the owner's bond must have reached SNV — this is the test that proves §2.1's per-pairing decision is sound. **Not yet run**; M2-16 |
 
 ## 10. References
 

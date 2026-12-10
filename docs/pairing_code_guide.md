@@ -43,17 +43,22 @@ accepted over USB **and over an owner BLE link**, with no unlock step.
 A link that paired with a **one-time invite** is a guest: it keeps HID, the
 BLE-ETH tunnel and read-only queries, and every management command above is
 refused with `0xE7`. The verdict is latched once, in `Peripheral_PairStateCB`,
-when the bond completes. The guest bond never reaches SNV — issuing an invite
-sets `GAPBOND_BOND_AUTO = FALSE`, so the record lives in RAM and disappears at
-the next power cycle. `0x22 0x0E` still validates the code but changes no
-permissions and cannot upgrade a guest; it is kept for revision-2 apps.
+when the bond completes. The guest bond never reaches SNV: `0x22 0x0A` itself
+changes nothing, and `Peripheral_PasscodeCB` turns `GAPBOND_BOND_AUTO` off only
+for the single pairing that redeems the invite, so that record lives in RAM and
+disappears at the next power cycle. The owner's own bond is written to SNV as
+usual, so a guest session never costs the owner its pairing. `0x22 0x0E` still
+validates the code but changes no permissions and cannot upgrade a guest; it is
+kept for revision-2 apps.
 
 Revisions 1–3 are retired: v1 counted bonds (one share locked the owner out),
 v2 demanded `0x22 0x0E` on every connection (a correctly paired phone got
 `0xE7` even after entering the right code in the pairing dialog), and v3 ("M1")
 gave every bonded link full authority, leaving the guest gap open. Read-only
-`0x03/0x06/0x09` were never gated. See
-`docs/ble-owner-authority-plan-m2-guest-isolation.md`.
+`0x03/0x06/0x09` were never gated. Revision 4 ("M2") was corrected on
+2026-12-10: it used to leave `GAPBOND_BOND_AUTO` off until a reboot, so an owner
+who paired with the long-term code right after a guest could still be refused
+rename. See `docs/ble-owner-authority-plan-m2-guest-isolation.md` §2.1 and §4.3.
 
 ### PIN Override Operations
 
