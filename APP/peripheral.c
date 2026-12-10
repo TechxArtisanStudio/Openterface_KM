@@ -867,6 +867,35 @@ static void Peripheral_RefreshAdvVisibility(void)
 }
 
 /*********************************************************************
+ * @fn      Peripheral_SetBondPersistence
+ *
+ * @brief   Turn SNV persistence for new bonds on or off.
+ *
+ * @details GAPBOND_BOND_AUTO is a table-wide switch, so it has to be set
+ *          from the pairing that is about to run rather than once per invite.
+ *          M2 arms it off when 0x22 0x0A hands out a code and used to leave it
+ *          off until the next boot; that latched the guest rule onto every
+ *          later pairing in the same power cycle, including the owner's. The
+ *          measurement that ended that design: on KeyMod-T, pairing with 666666
+ *          after a guest session produced a RAM-only bond, the rename reboot
+ *          destroyed it, and the phone was then locked out with a pairing error
+ *          it had no way to clear.
+ *
+ *          PasscodeCB now decides per pairing: the invite is live, so the
+ *          bond stays in RAM; otherwise the peer proved the long-term PIN and
+ *          the bond must survive a power cycle.
+ *
+ * @return  none
+ */
+static void Peripheral_SetBondPersistence(uint8_t on)
+{
+    uint8_t bond_auto = on ? TRUE : FALSE;
+
+    (void)GAPBondMgr_SetParameter(GAPBOND_BOND_AUTO, sizeof(uint8_t), &bond_auto);
+    g_guest_ram_mode = on ? 0u : 1u;
+}
+
+/*********************************************************************
  * @fn      Peripheral_ClearInvite
  *
  * @brief   Drop the one-time invite code. Called after a successful pairing,
@@ -879,15 +908,12 @@ static void Peripheral_ClearInvite(void)
     g_inviteValid = 0;
     /* M2: an invite that expired or was cancelled never produced a guest, so
      * bond persistence can go back to the ROM default right away — there is
-     * nothing in RAM to protect. Once a guest bond exists it stays off until
-     * reboot or a factory reset: a later bond update could otherwise flush
-     * the whole RAM table — guest included — into SNV, and the guest would
-     * survive the power cycle this design depends on. */
+     * nothing in RAM to protect. A window that a guest did open is left alone
+     * here: PasscodeCB re-decides on the next pairing, and restoring the flag
+     * now would only risk flushing the guest's RAM record into SNV. */
     if (g_guest_ram_mode && !g_guest_bond_seen)
     {
-        uint8_t bond_auto = TRUE;
-        (void)GAPBondMgr_SetParameter(GAPBOND_BOND_AUTO, sizeof(uint8_t), &bond_auto);
-        g_guest_ram_mode = 0;
+        Peripheral_SetBondPersistence(1);
     }
 }
 
@@ -1048,8 +1074,22 @@ static void Peripheral_PasscodeCB(uint8_t *deviceAddr, uint16_t connectionHandle
         g_pairing_link = connectionHandle;
     }
 
-    passcode = Peripheral_InviteActive() ? g_inviteToken
-                                         : BLE_PairConfig_GetEffectivePin();
+    /* M2: persistence is decided per pairing, before SMP writes anything.
+     * A live invite means this is the guest's exchange, so its bond stays in
+     * RAM and the power cycle ends it. Anything else means the peer sent the
+     * long-term PIN, and that bond has to reach SNV: leaving the flag off
+     * because a guest passed through earlier in the same power cycle locks the
+     * owner out after the next reboot (see Peripheral_SetBondPersistence). */
+    if (Peripheral_InviteActive())
+    {
+        Peripheral_SetBondPersistence(0);
+        passcode = g_inviteToken;
+    }
+    else
+    {
+        Peripheral_SetBondPersistence(1);
+        passcode = BLE_PairConfig_GetEffectivePin();
+    }
     (void)GAPBondMgr_PasscodeRsp(connectionHandle, SUCCESS, passcode);
 }
 
@@ -1126,6 +1166,30 @@ static void Peripheral_PairStateCB(uint16_t connectionHandle, uint8_t state, uin
             tmos_memcpy(g_guest_addr, g_pairing_addr, B_ADDR_LEN);
             g_guest_addr_valid = 1;
             Peripheral_ClearInvite();
+        }
+        else if (g_pairing_link == connectionHandle)
+        {
+            /* M2: SMP really ran and the invite did not claim it, so the peer
+             * sent the long-term PIN. That is the strongest owner evidence the
+             * device ever gets, and it has to retire the address marker.
+             *
+             * Without this the marker is sticky for the whole power cycle: a
+             * phone that joined as a guest earlier and then re-paired with the
+             * long-term code kept its old address in g_guest_addr, so
+             * Peripheral_LinkEstablished() re-applied the guest verdict on
+             * every reconnect and rename answered 0xE7 on a link that had just
+             * proved the owner PIN (measured on KeyMod-T: rename refused right
+             * after a successful 666666 pairing).
+             *
+             * The guard is g_pairing_link, not BONDED: a guest reconnecting on
+             * its RAM bond also reports BONDED, and promoting it here would
+             * hand a spent code the owner's rights. */
+            g_guest_addr_valid = 0;
+            tmos_memset(g_guest_addr, 0, B_ADDR_LEN);
+            if (g_guest_link == connectionHandle)
+            {
+                g_guest_link = GAP_CONNHANDLE_INIT;
+            }
         }
         g_pairing_link = GAP_CONNHANDLE_INIT;
         Peripheral_CloseHandoverWindow();
