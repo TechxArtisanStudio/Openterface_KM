@@ -218,28 +218,38 @@ re-applied from that link's disconnect path.
 | Sub-command | Function | Request payload | Response | Permission |
 | --- | --- | --- | --- | --- |
 | `0x01` | Open pairing window (deprecated) | — | `E2` | — |
-| `0x02` | Factory reset security | none | status, then reboot | USB or any bonded BLE link (M1) |
+| `0x02` | Factory reset security | none | status, then reboot | USB, or an owner BLE link (paired with the long-term code — M2) |
 | `0x03` | Read bond status | none | status, count, max_bonds | USB / BLE |
-| `0x04` | Set pairing PIN | 6 ASCII bytes | status | USB or any bonded BLE link (M1) |
+| `0x04` | Set pairing PIN | 6 ASCII bytes | status | USB, or an owner BLE link (paired with the long-term code — M2) |
 | `0x05` | Set bond limit | 1 byte 1..8 | status | USB only |
 | `0x06` | Read bond limit | none | status, max_bonds | USB / BLE |
-| `0x07` | Read effective PIN | none | status + 6 ASCII bytes | USB or any bonded BLE link (M1) |
+| `0x07` | Read effective PIN | none | status + 6 ASCII bytes | USB, or an owner BLE link (paired with the long-term code — M2) |
 | `0x08` | Set post-pairing visibility | 1 byte 0/1 | status | USB only |
 | `0x09` | Read post-pairing visibility | none | status, visibility | USB / BLE |
-| `0x0A` | Issue one-time invite and auto-open the handover window | 2-byte TTL (30..600 s) | status + 6 ASCII digits + TTL | USB or any bonded BLE link (M1) |
-| `0x0B` | Cancel invite / handover window | none | status | USB or any bonded BLE link (M1) |
+| `0x0A` | Issue one-time invite and auto-open the handover window | 2-byte TTL (30..600 s) | status + 6 ASCII digits + TTL | USB, or an owner BLE link (paired with the long-term code — M2) |
+| `0x0B` | Cancel invite / handover window | none | status | USB, or an owner BLE link (paired with the long-term code — M2) |
 | `0x0C` | Query invite status | none | status, active, TTL remaining, window open (u8) | USB / BLE |
-| `0x0D` | Open the handover window (start adding a device) | 1-byte window seconds (10..60, clamped) | status, effective seconds | USB or any bonded BLE link (M1) |
-| `0x0E` | Unlock management authority on this connection (compatibility since M1 — validates the code, changes no permissions) | 6 ASCII bytes (the PIN) | status | Any encrypted BLE link |
+| `0x0D` | Open the handover window (start adding a device) | 1-byte window seconds (10..60, clamped) | status, effective seconds | USB, or an owner BLE link (paired with the long-term code — M2) |
+| `0x0E` | Unlock management authority on this connection (compatibility only since M1 — validates the code, changes no permissions; under M2 it cannot upgrade a guest either) | 6 ASCII bytes (the PIN) | status | Any encrypted BLE link |
 
-**M1 (2026-12-09):** every command above is accepted over USB and over any
-bonded BLE connection. Pairing already proved the peer knows the pairing code
-or a valid invite, so there is no unlock step and no bond-count test. `0x0E`
-remains for compatibility. The same applies to `0x23` (rename), `0x26` (ECM IP),
-`0x31` (reboot / name reset) and the BLE-Eth `SET_ECM_IP` / `SET_DEFAULT`
-frames. Control traffic (HID, tunnel data, read-only queries) was never gated.
-Guest isolation is deferred — see
-`docs/ble-owner-authority-plan-m2-guest-isolation.md`.
+**M2 (2026-12-09):** every command above is accepted over USB and over an
+**owner** BLE connection — one that paired with the long-term code. Pairing is
+still the credential, so there is no unlock step and no bond-count test.
+`0x0E` remains for compatibility and changes nothing.
+
+A connection that paired with a **one-time invite** is a guest: it keeps the
+control path (HID, BLE-ETH tunnel, ping/info, read-only queries) and is refused
+`0xE7` on every management command — the six `0x22` sub-commands above plus
+`0x23` (rename), `0x26` (ECM IP), `0x31` (reboot / name reset) and the BLE-Eth
+`SET_ECM_IP` / `SET_DEFAULT` frames. The verdict is recorded once, when the bond
+completes, and lives for that link only.
+
+The guest's bond is never written to SNV (`GAPBOND_BOND_AUTO = 0` from the
+moment the invite is issued), so unplugging the unit ends the share — the guest
+cannot reconnect after a power cycle and needs a new invite code. See
+`docs/ble-owner-authority-plan-m2-guest-isolation.md` for the full model and
+its known limit (a guest that reconnects before the power cycle is
+indistinguishable from an owner).
 
 Disambiguation: `0x22` is also used for BLE-Eth ECM IP commands, whose
 payloads are 1/9/13/21 bytes long. The sub-commands above use 1, 2 or 3
@@ -382,43 +392,68 @@ address rotation does not cause false rejections — a rotated address outside
 the resolving list is treated as a new peer, and new peers are accepted once
 the window is closed anyway.
 
-### 7.6 Permission model (2026-12-09, revision 3 — "M1")
+### 7.6 Permission model (2026-12-09, revision 4 — "M2")
 
-**Pairing is the credential.** A peer that completed SMP pairing proved it knew
-either the long-term pairing code or a valid one-time invite, so every bonded
-link has full authority: rename, PIN change, invite, slot limit, reset and ECM
-addresses all work from the phone with no extra step.
+**Pairing is the credential — and the device remembers which one was used.**
 
 ```
 authority  <=>  origin is USB
-            or  the peer completed pairing on this device
+            or  this link paired with the long-term code
+guest      <=>  this link paired with a one-time invite
 ```
 
-`0x22 0x0E <6 ASCII digits>` still parses and still validates the code, but it
-no longer changes permissions. It is kept so revision-2 apps keep working and
-so the M2 guest whitelist can reuse the same bookkeeping (`g_authorized_link`
-is still set on success and cleared on disconnect).
+```c
+/* Peripheral_AuthorityAllowed() */
+if (origin == USB)          return (link == guest) ? DENY : ALLOW;
+if (!link_known)            return DENY;       /* deferred ring path */
+return (link == guest)      ? DENY : ALLOW;
+```
 
-**Why the two earlier revisions are gone.** Revision 1 keyed off
+The verdict is taken at the only moment the device can know it — inside
+`Peripheral_PairStateCB` when the bond completes:
+
+```c
+if (Peripheral_InviteActive()) {
+    g_guest_link = connectionHandle;   /* this link is a guest */
+    g_guest_bond_seen = 1;
+}
+```
+
+It is a **link property**, not a proof repeated per connection: an owner link
+never appears in `g_guest_link`, so it passes with no extra step. The handle is
+cleared on disconnect so a reused handle cannot inherit the verdict.
+
+`0x22 0x0E <6 ASCII digits>` still parses and still validates the code, but it
+changes no permissions in either direction — it cannot upgrade a guest, because
+the verdict is bound to the pairing, not to a later command.
+
+**Why the earlier revisions are gone.** Revision 1 keyed off
 `GAPBOND_BOND_COUNT <= 1`; one share pinned the count at 2, so the owner lost
 rename and the PIN and the only escape (`0x22 0x02`) sat behind the same gate.
 Revision 2 moved the test to "did *this link* prove the PIN", which turned
 "already paired" into "not trusted": a phone that had just paired correctly
 still got `0xE7` on every management command, and the app rendered that as
-"firmware does not support invite codes". Both failed the same way — they
-judged the *link* instead of the *bond*.
+"firmware does not support invite codes". Revision 3 ("M1") went the other way
+and gave every bonded link full authority, which left the guest gap open.
 
-**What M1 does not do.** It does not separate a guest (paired with a one-time
-code) from the owner's own devices. The ROM exposes neither bond enumeration
-nor identity resolution and peer RPAs rotate, so at runtime the two are
-indistinguishable. A guest therefore has owner authority until the
-address-whitelist design in
-`docs/ble-owner-authority-plan-m2-guest-isolation.md` lands.
+**Guest lifetime.** The invite turns off `GAPBOND_BOND_AUTO`, so the bond it
+produces is kept in RAM and never reaches SNV: reconnecting works while the
+unit is powered, unplugging ends it. Flash is never written, so there is no
+wear and nothing to clean up later.
+
+**Known limit.** A guest that disconnects and reconnects *before* the power
+cycle comes back as an ordinary encrypted link and has full authority again.
+Nothing in the ROM exposes `bond → connection`, and peer RPAs rotate, so the
+verdict cannot be reattached to a new handle. Closing that would require either
+forbidding reconnection or an address whitelist plus a hardware test of how the
+controller reports iOS RPAs. Both are recorded in
+`docs/ble-owner-authority-plan-m2-guest-isolation.md` §5.
 
 **Still true from earlier revisions:** a frame whose origin link cannot be
 attributed (the deferred `RingMemBLE` path, e.g. a command split over two GATT
-writes) is refused rather than treated as USB. Control traffic (HID, BLE-ETH
-tunnel) was never gated.
+writes) is refused rather than treated as USB — the ring now carries the link
+that queued it, and returns `PERIPHERAL_NO_LINK` if that link is gone. Control
+traffic (HID, BLE-ETH tunnel) was never gated.
 
 ## 8. Troubleshooting
 
@@ -430,10 +465,11 @@ tunnel) was never gated.
 | Wrong pairing code | Invite expired or already consumed; or the fixed PIN was changed | `0x22 0x0C` for the invite; `0x22 0x07` for the effective PIN |
 | New phone cannot find the device while sharing | Window not open or expired: with the device still connected the ROM can only send non-connectable advertising (iOS does not show it) | `0x22 0x0A` opens the window automatically (the old phone drops first); `0x0C` for window state, `0x0D` to re-open |
 | Old phone cannot reconnect during the handover window | Reconnects are refused by design while the window is open (so the old phone cannot take the window back) | Resolves automatically at expiry (≤60 s); or send `0x0B` to cancel early |
-| Third phone cannot join after the handover | Bond or connection slots full (4 bonds / 2 links by default) | `0x22 0x03` for bonds, `0x22 0x05` to raise the limit; connection slots are fixed at 2 |
-| "not permitted" (`0xE7` / `0xEA`) for PIN, invite, rename, network or reboot | Should not happen with current firmware (M1 has no gate). If it does, the unit still runs revision 1/2 | Read firmware info (`0x01`); reflash with the M1 build (§7.6) |
-| Owner's own phone gets "not permitted" after adding a second phone | Was expected under revision 2 (per-connection authority); gone in M1 | Reflash. Nothing to reset |
-| No invite code although the phone is paired | `pairMode=NO_PAIRING` (`bondCount >= maxBonds`) — pairing itself is off, so an invite can never be redeemed; or the unit still runs revision 2 | `0x22 0x03` for count/limit; `0x22 0x02` restores limit 4 |
+| Third phone cannot join after the handover | Bond or connection slots full (8 bonds / 2 links by default) | `0x22 0x03` for bonds, `0x22 0x05` to raise the limit; connection slots are fixed at 2 |
+| "not permitted" (`0xE7` / `0xEA`) for PIN, invite, rename, network or reboot | **Expected and correct** when the link paired with a one-time invite (M2 guest). Otherwise the unit still runs revision 1/2 | `0x01` for firmware info; on a guest link this is the design, not a fault. Reflash if an owner link is refused |
+| Owner's own phone gets "not permitted" after adding a second phone | Fixed in M1 (the bond-count test is gone) and unchanged in M2 — authority follows *how the link paired*, not how many bonds exist | Reflash to M2. Nothing to reset |
+| No invite code although the phone is paired | `pairMode=NO_PAIRING` (`bondCount >= maxBonds`) on older firmware — pairing itself was off, so an invite could never be redeemed. M2 lets an active invite bypass the cap | `0x22 0x03` for count/limit; `0x22 0x02` restores the default limit of 8 |
+| `0x22 0x02` answers `0x00` but the bonds survive the reboot | Fixed 2026-12-09. The ROM defers `GAPBOND_ERASE_ALLBONDS` while a link is up and the old firmware rebooted immediately, dropping the erase | Update firmware. The unit now drops the link first and reboots only after the erase lands |
 | Device goes permanently silent after a disconnect | `GAP_END_DISCOVERABLE_DONE_EVENT` wiped the enable flag between stop and restart (fixed 2026-12-02: restart deferred to `SBP_ADV_RESTART_EVT`) | Update firmware; on reproduction watch whether the LED freezes on the disconnected colour |
 
 LED state legend: 0 = uninitialised, 1 = advertising, 2 = connected,
@@ -463,14 +499,16 @@ flash, 7 = handover window closing (fast blink).
 | T17 | Primary link drops with both phones online | Shared-control link is promoted, device keeps working |
 | T18 | Factory reset | Bonds, PIN override, slots, visibility, invite and window all reset to defaults |
 | T19 | One bond (owner only), BLE `0x0A` | Succeeds — sharing flow unchanged |
-| T20 | Any bonded link sends `0x22 0x04` / `0x23` without unlocking | Both succeed — M1 has no gate | 
-| T21 | Any bonded link sends `0x0A` while the PIN is still `666666` | Succeeds and returns a 6-digit code (the factory-PIN refusal was removed in M1) | 
-| T22 | Unlock with `0x0E` on link A, then send `0x23` on link B | Both succeed; the unlock is irrelevant to permissions in M1 | 
-| T23 | Guest (invite-paired) sends `0x23` / `0x0A` | **Succeeds** — M1 has no guest isolation; this is the known gap M2 targets | 
-| T24 | Five wrong `0x0E` codes, then a management command | All succeed; only further `0x0E` is refused until reconnect | 
+| T20 | **Owner** bonded link sends `0x22 0x04` / `0x23` without unlocking | Both succeed — pairing with the long-term code is the credential, there is no unlock step |
+| T21 | Owner bonded link sends `0x0A` while the PIN is still `666666` | Succeeds and returns a 6-digit code; the invite turns `GAPBOND_BOND_AUTO` off until it expires or is redeemed |
+| T22 | Unlock with `0x0E` on link A, then send `0x23` on link B | Both succeed on owner links; the unlock changes nothing. A guest link stays refused either way — `0x0E` cannot upgrade it |
+| T23 | Guest (invite-paired) sends `0x23` / `0x0A` | Refused with `0xE7` — the verdict is bound to the pairing | 
+| T24 | Five wrong `0x0E` codes, then a management command on an owner link | All succeed; `0x0E` is validation only, so its failure budget gates nothing | 
 | T25 | `0x23` split across two GATT writes | Refused — an unattributable frame is not treated as USB | 
-| T26 | `bondCount >= maxBonds` then issue an invite | The code is issued but no phone can pair (`NO_PAIRING`). `0x22 0x05 04` or `0x22 0x02` fixes it | 
-| T27 | After M2: guest bonded, guest sends `0x23` | `0xE7`; owner's own devices still succeed without any unlock | 
+| T26 | `bondCount >= maxBonds`, then issue an invite | Pairing succeeds — an active invite bypasses the slot cap (`pairMode` stays `WAIT_FOR_REQ`), and the RAM-only guest bond does not consume a slot. Before M2 this returned a code nobody could redeem |
+| T27 | Guest bonded and sends `0x23`; owner's own phone sends `0x23` | Guest gets `0xE7`; the owner succeeds without any unlock — the two links are judged independently |
+| T28 | Two bonds, a phone connected, `0x22 0x02` | Answer `0x00`, disconnect ~0.5 s later, reboot; `0x22 0x03` afterwards reads count 0 — the erase really landed |
+| T29 | Five-second BOOT hold with a phone connected | Same as T28: the link drops first, then the unit reboots with an empty bond table |
 
 ## 10. References
 

@@ -20,8 +20,8 @@
 #define BLE_PAIR_DEFAULT_PIN        666666u
 #define BLE_PAIR_PIN_MAX            999999u
 
-/** Bond slots: four devices by default (a Mac plus a phone, or two phones
- *  sharing control), configurable 1..8.
+/** Bond slots: every sector the ROM can hold, by default. The unit ships with
+ *  eight so that sharing never runs out of room; configurable 1..8.
  *
  *  The ceiling is the ROM's bond storage, not the connection limit:
  *  `BLE_SNV_NUM` (HAL/include/config.h) is the number of sectors the stack can
@@ -29,8 +29,12 @@
  *  beyond that count are advertised here but can never be filled. Connection
  *  slots are a separate, smaller number (`PERIPHERAL_MAX_CONNECTION`, 2): only
  *  two links exist at once, but every bonded device can come back later
- *  without pairing again, which is what makes a slot free for the next one. */
-#define BLE_PAIR_DEFAULT_BONDS      4u
+ *  without pairing again, which is what makes a slot free for the next one.
+ *
+ *  M2: a bond created with a one-time invite code is never written to SNV, so
+ *  it consumes no slot at all. Sharing therefore never eats into this budget,
+ *  and eight slots mean eight permanent devices. */
+#define BLE_PAIR_DEFAULT_BONDS      8u
 #define BLE_PAIR_MIN_BONDS          1u
 #define BLE_PAIR_MAX_BONDS          8u
 

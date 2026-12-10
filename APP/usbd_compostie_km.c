@@ -896,13 +896,12 @@ void USB_DataRx_To_KMHandle(void) {
     // Step 1: Handle data from BLE ring buffer
 #ifdef ENABLE_BLE
     /* These bytes were queued by the BLE write handler (frames it did not
-     * dispatch synchronously, including a deliberately split authority
-     * command). The origin link is no longer known and CH9329_RxBuffer_Add
-     * parses immediately, so tag the batch as BLE with no attributable link:
-     * the authority gate then denies those commands instead of mistaking them
-     * for USB traffic. */
+     * dispatch synchronously). Tag the batch as BLE and hand the gate the link
+     * that queued it, so a management command cannot hide behind the deferred
+     * path: a guest's frame stays a guest's frame, and a frame whose link is
+     * gone comes back as PERIPHERAL_NO_LINK, which the gate refuses. */
     Peripheral_SetBleCh9329Response(BLE_CH9329_RESP_BLE);
-    Peripheral_SetCurrentLink(PERIPHERAL_NO_LINK);
+    Peripheral_SetCurrentLink(Peripheral_GetRingLink());
     while (RingMemBLE.CurrentLen > 0) {
         uint8_t temp[64];
         uint8_t len = (RingMemBLE.CurrentLen > sizeof(temp)) ? sizeof(temp) : (uint8_t)RingMemBLE.CurrentLen;
@@ -913,6 +912,15 @@ void USB_DataRx_To_KMHandle(void) {
         }
     }
     Peripheral_SetBleCh9329Response(BLE_CH9329_RESP_USB);
+    /* Hand the tag back before step 2 touches the wire. g_ring_link is only
+     * written when a BLE write is deferred, so it outlives the bytes it
+     * describes: a guest that sent one report leaves its handle sitting there,
+     * and without this line the next EP5 frame — which came from USB — inherits
+     * that handle and is judged as guest-originated. The gate then answers
+     * 0xE7 on the one transport that is supposed to be unconditional, exactly
+     * when the owner plugs in to fix a shared unit. Nothing queued means
+     * NO_LINK, which the gate treats as "the wire". */
+    Peripheral_SetCurrentLink(PERIPHERAL_NO_LINK);
 #endif /* ENABLE_BLE */
 
     // Step 2: Handle data from UART2 transmit buffer (EP5 OUT ring buffer)

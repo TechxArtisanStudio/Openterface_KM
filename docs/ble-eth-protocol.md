@@ -192,9 +192,11 @@ dual-page flash record).
 Response `0xA2` with a 1-byte status (`0x00` success, `0xE5` invalid
 parameters, `0xE9` flash error).
 
-SET_ECM_IP is accepted over USB and over any bonded BLE link (M1, 2026-12-09:
-pairing is the credential, no unlock step). GET_ECM_IP stays readable to
-everyone. The CH9329 `0x26` path behaves the same.
+SET_ECM_IP is accepted over USB and over an **owner** BLE link (M2, 2026-12-09:
+pairing with the long-term code is the credential, no unlock step). A **guest**
+link — one that paired with a one-time invite — is refused with
+`BLE_ETH_STATUS_DENIED` (`0xEA`). GET_ECM_IP stays readable to everyone. The
+CH9329 `0x26` path behaves the same.
 
 **GET_ECM_IP request payload:** 1 byte `[sub_cmd]` — `0x00` all, `0x01` host
 side, `0x02` target side, `0x03` bridge link status, `0x05` target-side

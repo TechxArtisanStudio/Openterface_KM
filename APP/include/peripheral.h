@@ -100,20 +100,28 @@ uint8_t Peripheral_GetBleCh9329Response(void);
 
 /*
  * Record which BLE link the command being dispatched arrived on, so the
- * authority gate can tell an unlocked owner link from a guest link. Pass
- * PERIPHERAL_NO_LINK for frames whose origin link can no longer be identified
- * (the deferred RingMemBLE path), which the gate treats as untrusted.
+ * authority gate can tell a guest link from every other one. Pass
+ * PERIPHERAL_NO_LINK for frames whose origin link can no longer be identified;
+ * the gate treats those as untrusted.
  */
 #define PERIPHERAL_NO_LINK 0xFFFEu /* == GAP_CONNHANDLE_INIT */
 void Peripheral_SetCurrentLink(uint16_t conn_handle);
 
 /*
+ * Link that queued the bytes sitting in RingMemBLE, for the drain that runs in
+ * the USB task context. Returns PERIPHERAL_NO_LINK when nothing is queued or
+ * the link has since dropped, so the gate can refuse an unattributable frame
+ * instead of blaming (or trusting) the wrong peer.
+ */
+uint16_t Peripheral_GetRingLink(void);
+
+/*
  * Authority gate for credential / identity / configuration commands.
- * USB is always trusted. Over BLE a link may act only when it was unlocked
- * with the long-term PIN (0x22 0x0E). Links that never unlocked fall back to
- * the legacy single-bond rule so a phone that has not been updated still
- * works while the bond table holds exactly one record. Frames whose origin
- * link is unknown fail closed.
+ * USB is always trusted. Over BLE the only link that is refused is the one
+ * that paired with a one-time invite code (M2): it gets the KVM path but no
+ * management. Every other link — in practice the devices that paired with the
+ * long-term PIN — is allowed without any extra proof. Frames whose origin link
+ * is unknown fail closed.
  */
 uint8_t Peripheral_AuthorityAllowed(void);
 

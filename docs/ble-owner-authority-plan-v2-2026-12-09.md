@@ -1,10 +1,10 @@
 # 管理权判据 v2：用固定 PIN 解锁当前链路
 
 - 日期：2026-12-09
-- 状态：**已被 §12（M1）取代**。本方案的 revision 2 曾在四个目标上编译通过并在
+- 状态：**已被 §12（M1）与 M2（revision 4）取代**。本方案的 revision 2 曾在四个目标上编译通过并在
   KeyMod-T 上跑过 G0–G8，但真机随即暴露出设计缺陷：用正确配对码完成配对的手机
-  仍然拿不到管理权。§12 撤销了门禁，改为「配对即凭据」；访客隔离移交给
-  `ble-owner-authority-plan-m2-guest-isolation.md`。以下 §1–§11 保留为决策记录，
+  仍然拿不到管理权。§12 撤销了门禁，改为「配对即凭据」；M2 在此之上加了访客隔离，
+  见 `ble-owner-authority-plan-m2-guest-isolation.md`。以下 §1–§11 保留为决策记录，
   **不要据此实现**。
 - 替代：`ble-guest-authority-gating-plan-2026-12-09.md` §2/§3 的 `bondCount <= 1` 判据
 - 关联：`ble-pairing-and-sharing-mechanism.md`、`ble-pairing-design.md`

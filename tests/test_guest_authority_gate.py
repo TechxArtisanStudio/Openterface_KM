@@ -37,6 +37,7 @@ from typing import Optional
 
 try:
     from bleak import BleakClient, BleakScanner
+    from bleak.exc import BleakError
 except ImportError:
     print("Error: bleak is required. Install with: pip install bleak", file=sys.stderr)
     sys.exit(1)
@@ -47,12 +48,17 @@ FRAME_HEAD2 = 0xAB
 CMD_GET_INFO = 0x01
 CMD_BLE_SECURITY = 0x22
 CMD_BLE_SET_NAME = 0x23
+CMD_USB_WORK_MODE = 0x30
 
 SUB_ERASE_ALL = 0x02
 SUB_BOND_STATUS = 0x03
 SUB_SET_PIN = 0x04
 SUB_READ_PIN = 0x07
 SUB_ISSUE_INVITE = 0x0A
+SUB_CANCEL_INVITE = 0x0B
+SUB_INVITE_STATUS = 0x0C
+SUB_VISIBILITY = 0x09
+SUB_WINDOW = 0x0D
 SUB_UNLOCK = 0x0E
 
 STATUS_OK = 0x00
@@ -231,15 +237,34 @@ class Session:
             code = resp["payload"][1:7].decode("ascii", errors="replace")
         return status, code
 
+    async def invite_status(self):
+        """0x22 0x0C — returns (status, active, remaining_s, window_open)."""
+        resp = await self.send(CMD_BLE_SECURITY, bytes([SUB_INVITE_STATUS]))
+        status = status_of(resp)
+        if status != STATUS_OK or not resp or len(resp["payload"]) < 5:
+            return status, None, None, None
+        p = resp["payload"]
+        return status, p[1], p[2] | (p[3] << 8), p[4]
+
+    async def cancel_invite(self):
+        """0x22 0x0B — revoke the code and close the handover window."""
+        return status_of(await self.send(CMD_BLE_SECURITY, bytes([SUB_CANCEL_INVITE])))
+
 
 async def find_device(name: str, timeout: float = 6.0):
     print(f"Scanning for '{name}' ...")
     found = {}
 
     def on_detect(device, adv):
-        dev_name = device.name or adv.local_name or ""
-        if name.lower() in dev_name.lower() and "dev" not in found:
-            found["dev"] = device
+        # CoreBluetooth caches `device.name` per peripheral UUID, so after a
+        # rename the cache can still hold the old name. The advertised local
+        # name is the truth.
+        dev_name = device.name or ""
+        local_name = adv.local_name or ""
+        if name.lower() in dev_name.lower() or name.lower() in local_name.lower():
+            if "dev" not in found:
+                found["dev"] = device
+                found["local_name"] = local_name or dev_name
 
     async with BleakScanner(detection_callback=on_detect):
         for _ in range(int(timeout * 10)):
@@ -295,7 +320,9 @@ async def list_devices(seconds: float = 8.0):
         key = device.address
         if key not in seen:
             seen[key] = (name, adv.rssi, [str(u) for u in (adv.service_uuids or [])])
-            print(f"  {key}  rssi={adv.rssi:>4}  name={name!r}  services={seen[key][2]}")
+            local = adv.local_name or ""
+            print(f"  {key}  rssi={adv.rssi:>4}  name={name!r}  adv={local!r}  "
+                  f"services={seen[key][2]}")
 
     print(f"Scanning for {seconds:.0f}s ...")
     async with BleakScanner(detection_callback=on_detect):
@@ -499,9 +526,530 @@ async def run(args, report: Report):
             pass
 
 
+async def usb_mode_probe(args, report: Report):
+    """0x30 with an empty payload: compiled / active / stored USB mode."""
+    names = {1: "HID+ACM", 2: "HID+UAC+ACM", 3: "HID+ACM-bridge",
+             4: "HID+ECM-bridge", 5: "HID+UAC+ECM", 6: "HID+ACM+ECM",
+             7: "HID+ACM+ECM+bridge"}
+    device = await find_device(args.name)
+    if device is None:
+        report.add("usb mode", False, f"{args.name!r} not advertising")
+        return
+    session = await open_session(device)
+    if session is None:
+        report.add("usb mode", False, "could not open the GATT session")
+        return
+    try:
+        resp = await session.send(CMD_USB_WORK_MODE, b"")
+        if resp is None or len(resp["payload"]) < 5:
+            report.add("usb mode", False, "no reply")
+            return
+        p = resp["payload"]
+        report.add("usb mode", p[0] == STATUS_OK,
+                   f"compiled={p[1]}({names.get(p[1], '?')}) "
+                   f"active={p[2]}({names.get(p[2], '?')}) "
+                   f"stored={p[3]}({names.get(p[3], '?')})")
+        if len(p) >= 11:
+            flags = p[5] | (p[6] << 8)
+            caps = p[7] | (p[8] << 8) | (p[9] << 16) | (p[10] << 24)
+            report.add("usb flags", True, f"flags=0x{flags:04X} caps=0x{caps:08X}")
+    finally:
+        try:
+            if session.client.is_connected:
+                await session.client.disconnect()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+async def dump_state(session, report: Report, tag: str = "probe"):
+    """Shared body: bond table, authority, invite, visibility, slot limit."""
+    counts = await session.bond_count()
+    if counts is None:
+        report.add(f"{tag} bond count", False, "0x22 0x03 failed")
+    else:
+        bonds, limit = counts
+        print(f"  bonds={bonds} limit={limit}")
+        report.add(f"{tag} bond count", True, f"{bonds} bond(s), limit {limit}")
+    await session.drain()
+
+    pin = await session.read_pin()
+    report.add(f"{tag} read PIN", pin is not None,
+               f"PIN = {pin}" if pin else "refused — this link is a guest")
+    await session.drain()
+
+    status, active, remaining, window = await session.invite_status()
+    report.add(f"{tag} invite", status == STATUS_OK,
+               f"{describe(status)}, active={active}, {remaining}s left, "
+               f"window={'open' if window else 'closed'}")
+    await session.drain()
+
+    resp = await session.send(CMD_BLE_SECURITY, bytes([SUB_VISIBILITY]))
+    vis = None
+    if status_of(resp) == STATUS_OK and resp and len(resp["payload"]) >= 2:
+        vis = resp["payload"][1]
+    report.add(f"{tag} visibility", vis is not None,
+               {0: "always (full name in adv)", 1: "bonded (name hidden, WL filter)"}
+               .get(vis, "unreadable"))
+
+
+async def probe_readonly(args, report: Report):
+    """Read-only snapshot: bond table, PIN, invite bookkeeping, visibility.
+
+    Nothing is written, nothing is armed and nothing reboots, so this can be
+    run while a phone holds the second link (or is about to). Used to answer
+    "did the guest bond land?" and "is the invite still live?" between the
+    other test phases.
+    """
+    device = await find_device(args.name, timeout=12.0)
+    if device is None:
+        report.add("probe scan", False, f"{args.name!r} not advertising")
+        return
+    session = await open_session(device)
+    if session is None:
+        report.add("probe connect", False, "could not open the GATT session")
+        return
+    try:
+        await dump_state(session, report)
+    finally:
+        try:
+            if session.client.is_connected:
+                await session.client.disconnect()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+async def probe_hidden(args, report: Report):
+    """Find the unit by service UUID when the name is missing from the adv.
+
+    Restricted visibility (policy=BONDED with at least one bond) drops the
+    local name from the advertising data and sets a white-list filter, so a
+    name scan — and a non-bonded phone's scan request — cannot see it. The
+    FFF0 service UUID stays in the adv payload, so a bonded central can still
+    locate it and connect.
+    """
+    print(f"Scanning by service {SERVICE_UUID} ...")
+    device = None
+    async with BleakScanner(service_uuids=[SERVICE_UUID]) as scanner:
+        for _ in range(120):
+            found = list(scanner.discovered_devices)
+            if found:
+                # BLEDevice carries no rssi on this platform and the service
+                # filter already narrowed the field to our own unit.
+                device = found[0]
+                break
+            await asyncio.sleep(0.1)
+    if device is None:
+        report.add("hidden scan", False,
+                   "no FFF0 advertiser — the unit is not advertising at all")
+        return
+    print(f"  found {device.address} name={device.name!r}")
+    report.add("hidden scan", True, f"{device.address} name={device.name!r}")
+
+    session = await open_session(device)
+    if session is None:
+        report.add("hidden connect", False, "could not open the GATT session")
+        return
+    try:
+        await dump_state(session, report, tag="hidden")
+    finally:
+        try:
+            if session.client.is_connected:
+                await session.client.disconnect()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+async def window_probe(args, report: Report):
+    """Does the ROM report a stable peer address across reconnects?
+
+    The M2 guest verdict is re-applied on every new link by comparing the
+    connecting peer's address against the one recorded at pairing time, so the
+    whole design rests on that comparison. The handover window already relies
+    on the same thing: it drops the link of the *previous owner* when that
+    owner comes back while the window is open (Peripheral_IsOwnerAddr). So:
+    open a window, let it drop our link, reconnect, and watch whether the
+    device kicks us out again. Kicked out = addresses survive a reconnect.
+    """
+    device = await find_device(args.name, timeout=12.0)
+    if device is None:
+        report.add("window scan", False, f"{args.name!r} not advertising")
+        return
+    session = await open_session(device)
+    if session is None:
+        report.add("window connect", False, "could not open the GATT session")
+        return
+
+    status = status_of(await session.send(CMD_BLE_SECURITY,
+                                         bytes([SUB_WINDOW, args.window_sec & 0xFF])))
+    report.add("window open", status == STATUS_OK, describe(status))
+
+    dropped = None
+    for i in range(60):
+        if not session.client.is_connected:
+            dropped = (i + 1) * 0.1
+            break
+        await asyncio.sleep(0.1)
+    report.add("old link dropped by the window", dropped is not None,
+               f"dropped after {dropped:.1f}s" if dropped else
+               "link stayed up — the window never took effect")
+
+    print(f"\n--- reconnect inside the {args.window_sec}s window ---")
+    await asyncio.sleep(1.5)
+    again = await find_device(args.name, timeout=10.0)
+    if again is None:
+        report.add("window reconnect", None,
+                   "device not advertising during the window")
+        return
+
+    client = BleakClient(again)
+    kicked = None
+    try:
+        await client.connect()
+        for i in range(30):
+            if not client.is_connected:
+                kicked = (i + 1) * 0.1
+                break
+            await asyncio.sleep(0.1)
+    except Exception as exc:  # noqa: BLE001 - a refused link is a valid answer
+        kicked = 0.0
+        print(f"  connect refused: {type(exc).__name__}: {exc}")
+    finally:
+        try:
+            if client.is_connected:
+                await client.disconnect()
+        except Exception:  # noqa: BLE001
+            pass
+
+    report.add("peer address survives a reconnect", kicked is not None,
+               f"device terminated the returning owner after {kicked:.1f}s"
+               if kicked is not None else
+               "device accepted the link — the reported address changed, so an "
+               "address-keyed guest verdict cannot work")
+
+    # Control: once the window has lapsed the same reconnect must succeed, so a
+    # refusal above really came from the window logic and not from a broken
+    # pairing on this host.
+    wait = max(1, args.window_sec) + 3
+    print(f"\n--- control: reconnect {wait}s later, window closed ---")
+    await asyncio.sleep(wait)
+    after = await find_device(args.name, timeout=12.0)
+    if after is None:
+        report.add("control reconnect", None, "device not advertising")
+        return
+    client = BleakClient(after)
+    ok = False
+    try:
+        await client.connect()
+        await asyncio.sleep(1.0)
+        ok = client.is_connected
+    except Exception as exc:  # noqa: BLE001
+        print(f"  connect failed: {type(exc).__name__}: {exc}")
+    finally:
+        try:
+            if client.is_connected:
+                await client.disconnect()
+        except Exception:  # noqa: BLE001
+            pass
+    report.add("control reconnect", ok,
+               "link stays up once the window is closed"
+               if ok else "still refused — the refusal was not window-specific")
+
+
+async def read_gap_name(args, report: Report):
+    """Diagnostic: compare the live GAP name (0x2A00) with the adv name.
+
+    A rename that answers 0x00 but leaves the advertisement alone is either
+    "flash write did not persist" (both names old) or "the device never
+    rebooted / never rebuilt advData" (GAP name new, adv name old).
+    """
+    device = await find_device(args.name)
+    if device is None:
+        report.add("name probe", False, f"{args.name!r} not advertising")
+        return
+
+    adv_name = (device.name or "").strip()
+    client = BleakClient(device)
+    await client.connect()
+    try:
+        gap = None
+        for service in client.services:
+            if service.uuid.lower().startswith("00001800"):
+                for char in service.characteristics:
+                    if char.uuid.lower().startswith("00002a00"):
+                        gap = bytes(await client.read_gatt_char(char))
+                        break
+        report.add("adv name", True, repr(adv_name))
+        report.add("GAP name (0x2A00)", gap is not None,
+                   repr(gap.rstrip(b"\x00").decode("ascii", "replace")) if gap else "unreadable")
+        report.add("adv == GAP", gap is not None and
+                   adv_name == gap.rstrip(b"\x00").decode("ascii", "replace"),
+                   "advertisement was rebuilt after the rename" if gap and
+                   adv_name == gap.rstrip(b"\x00").decode("ascii", "replace")
+                   else "they disagree — the adv data was not refreshed")
+    finally:
+        try:
+            if client.is_connected:
+                await client.disconnect()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+async def run_m2(args, report: Report):
+    """Owner-side checks for revision 4 ("M2").
+
+    Pairing with the long-term code *is* the credential, so no unlock is
+    involved anywhere: every management command must work on the owner link,
+    and must keep working on a new link after a reboot. Guests are not covered
+    here — bleak does not perform SMP pairing, so a guest link cannot be
+    created from this script; drive that from a phone.
+    """
+    print("--- M2: owner link, no unlock anywhere ---")
+    device = await find_device(args.name)
+    if device is None:
+        report.add("M2-1 scan", False, "device not found")
+        return
+
+    session = await open_session(device)
+    if session is None:
+        report.add("M2-1 connect", False, "could not open the GATT session")
+        return
+
+    try:
+        # ---- M2-1: bond table baseline ---------------------------------- #
+        counts = await session.bond_count()
+        if counts is None:
+            report.add("M2-1 bond count", False, "0x22 0x03 failed")
+            return
+        bonds, limit = counts
+        print(f"  bonds={bonds} limit={limit}")
+        report.add("M2-1 bond count", True, f"{bonds} bond(s), limit {limit}")
+        await session.drain()
+
+        # ---- M2-2: read the PIN without any unlock ---------------------- #
+        pin = await session.read_pin()
+        report.add("M2-2 owner read PIN", pin is not None,
+                   f"PIN = {pin}" if pin else "refused — expected an owner link")
+        await session.drain()
+
+        # ---- M2-3: invite issue ----------------------------------------- #
+        code = None
+        if args.test_invite:
+            status, code = await session.issue_invite(args.invite_ttl)
+            report.add("M2-3 issue invite", status == STATUS_OK,
+                       f"{describe(status)}" + (f", code {code}" if code else ""))
+            if status == STATUS_OK:
+                print(f"  one-time code {code} ({args.invite_ttl}s). The handover window is")
+                print("  open now and this link is about to drop by design: the device")
+                print("  refuses reconnects until the window lapses.")
+            await session.drain()
+            if args.invite_only and status == STATUS_OK:
+                print()
+                print("  ===== ONE-TIME CODE: %s =====" % code)
+                print("  pair the guest phone with it now; the window is open.")
+                return
+    finally:
+        try:
+            if session.client.is_connected:
+                await session.client.disconnect()
+        except Exception:  # noqa: BLE001 - best-effort teardown
+            pass
+
+    # ---- M2-4..5: reboot, then re-prove authority on a fresh link ------- #
+    if args.rename:
+        print(f"\n--- M2-4 rename to {args.rename_to!r} with no unlock ---")
+        session = await open_session(device)
+        if session is None:
+            report.add("M2-4 rename", False, "could not reopen the session")
+            return
+        try:
+            status = await session.rename(args.rename_to.encode())
+            report.add("M2-4 rename without unlock", status == STATUS_OK, describe(status))
+            # A rename is applied by rebooting, so a link that survives proves
+            # the reboot never ran (the flash write alone does not rebuild the
+            # advertisement). Watch the link instead of guessing.
+            dropped_at = None
+            for i in range(60):
+                if not session.client.is_connected:
+                    dropped_at = (i + 1) * 0.1
+                    break
+                await asyncio.sleep(0.1)
+            report.add("M2-4 reboot followed the rename", dropped_at is not None,
+                       f"link dropped after {dropped_at:.1f}s" if dropped_at
+                       else "link stayed up for 6s — the reboot did not run")
+        finally:
+            try:
+                if session.client.is_connected:
+                    await session.client.disconnect()
+            except Exception:  # noqa: BLE001
+                pass
+
+        print("  device reboots; waiting for the new name ...")
+        await asyncio.sleep(4.0)
+        renamed = await find_device(args.rename_to, timeout=12.0)
+        report.add("M2-4 name took effect", renamed is not None,
+                   f"advertising as {args.rename_to!r}" if renamed
+                   else f"{args.rename_to!r} never showed up")
+
+        if renamed is not None:
+            session = await open_session(renamed)
+            if session is None:
+                report.add("M2-5 authority after reboot", False, "could not connect")
+            else:
+                try:
+                    pin = await session.read_pin()
+                    report.add("M2-5 authority after reboot", pin is not None,
+                               f"PIN = {pin}, no unlock asked" if pin
+                               else "refused — the owner bond did not survive the reboot")
+                    await session.drain()
+                    print(f"\n--- restore the name to {args.name!r} ---")
+                    if args.no_restore:
+                        report.add("M2-6 restore name", None, "skipped (--no-restore)")
+                    else:
+                        status = await session.rename(args.name.encode())
+                        report.add("M2-6 restore name", status == STATUS_OK, describe(status))
+                finally:
+                    try:
+                        if session.client.is_connected:
+                            await session.client.disconnect()
+                    except Exception:  # noqa: BLE001
+                        pass
+            await asyncio.sleep(4.0)
+
+    # ---- M2-7: invite bookkeeping once the window has lapsed ------------ #
+    if args.test_invite and code:
+        wait_s = 32 if args.invite_ttl > 32 else 2
+        print(f"\n--- M2-7 invite status after the window lapses (~{wait_s}s) ---")
+        await asyncio.sleep(wait_s)
+        device = await find_device(args.name, timeout=12.0)
+        if device is None:
+            report.add("M2-7 invite status", None, "device not advertising")
+            return
+        session = await open_session(device)
+        if session is None:
+            report.add("M2-7 invite status", None, "could not reconnect")
+            return
+        try:
+            status, active, remaining, window = await session.invite_status()
+            report.add("M2-7 invite status", status == STATUS_OK and active == 1,
+                       f"{describe(status)}, active={active}, {remaining}s left, "
+                       f"window={'open' if window else 'closed'}")
+            await session.drain()
+            status = await session.cancel_invite()
+            report.add("M2-8 cancel invite", status == STATUS_OK, describe(status))
+            await session.drain()
+            status, active, _, window = await session.invite_status()
+            report.add("M2-8 cancel took effect", status == STATUS_OK and active == 0,
+                       f"active={active}, window={'open' if window else 'closed'}")
+            await session.drain()
+            pin = await session.read_pin()
+            report.add("M2-9 owner still has authority", pin is not None,
+                       f"PIN = {pin}" if pin else "refused")
+        finally:
+            try:
+                if session.client.is_connected:
+                    await session.client.disconnect()
+            except Exception:  # noqa: BLE001
+                pass
+
+
+    # ---- M2-10: factory reset actually clears the bond table ------------ #
+    if args.erase:
+        print("\n--- M2-10 0x22 0x02: erase every bond ---")
+        device = await find_device(args.name, timeout=12.0)
+        if device is None:
+            report.add("M2-10 erase", False, "device not advertising")
+            return
+        session = await open_session(device)
+        if session is None:
+            report.add("M2-10 erase", False, "could not open the GATT session")
+            return
+        try:
+            status = status_of(await session.send(CMD_BLE_SECURITY,
+                                                  bytes([SUB_ERASE_ALL])))
+            report.add("M2-10 erase accepted", status == STATUS_OK, describe(status))
+            dropped_at = None
+            for i in range(100):
+                if not session.client.is_connected:
+                    dropped_at = (i + 1) * 0.1
+                    break
+                await asyncio.sleep(0.1)
+            report.add("M2-10 link dropped for the reboot", dropped_at is not None,
+                       f"after {dropped_at:.1f}s" if dropped_at else "link stayed up")
+        finally:
+            try:
+                if session.client.is_connected:
+                    await session.client.disconnect()
+            except Exception:  # noqa: BLE001
+                pass
+
+        print("  waiting for the device to come back ...")
+        await asyncio.sleep(8.0)
+        back = await find_device(args.name, timeout=12.0)
+        report.add("M2-10 advertising again", back is not None,
+                   "back on the air" if back else "never re-advertised")
+
+        if back is not None:
+            # The decisive part: this computer's bond must be gone, so a write
+            # can no longer be answered. If the bond survived, the erase was
+            # dropped again — that is the bug this test exists for.
+            try:
+                session = await open_session(back)
+            except BleakError as exc:
+                # "Peer removed pairing information" (CBError 14) is exactly the
+                # result we want: the device no longer holds this bond.
+                report.add("M2-10 bond really erased", True,
+                           f"connect refused: {exc}")
+                return
+            if session is None:
+                report.add("M2-10 bond really erased", True,
+                           "link is no longer usable — the bond is gone")
+            else:
+                try:
+                    counts = await session.bond_count()
+                    report.add("M2-10 bond really erased", counts is None,
+                               f"still answered with {counts} — the erase did not land"
+                               if counts else "link still works but the table is empty")
+                finally:
+                    try:
+                        if session.client.is_connected:
+                            await session.client.disconnect()
+                    except Exception:  # noqa: BLE001
+                        pass
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Bench test for the BLE owner-authority gate (0x22 0x0E)")
+    parser.add_argument("--m2", action="store_true",
+                        help="run the revision-4 ('M2') owner checks instead of "
+                             "the revision-2 scenario: no unlock anywhere, rename "
+                             "survives a reboot, invite issue/status/cancel")
+    parser.add_argument("--no-restore", action="store_true",
+                        help="--m2 only: leave the device under --rename-to instead of "
+                             "renaming it back to --name (for a one-way rename)")
+    parser.add_argument("--invite-only", action="store_true",
+                        help="--m2 only: issue one invite, print the code and exit "
+                             "without reconnecting, so a phone can use the window")
+    parser.add_argument("--probe", action="store_true",
+                        help="read-only snapshot: bond count, PIN read, invite "
+                             "status. Writes nothing, reboots nothing, so it is "
+                             "safe while a phone is mid-pairing")
+    parser.add_argument("--window-probe", action="store_true",
+                        help="open a handover window, let it drop the link, then "
+                             "reconnect: tells whether the ROM reports a stable "
+                             "peer address across reconnects")
+    parser.add_argument("--window-sec", type=int, default=40, metavar="SEC",
+                        help="duration for --window-probe (default 40)")
+    parser.add_argument("--hidden", action="store_true",
+                        help="like --probe but finds the unit by its FFF0 "
+                             "service UUID, so it still works when restricted "
+                             "visibility has removed the name from the adv")
+    parser.add_argument("--usb-mode", action="store_true",
+                        help="0x30 query: compiled / active / stored USB personality")
+    parser.add_argument("--read-name", action="store_true",
+                        help="diagnostic: print the advertisement name and the live "
+                             "GAP 0x2A00 name, to tell a lost flash write from a "
+                             "stale advertisement")
     parser.add_argument("--name", default="KeyMod", help="BLE name to scan for")
     parser.add_argument("--list", action="store_true",
                         help="only list advertising devices (finds a renamed unit)")
@@ -552,6 +1100,36 @@ def main():
     if args.list:
         asyncio.run(list_devices())
         sys.exit(0)
+
+    if args.m2:
+        report = Report()
+        asyncio.run(run_m2(args, report))
+        sys.exit(report.summary())
+
+    if args.probe:
+        report = Report()
+        asyncio.run(probe_readonly(args, report))
+        sys.exit(report.summary())
+
+    if args.window_probe:
+        report = Report()
+        asyncio.run(window_probe(args, report))
+        sys.exit(report.summary())
+
+    if args.hidden:
+        report = Report()
+        asyncio.run(probe_hidden(args, report))
+        sys.exit(report.summary())
+
+    if args.usb_mode:
+        report = Report()
+        asyncio.run(usb_mode_probe(args, report))
+        sys.exit(report.summary())
+
+    if args.read_name:
+        report = Report()
+        asyncio.run(read_gap_name(args, report))
+        sys.exit(report.summary())
 
     report = Report()
     asyncio.run(run(args, report))

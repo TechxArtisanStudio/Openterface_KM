@@ -278,6 +278,11 @@ USB `0x22 0x02`（[peripheral.c](file:///Users/txa/project/Openterface_KM/APP/pe
 
 ## 13. 测试矩阵
 
+> **历史记录（2026-11-10 版）**。下表的预期值早于「配对即凭据」两代修订：T5 / T7 / T8 / T9
+> 里的「上限 1 / 上限默认 4 / BLE 拒绝 `0x22 0x05`」均已不成立 —— 当前默认上限 8，`0x22 0x05`
+> 在机主链路上可用，`0x22 0x0E` 不再改变权限。现行矩阵见
+> `ble-pairing-and-sharing-mechanism.md` §9 与 `ble-owner-authority-plan-m2-guest-isolation.md` §6。
+
 台架：KeyMod + 2 台 iOS + 2 台 Android + USB 串口（sudo）。逐条对应 §7/§5/§6/§8/§9。
 
 | # | 用例 | 预期 |

@@ -28,27 +28,32 @@ The pairing configuration stores these values in a single Flash record:
 
 ### Default Values (Factory)
 - **Default PIN**: `666666` (`BLE_PAIR_DEFAULT_PIN`)
-- **Default max_bonds**: `4` (`BLE_PAIR_DEFAULT_BONDS`); the hard ceiling is
+- **Default max_bonds**: `8` (`BLE_PAIR_DEFAULT_BONDS`) — the hard ceiling is
   `BLE_SNV_NUM` sectors (8) because the ROM stores one bond per SNV sector.
   A factory reset writes this default back, not the minimum.
 - **No PIN override** by default
 
-### Permission model (2026-12-09, revision 3 / "M1")
+### Permission model (2026-12-09, revision 4 / "M2")
 
-Pairing is the credential: a peer that completed SMP pairing proved it knows the
-pairing code or a valid one-time invite, so `0x02`, `0x04`, `0x07`, `0x0A`,
+Pairing with the long-term code is the credential: a peer that completed SMP
+pairing proved it knows the pairing code, so `0x02`, `0x04`, `0x07`, `0x0A`,
 `0x23`, `0x26`, `0x31` and the BLE-Eth `SET_ECM_IP` / `SET_DEFAULT` frames are
-accepted over USB **and over any bonded BLE link**, with no unlock step.
-`0x22 0x0E` still validates the code but no longer changes permissions; it is
-kept for revision-2 apps and for the M2 guest whitelist.
+accepted over USB **and over an owner BLE link**, with no unlock step.
 
-Revisions 1 and 2 are retired: v1 counted bonds (one share locked the owner
-out), v2 demanded `0x22 0x0E` on every connection (a correctly paired phone got
-`0xE7` even after entering the right code in the pairing dialog). Guest
-isolation — preventing an invite-paired phone from renaming or re-sharing — is
-the subject of `ble-owner-authority-plan-m2-guest-isolation.md`. Read-only
+A link that paired with a **one-time invite** is a guest: it keeps HID, the
+BLE-ETH tunnel and read-only queries, and every management command above is
+refused with `0xE7`. The verdict is latched once, in `Peripheral_PairStateCB`,
+when the bond completes. The guest bond never reaches SNV — issuing an invite
+sets `GAPBOND_BOND_AUTO = FALSE`, so the record lives in RAM and disappears at
+the next power cycle. `0x22 0x0E` still validates the code but changes no
+permissions and cannot upgrade a guest; it is kept for revision-2 apps.
+
+Revisions 1–3 are retired: v1 counted bonds (one share locked the owner out),
+v2 demanded `0x22 0x0E` on every connection (a correctly paired phone got
+`0xE7` even after entering the right code in the pairing dialog), and v3 ("M1")
+gave every bonded link full authority, leaving the guest gap open. Read-only
 `0x03/0x06/0x09` were never gated. See
-`docs/ble-owner-authority-plan-v2-2026-12-09.md`.
+`docs/ble-owner-authority-plan-m2-guest-isolation.md`.
 
 ### PIN Override Operations
 
@@ -124,7 +129,8 @@ case CMD_BLE_SET_NAME:  /* 0x23 - Set BLE device name */
     // Persists to flash at 0x0806D000
 ```
 
-Accepted over USB and over any bonded BLE link (M1). `0x31` with payload `0x00`
+Accepted over USB and over an owner BLE link; a guest (invite-paired) link is
+refused with `0xE7` (M2). `0x31` with payload `0x00`
 behaves the same and resets the name to the board default before rebooting.
 
 The runtime device name is constructed in `APP/peripheral.c::Peripheral_Init()`:

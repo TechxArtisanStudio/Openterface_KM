@@ -13,10 +13,10 @@ No special tools are required for normal use.
 | Item | Default | Notes |
 | --- | --- | --- |
 | Pairing code (PIN) | `666666` | Exactly six digits, `000000` to `999999` |
-| Phones that can be paired | 1 | One phone, exclusive; an advanced USB-only setting raises it |
-| Manage the device from a phone | Any paired phone, or USB | A paired phone has full management rights; there is no separate unlock step (2026-12-09) |
-| Read the current code back | Any paired phone, or USB | Explicit query only, on an encrypted link |
-| Change the code | Any paired phone, or USB | The current code is not required |
+| Phones that can be paired | 8 | A USB-only setting can lower it; the limit governs new pairings only |
+| Manage the device from a phone | Any phone paired with the code, or USB | No separate unlock step (2026-12-09). A **guest** that paired with a one-time code is refused management commands with `E7` |
+| Read the current code back | Any phone paired with the code, or USB | Explicit query only, on an encrypted link; guests are refused (`E7`) |
+| Change the code | Any phone paired with the code, or USB | The current code is not required; guests are refused (`E7`) |
 | Factory reset | BOOT button or command | Removes all phones and restores `666666` |
 
 ## 1. What the pairing code is
@@ -51,8 +51,9 @@ Reconnects use the key stored at that moment and never ask again.
 ### 3.1 Before you start
 
 - The KVM is powered and advertising: the LED blinks slowly (section 9).
-- No other phone is paired. The default limit is one phone; if a slot is
-  occupied, remove the old phone first (section 5) or reset the KVM (section 6).
+- Room for one more phone. The KVM keeps up to eight pairings by default; if the
+  list is full, remove the old phone first (section 5) or reset the KVM
+  (section 6).
 - Bluetooth is on and the phone is within a few meters of the KVM.
 - You know the code currently in effect: `666666` from the factory, or the
   custom code you set later.
@@ -88,6 +89,12 @@ open the notification to enter the code.
 If the owner of the KVM issued a one-time invite code, type it in the same
 pairing dialog. While it is valid the invite replaces the fixed PIN and works
 for exactly one successful pairing; the fixed PIN works again afterwards.
+
+A phone that pairs this way is a **guest**: it can control the KVM and use the
+network tunnel, but it cannot rename the device, change the code, change the
+network settings or re-share it (section 5.1). Its pairing is kept in RAM, so it
+stops working when the KVM is unplugged.
+
 See [Sharing & Invite Codes](https://github.com/TechxArtisanStudio/Openterface_KM/wiki/One-Time-Invite-Code).
 
 ### 3.5 If the code is rejected
@@ -111,10 +118,11 @@ See [Sharing & Invite Codes](https://github.com/TechxArtisanStudio/Openterface_K
 - Changing the code later does not affect phones that are already paired; it
   applies to the next phone that pairs.
 
-**Pair in a private place and change the code immediately.** Until a phone is
-paired, anyone nearby who knows `666666` can take the single pairing slot. Once
-a phone is paired, new pairing requests are rejected until the pairing is
-removed on the KVM side or the KVM is reset.
+**Pair in a private place and change the code immediately.** Anyone nearby who
+knows `666666` can pair while a slot is free, and the default allows eight
+phones. If you lower the limit with the USB command in Appendix A, new pairing
+requests are rejected once it is reached until a phone is removed on the KVM
+side or the KVM is reset.
 
 ## 4. Changing the pairing code
 
@@ -154,7 +162,8 @@ Firmware older than this release does not support the read command.
 
 ## 5. Adding or replacing a phone
 
-By default the KVM accepts one phone at a time. To replace it:
+The KVM keeps up to eight paired phones by default, so a new phone can usually
+just pair alongside the old one. To replace an old phone entirely:
 
 1. On the old phone, use the companion app to remove or unpair the KVM. This
    erases the pairing record on the KVM. If the app does not offer this, perform
@@ -165,9 +174,9 @@ By default the KVM accepts one phone at a time. To replace it:
 
 If the old phone is lost, perform a factory reset (section 6).
 
-If the pairing limit has been raised above one (an advanced USB-only option),
-lowering it again does not remove phones that are already paired. It only
-prevents new pairings. Use the remove/reset function to clear existing phones.
+If the pairing limit is lowered later, phones that are already paired keep
+working. The limit only governs new pairings. Use the remove/reset function to
+clear existing phones.
 
 **Sharing with a temporary phone.** You can share the device by issuing a
 one-time pairing code from a paired phone (or over USB). The phone that pairs
@@ -197,17 +206,23 @@ was still the factory default `666666`. That restriction is gone. A private
 code is still a good idea — it is the only thing standing between your device
 and someone who knows the default — so change it on first use.
 
-What a phone paired with a one-time sharing code can still do is a known gap:
-that phone is indistinguishable from your own at the protocol level, so it is
-not yet restricted. Keep an eye on the plan in
-`ble-owner-authority-plan-m2-guest-isolation.md` before lending the device to
-someone you do not trust. The 5-second BOOT reset (section 6) erases every
-pairing if a device is ever lent out by mistake.
+A phone that paired with a **one-time sharing code** is a guest. It can drive the
+keyboard and mouse, use the network tunnel, and read status, but it cannot rename
+the device, change the pairing code, change the network settings, issue another
+sharing code, or reboot it — those commands are refused with `0xE7`. The verdict
+is decided once, when the phone pairs, and the guest's pairing record is kept in
+RAM only: unplug the device and that phone can no longer connect. See
+`ble-owner-authority-plan-m2-guest-isolation.md` for the full model.
+
+One limit is worth knowing: a guest that disconnects and reconnects **without a
+power cycle** comes back as an ordinary link and regains full authority. Unplug
+and replug the device after lending it if that matters. The 5-second BOOT reset
+(section 6) still erases every pairing if a device is ever lent out by mistake.
 
 ## 6. Factory reset
 
 A factory reset removes every paired phone, clears any custom code, and restores
-the default code `666666` and the single-phone limit.
+the default code `666666` and the default limit of 8 paired phones.
 
 **Models with a BOOT button (KeyMod):**
 
@@ -232,8 +247,8 @@ settings before pairing a new phone.
 | Bluetooth keyboard and mouse input | USB access: plugging in a cable is full control |
 | Bluetooth control commands | The device name and Bluetooth address, which are public |
 | The optional Bluetooth network tunnel | A paired phone itself: whoever holds it can control the KVM |
-| New phones trying to pair while the slot is occupied | Someone who knows the current code before the first pairing |
-| Re-sharing, renaming, network changes and PIN changes from a guest phone | |
+| New phones trying to pair while the bond list is full | Someone who knows the current code before the first pairing |
+| Re-sharing, renaming, network changes and PIN changes from a guest phone | A guest that reconnects without a power cycle (it is treated as an owner) |
 
 The USB port is intentionally not restricted. It is the recovery path if
 Bluetooth access is lost, and physical access to the KVM is already equivalent
@@ -293,18 +308,18 @@ Forget the KVM in the phone's Bluetooth settings, then pair again. On iOS this
 step is required after removing a pairing on the KVM side.
 
 **Can I pair more than one phone?**
-By default, no: one phone, exclusive. An advanced USB-only setting can raise the
-limit to up to eight phones. A higher limit reduces exclusivity, so use it only
-if you really need it. Additional phones normally join through a one-time
-sharing code and are guests: they can control the KVM but cannot change the
-pairing code, rename the device, change the network settings, re-share it, or
-erase it. As of 2026-12-09 every paired phone has full management rights with
-no unlock step; guest restriction is not implemented yet (section 5.1).
+Yes — up to eight phones by default, and each one you pair with the current code
+has full management rights with no unlock step. A guest that joins through a
+one-time sharing code is the exception: it can control the KVM but cannot change
+the pairing code, rename the device, change the network settings, re-share it, or
+erase it. Guests are also temporary — their pairing lives in RAM, so it is gone
+after a power cycle (section 5.1).
 
 **My own phone says "not permitted" for rename or the code.**
-This was the old sharing gate (revision 1/2). Current firmware accepts those
-commands from any paired phone. If a unit still refuses, it is running older
-firmware — reflash it, there is nothing to reset.
+Current firmware accepts those commands from any phone you paired with the code.
+If *your* phone is refused, the unit is running firmware older than 2026-12-09 —
+reflash it, there is nothing to reset. If the refusal is on a phone you shared
+with using a one-time code, it is working as intended.
 
 ---
 
@@ -341,7 +356,8 @@ Notes:
 - The code payload is always the sub-command `04` followed by six ASCII digits.
   For example, `123456` is `31 32 33 34 35 36`.
 - `0E` takes the same six ASCII digits. **Since M1 (2026-12-09) it changes no
-  permissions** — a paired phone already has full rights — but it still
+  permissions** — a phone paired with the code already has full rights, and a
+  guest cannot be upgraded by it — but it still
   validates the code and still answers `E7` for a wrong code, after five
   consecutive wrong codes on one connection, and on any path where the frame
   cannot be attributed to a single connection (for example a command split
@@ -365,7 +381,7 @@ Status values:
 | `00` | Success |
 | `E3` | Unsupported command |
 | `E5` | Invalid parameter |
-| `E7` | Not permitted. Current firmware (M1) has no management gate, so this only appears on older firmware or for a wrong `0E` code |
+| `E7` | Not permitted. Returned on a **guest** link (paired with a one-time code) for management commands, for a wrong `0E` code, and for a frame whose connection cannot be identified |
 | `E9` | Flash erase failed |
 | `EA` | Flash program failed |
 | `EB` | Flash verification failed |

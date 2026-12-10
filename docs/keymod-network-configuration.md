@@ -170,12 +170,13 @@ sudo ipconfig set en20 DHCP
 ```
 
 - Each change writes flash. Avoid frequent changes in automated loops.
-- **Authority (2026-12-09, revision 3 / "M1"):** address changes over BLE are
-  accepted from any bonded link — pairing already proved the peer knows the
-  pairing code or a valid invite. No unlock step. CH9329 `0x26` and BLE-ETH
-  `SET_ECM_IP` / `SET_DEFAULT` therefore succeed from the phone. Read commands
-  (`0x27`, `GET_ECM_IP`, `GET_DEFAULT`) are unaffected. Guest isolation (keeping
-  an invite-paired phone from changing addresses) is deferred to the M2 plan:
+- **Authority (2026-12-09, revision 4 / "M2"):** address changes over BLE are
+  accepted from an **owner** link — one that paired with the long-term code —
+  because pairing already proved the peer knows the code. No unlock step. CH9329
+  `0x26` and BLE-ETH `SET_ECM_IP` / `SET_DEFAULT` therefore succeed from the
+  owner's phone. A **guest** link (paired with a one-time invite) is refused with
+  `0xE7` (`BLE_ETH_STATUS_DENIED` for BLE-ETH). Read commands (`0x27`,
+  `GET_ECM_IP`, `GET_DEFAULT`) are unaffected and work on both:
   [ble-owner-authority-plan-m2-guest-isolation.md](ble-owner-authority-plan-m2-guest-isolation.md).
 
 ### 2.6 Firmware-Side Parameters

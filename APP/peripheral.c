@@ -251,6 +251,68 @@ static uint16_t g_current_link = GAP_CONNHANDLE_INIT;
  * next peer that reuses the handle. */
 static uint16_t g_authorized_link = GAP_CONNHANDLE_INIT;
 
+/* M2: link that finished SMP pairing while a one-time invite code was live.
+ * Such a peer is a guest: it keeps the KVM path (HID / BLE-Eth) but every
+ * management command is refused. The handle is remembered for the lifetime of
+ * that link only — dropping the link clears it, which is safe because a guest
+ * bond never reaches SNV (see g_guest_ram_mode) and therefore cannot come back
+ * after a power cycle. */
+static uint16_t g_guest_link = GAP_CONNHANDLE_INIT;
+
+/* M2: set once 0x22 0x0A has handed out an invite code. From that point the
+ * bond manager stops persisting to SNV, so the guest's bond lives in RAM and
+ * disappears with the power rail. It stays set until the next boot or a
+ * factory reset: restoring GAPBOND_BOND_AUTO early would let a later bond
+ * update flush the whole RAM table — guest included — back to Flash. */
+static uint8_t g_guest_ram_mode = 0;
+
+/* M2: set the moment an invite actually produced a bond. From then on
+ * g_guest_ram_mode is latched for the rest of the power cycle — see
+ * Peripheral_ClearInvite(). */
+static uint8_t g_guest_bond_seen = 0;
+
+/* Handle that is running SMP right now. The ROM reports PAIRING_STATE_BONDED
+ * both when a bond is created *and* when an already-bonded peer reconnects, so
+ * BONDED alone cannot separate a guest from the owner coming back. STARTED can:
+ * it only fires when SMP actually runs. */
+static uint16_t g_pairing_link = GAP_CONNHANDLE_INIT;
+
+/* Bond count captured when the invite was issued. A reconnect leaves it alone;
+ * a new bond — owner or guest — moves it up. Used as a second opinion for
+ * Peripheral_IsNewBond(). */
+static uint8_t g_invite_bond_base = 0;
+
+/* M2: identity of the guest, captured at pairing time so the verdict outlives
+ * the link it was made on. iOS routinely drops and reopens the GATT link right
+ * after SMP, and a verdict keyed on the connection handle alone dies with the
+ * old link — the guest then comes back holding owner rights. Measured on
+ * KeyMod-T: the invited phone renamed the unit seconds after pairing, because
+ * the rename ran on a handle the verdict never reached. The address lives in
+ * RAM beside the verdict and dies with the power cycle, exactly like the bond
+ * it describes. */
+static uint8_t g_guest_addr[B_ADDR_LEN] = {0};
+static uint8_t g_guest_addr_valid = 0;
+
+/* Peer address SMP is running against, taken from PasscodeCB. The pairing
+ * callback itself only hands back a handle, so this is the one place the
+ * guest's address can be learned. */
+static uint8_t g_pairing_addr[B_ADDR_LEN] = {0};
+
+/* Link that queued the bytes currently sitting in RingMemBLE. The drain runs
+ * in the USB task context, long after the BLE handler returned, so without
+ * this the gate would see an untraceable frame and could not tell an owner's
+ * split command from a guest's. */
+static uint16_t g_ring_link = GAP_CONNHANDLE_INIT;
+
+/* Set when a factory reset had to be requested while a link was up.
+ * GAPBOND_ERASE_ALLBONDS is deferred by the ROM until every link is gone, so
+ * erasing and rebooting in the same breath lost the erase and the old bonds
+ * came back after the reset (observed on KeyMod-T: 0x22 0x02 answered 0x00 but
+ * the bond count stayed at 2). The flag keeps SBP_SYSTEM_RESET_EVT from
+ * rebooting until the links are down and the erase has actually landed. */
+static uint8_t g_erase_bonds_pending = 0;
+static uint8_t g_erase_retries = 0;
+
 /* Brute-force guard. The PIN is six digits (10^6 values) and a guest link is
  * encrypted, so without a cap a guest could simply enumerate it. Five wrong
  * tries retire the link; reconnecting resets the counter. */
@@ -521,38 +583,81 @@ void Peripheral_SetCurrentLink(uint16_t conn_handle)
 }
 
 /*********************************************************************
+ * @fn      Peripheral_GetRingLink
+ *
+ * @brief   Link that owns the bytes queued in RingMemBLE, for the deferred
+ *          path that parses them from the USB task. Returns PERIPHERAL_NO_LINK
+ *          when nothing is queued or the link has since dropped (handles are
+ *          reused, so a stale one must never be trusted).
+ *
+ * @return  connection handle, or PERIPHERAL_NO_LINK
+ */
+uint16_t Peripheral_GetRingLink(void)
+{
+    if (g_ring_link == GAP_CONNHANDLE_INIT) {
+        return PERIPHERAL_NO_LINK;
+    }
+    if (g_ring_link != peripheralConnList.connHandle &&
+        g_ring_link != g_second_conn_handle) {
+        return PERIPHERAL_NO_LINK;
+    }
+    return g_ring_link;
+}
+
+/*********************************************************************
  * @fn      Peripheral_AuthorityAllowed
  *
  * @brief   Gate for credential / identity / configuration commands over BLE.
  *          USB is always trusted (plugging in is proof of possession and the
- *          recovery path). Over BLE a link carries authority only after it
- *          proved knowledge of the long-term PIN with 0x22 0x0E: a guest
- *          bonded with the one-time invite code never learns that PIN, so it
- *          cannot unlock, while the owner's other devices can.
+ *          recovery path). Over BLE only the link that paired with a one-time
+ *          invite code is refused; every other link — in practice the phones
+ *          and computers that paired with the long-term PIN — is allowed.
  *
- *          Links that did not unlock keep the legacy rule (exactly one bond)
- *          so an owner whose app predates 0x0E still works on a unit that has
- *          never been shared. Frames whose origin link is unknown fail
- *          closed: a guest could otherwise split a frame so it lands in the
- *          deferred ring and is parsed with no link attached.
+ *          See the history note below for why the earlier criteria (bond
+ *          count, then a PIN unlock) were dropped.
  */
 uint8_t Peripheral_AuthorityAllowed(void)
 {
+    uint8_t link_known;
+
     /* M1 (2026-12-09): pairing is the credential. A peer that finished SMP
      * pairing already proved it knows either the long-term PIN or a valid
-     * one-time invite code, so every bonded link gets full authority again.
+     * one-time invite code, so a bonded link needs no second proof.
      *
      * v1 counted bonds and locked the owner out on the first share. v2 asked
      * every link to re-prove the PIN with 0x22 0x0E, which turned "already
      * paired" into "not trusted" and made rename/invite look broken on a
-     * shared unit. Both are gone; guest isolation moves to a whitelist of the
-     * addresses that paired with an invite (see the M2 plan), not to a gate.
+     * shared unit. Both are gone.
      *
-     * The unlock bookkeeping is kept intact so M2 can reuse it: g_authorized_link
-     * is still set by 0x22 0x0E and cleared on disconnect.
+     * M2 (2026-12-09): the one distinction that is still meaningful is the
+     * one the device witnesses at pairing time. Widget a one-time invite and
+     * the bond is a guest; use the long-term PIN and it is the owner. The
+     * guest handle is recorded in Peripheral_PairStateCB and cleared when the
+     * link drops, so this is a per-link property, not a per-connection proof.
      */
+    link_known = (g_current_link != GAP_CONNHANDLE_INIT &&
+                  g_current_link != PERIPHERAL_NO_LINK) ? 1u : 0u;
+
+    if (Peripheral_GetBleCh9329Response() == BLE_CH9329_RESP_USB)
+    {
+        /* USB, or a frame dispatched synchronously inside a BLE write that
+         * already carried its link. Untagged means the USB wire. */
+        if (!link_known || g_current_link != g_guest_link)
+        {
+            return 1u;
+        }
+        return 0u;
+    }
+    if (!link_known)
+    {
+        /* BLE frame whose link cannot be named: the deferred ring path, or one
+         * that arrived after its link dropped. Fails closed — this is the
+         * escape route a guest would otherwise use by splitting a frame so it
+         * is parsed later with no owner attached. */
+        return 0u;
+    }
     (void)g_authorized_link;
-    return 1u;
+    return (g_current_link == g_guest_link) ? 0u : 1u;
 }
 
 /*********************************************************************
@@ -608,9 +713,13 @@ static void Peripheral_RefreshPairingMode(void)
     /* Pairing is accepted exactly while a bond slot is free. Existing bonds
      * keep reconnecting: they encrypt from a stored LTK and never send a
      * pairing request, so NO_PAIRING does not touch them. Sharing the device
-     * with another phone therefore requires a free slot, which the default
-     * four-slot configuration provides. */
-    pairMode = (bondCount >= BLE_PairConfig_GetMaxBonds())
+     * with another phone therefore requires a free slot.
+     *
+     * A live invite bypasses the limit on purpose. Since M2 the guest's bond
+     * is never written to SNV, so it occupies no slot at all; refusing the
+     * pairing because the owner's slots are full would break sharing on a
+     * unit that is already shared with everyone it can hold. */
+    pairMode = ((bondCount >= BLE_PairConfig_GetMaxBonds()) && !Peripheral_InviteActive())
                    ? GAPBOND_PAIRING_MODE_NO_PAIRING
                    : GAPBOND_PAIRING_MODE_WAIT_FOR_REQ;
     (void)GAPBondMgr_SetParameter(GAPBOND_PERI_PAIRING_MODE, sizeof(uint8_t), &pairMode);
@@ -768,6 +877,18 @@ static void Peripheral_ClearInvite(void)
     g_inviteToken = 0;
     g_inviteExpireTicks = 0;
     g_inviteValid = 0;
+    /* M2: an invite that expired or was cancelled never produced a guest, so
+     * bond persistence can go back to the ROM default right away — there is
+     * nothing in RAM to protect. Once a guest bond exists it stays off until
+     * reboot or a factory reset: a later bond update could otherwise flush
+     * the whole RAM table — guest included — into SNV, and the guest would
+     * survive the power cycle this design depends on. */
+    if (g_guest_ram_mode && !g_guest_bond_seen)
+    {
+        uint8_t bond_auto = TRUE;
+        (void)GAPBondMgr_SetParameter(GAPBOND_BOND_AUTO, sizeof(uint8_t), &bond_auto);
+        g_guest_ram_mode = 0;
+    }
 }
 
 static uint8_t Peripheral_InviteActive(void)
@@ -915,13 +1036,44 @@ static void Peripheral_PasscodeCB(uint8_t *deviceAddr, uint16_t connectionHandle
 {
     uint32_t passcode;
 
-    (void)deviceAddr;
     (void)uiInputs;
     (void)uiOutputs;
+
+    /* Remember who is pairing: the state callback only reports a handle, and
+     * the handle is gone by the time the guest reconnects. The compare is on
+     * the six address bytes alone — PasscodeCB gets no address type. */
+    if (deviceAddr != NULL)
+    {
+        tmos_memcpy(g_pairing_addr, deviceAddr, B_ADDR_LEN);
+        g_pairing_link = connectionHandle;
+    }
 
     passcode = Peripheral_InviteActive() ? g_inviteToken
                                          : BLE_PairConfig_GetEffectivePin();
     (void)GAPBondMgr_PasscodeRsp(connectionHandle, SUCCESS, passcode);
+}
+
+/*********************************************************************
+ * @fn      Peripheral_IsNewBond
+ *
+ * @brief   Did this pairing create a bond, or did an existing one just get
+ *          reused? Only a new bond can be evidence of a guest.
+ *
+ * @return  1 when SMP ran on this handle, or the bond table grew since the
+ *          invite was issued.
+ */
+static uint8_t Peripheral_IsNewBond(uint16_t connectionHandle)
+{
+    uint8_t count = 0;
+
+    if (g_pairing_link == connectionHandle)
+    {
+        return 1u;
+    }
+    /* Fallback for a stack that skips STARTED: a new bond grows the table, a
+     * reconnect leaves it where it was. */
+    (void)GAPBondMgr_GetParameter(GAPBOND_BOND_COUNT, &count);
+    return (count > g_invite_bond_base) ? 1u : 0u;
 }
 
 /*********************************************************************
@@ -934,16 +1086,48 @@ static void Peripheral_PasscodeCB(uint8_t *deviceAddr, uint16_t connectionHandle
  */
 static void Peripheral_PairStateCB(uint16_t connectionHandle, uint8_t state, uint8_t status)
 {
-    (void)connectionHandle;
-
-    if (state == GAPBOND_PAIRING_STATE_BONDED && status == SUCCESS)
+    if (state == GAPBOND_PAIRING_STATE_STARTED)
     {
-        /* The second phone is now a permanent member: consume the one-time
-         * invite, close the handover window (so the previous owner's
-         * reconnect is no longer refused) and let the normal policy resume.
-         * The link is still up, so the advertising change applies on
-         * disconnect. */
-        Peripheral_ClearInvite();
+        /* SMP is running on this handle, so whatever bond comes out of it is
+         * new. A reconnect that reuses an existing bond never gets here — but
+         * the ROM *does* report PAIRING_STATE_BONDED for it, which is why the
+         * guest verdict cannot be taken from BONDED alone (measured on
+         * KeyMod-T: the owner's own phone reconnected during an invite window
+         * and was judged a guest, losing rename and re-share). */
+        g_pairing_link = connectionHandle;
+        return;
+    }
+
+    if ((state == GAPBOND_PAIRING_STATE_COMPLETE ||
+         state == GAPBOND_PAIRING_STATE_BONDED) && status == SUCCESS)
+    {
+        /* M2: the credential used at this exact moment is the only guest
+         * evidence the device will ever have. A live invite plus a pairing
+         * that actually ran means this peer joined as a guest, so its link is
+         * marked and every management command on it is refused; the KVM path
+         * is left alone.
+         *
+         * Both COMPLETE and BONDED count as "the pairing finished". 0x22 0x0A
+         * arms GAPBOND_BOND_AUTO=0, and a stack that stops persisting is free
+         * to stop reporting the flash-save stages — the guest verdict must not
+         * hang on which of the two callbacks arrives. The handle alone is not
+         * enough either: iOS reopens the GATT link right after SMP, so the
+         * peer address is recorded here and re-applied on every new link in
+         * Peripheral_LinkEstablished().
+         *
+         * Consume the invite only when a new bond really appeared: an owner
+         * reconnect in the middle of a share must not burn the code the guest
+         * is about to use. The handover window closes either way. The link is
+         * still up, so advertising changes apply on disconnect. */
+        if (Peripheral_InviteActive() && Peripheral_IsNewBond(connectionHandle))
+        {
+            g_guest_link = connectionHandle;
+            g_guest_bond_seen = 1;
+            tmos_memcpy(g_guest_addr, g_pairing_addr, B_ADDR_LEN);
+            g_guest_addr_valid = 1;
+            Peripheral_ClearInvite();
+        }
+        g_pairing_link = GAP_CONNHANDLE_INIT;
         Peripheral_CloseHandoverWindow();
         g_ble_led_state = 5; /* pairing succeeded */
         tmos_start_task(Peripheral_TaskID, SBP_PAIR_LED_EVT, PERIPHERAL_PAIR_FEEDBACK_TICKS);
@@ -953,6 +1137,13 @@ static void Peripheral_PairStateCB(uint16_t connectionHandle, uint8_t state, uin
     }
     else if (state == GAPBOND_PAIRING_STATE_COMPLETE && status != SUCCESS)
     {
+        /* A failed pairing must not leave a handle looking like "SMP is
+         * running on it": the next BONDED on that handle is a plain reconnect
+         * and could otherwise be mistaken for a fresh guest. */
+        if (g_pairing_link == connectionHandle)
+        {
+            g_pairing_link = GAP_CONNHANDLE_INIT;
+        }
         g_ble_led_state = 6; /* wrong PIN or rejected pairing */
         tmos_start_task(Peripheral_TaskID, SBP_PAIR_LED_EVT, PERIPHERAL_PAIR_FEEDBACK_TICKS);
     }
@@ -970,12 +1161,32 @@ static void Peripheral_PairStateCB(uint16_t connectionHandle, uint8_t state, uin
 void Peripheral_FactoryResetSecurity(void)
 {
     uint8_t auto_sync = TRUE;
+    uint8_t bond_auto = TRUE;
+    uint8_t links_up;
+
+    links_up = (peripheralConnList.connHandle != GAP_CONNHANDLE_INIT ||
+                g_second_conn_handle != GAP_CONNHANDLE_INIT) ? 1u : 0u;
 
     (void)GAPBondMgr_SetParameter(GAPBOND_ERASE_ALLBONDS, 0, NULL);
+    /* The ROM defers that erase while a link is active. Remember the debt so
+     * the reset path can settle it after the links drop instead of rebooting
+     * over an unerased SNV. */
+    g_erase_bonds_pending = links_up;
     /* Re-sync with an empty bond table, dropping stale white-list / resolving
      * list entries from the previous owner. */
     (void)GAPBondMgr_SetParameter(GAPBOND_AUTO_SYNC_WL, sizeof(auto_sync), &auto_sync);
     (void)GAPBondMgr_SetParameter(GAPBOND_AUTO_SYNC_RL, sizeof(auto_sync), &auto_sync);
+    /* M2: a reset wipes both the RAM bonds and the guest bookkeeping, so
+     * persistence goes back to the ROM default. */
+    (void)GAPBondMgr_SetParameter(GAPBOND_BOND_AUTO, sizeof(uint8_t), &bond_auto);
+    g_guest_ram_mode = 0;
+    g_guest_bond_seen = 0;
+    g_guest_link = GAP_CONNHANDLE_INIT;
+    g_pairing_link = GAP_CONNHANDLE_INIT;
+    g_invite_bond_base = 0;
+    g_guest_addr_valid = 0;
+    tmos_memset(g_guest_addr, 0, B_ADDR_LEN);
+    tmos_memset(g_pairing_addr, 0, B_ADDR_LEN);
     (void)BLE_PairConfig_ResetAll();
     Peripheral_ClearInvite();
     Peripheral_CloseHandoverWindow();
@@ -1306,6 +1517,40 @@ uint16_t Peripheral_ProcessEvent(uint8_t task_id, uint16_t events)
 
     if(events & SBP_SYSTEM_RESET_EVT)
     {
+        /* A pending bond erase has to settle before the reboot, otherwise the
+         * ROM drops it and the old bonds survive the factory reset. Drop the
+         * links first, then erase once the stack reports no connection. */
+        if (g_erase_bonds_pending)
+        {
+            if (++g_erase_retries > 20u)
+            {
+                /* The link refuses to go away (should not happen). Reboot
+                 * anyway rather than leave the unit stuck; the erase is
+                 * retried on the next factory reset. */
+                g_erase_bonds_pending = 0;
+                g_erase_retries = 0;
+            }
+            else if (peripheralConnList.connHandle != GAP_CONNHANDLE_INIT)
+            {
+                (void)GAPRole_TerminateLink(peripheralConnList.connHandle);
+                (void)tmos_start_task(Peripheral_TaskID, SBP_SYSTEM_RESET_EVT, 320);
+                return (events ^ SBP_SYSTEM_RESET_EVT);
+            }
+            else if (g_second_conn_handle != GAP_CONNHANDLE_INIT)
+            {
+                (void)GAPRole_TerminateLink(g_second_conn_handle);
+                (void)tmos_start_task(Peripheral_TaskID, SBP_SYSTEM_RESET_EVT, 320);
+                return (events ^ SBP_SYSTEM_RESET_EVT);
+            }
+            if (g_erase_bonds_pending)
+            {
+                g_erase_bonds_pending = 0;
+                g_erase_retries = 0;
+                (void)GAPBondMgr_SetParameter(GAPBOND_ERASE_ALLBONDS, 0, NULL);
+                (void)tmos_start_task(Peripheral_TaskID, SBP_SYSTEM_RESET_EVT, 160);
+                return (events ^ SBP_SYSTEM_RESET_EVT);
+            }
+        }
         /* System reset after BLE notification has been sent */
         NVIC_SystemReset();
         return (events ^ SBP_SYSTEM_RESET_EVT);
@@ -1523,6 +1768,27 @@ static void Peripheral_LinkEstablished(gapRoleEvent_t *pEvent)
     uint8_t is_owner = Peripheral_IsOwnerAddr(event->devAddrType, event->devAddr);
     uint8_t window = Peripheral_WindowOpen();
 
+    /* M2: the guest verdict has to survive the link it was made on. iOS drops
+     * and reopens the GATT link right after SMP, and a reconnected guest comes
+     * back on a fresh handle with no evidence attached — the invite is already
+     * spent, so nothing else identifies it and it would be handed owner rights
+     * (measured on KeyMod-T: the invited phone renamed the unit seconds after
+     * pairing).
+     *
+     * The recorded address is the only handle-independent identity available,
+     * so it is re-checked here. Benchmark result that must stay in mind: on
+     * macOS the reported peer address does *not* survive a reconnect — opening
+     * a handover window and reconnecting was accepted instead of terminated,
+     * i.e. Peripheral_IsOwnerAddr() saw a different address. A privacy address
+     * that rotates between connections makes this check a no-op rather than a
+     * wrong verdict, so it is kept as a best-effort net for stacks that do
+     * report a stable identity address, and the design must not depend on it. */
+    if (g_guest_addr_valid &&
+        tmos_memcmp(g_guest_addr, event->devAddr, B_ADDR_LEN) == TRUE)
+    {
+        g_guest_link = event->connectionHandle;
+    }
+
     // See if already connected
     if(peripheralConnList.connHandle != GAP_CONNHANDLE_INIT)
     {
@@ -1592,6 +1858,20 @@ static void Peripheral_LinkTerminated(gapRoleEvent_t *pEvent)
     {
         g_unlock_fail_link = GAP_CONNHANDLE_INIT;
         g_unlock_fails = 0;
+    }
+    /* M2: the guest verdict belongs to the link, and handles are reused. A
+     * guest that reconnects before the power cycle comes back on a new handle
+     * — indistinguishable from an owner at this layer, which is the accepted
+     * limit of the RAM-bond design (see the M2 plan). Clearing here keeps a
+     * reused handle from inheriting the verdict of the peer that owned it
+     * before. */
+    if (event->connectionHandle == g_guest_link)
+    {
+        g_guest_link = GAP_CONNHANDLE_INIT;
+    }
+    if (event->connectionHandle == g_pairing_link)
+    {
+        g_pairing_link = GAP_CONNHANDLE_INIT;
     }
 
     if(event->connectionHandle == peripheralConnList.connHandle)
@@ -1968,6 +2248,7 @@ void ble_usb_ServiceEvt(uint16_t connection_handle, ble_usb_evt_t *p_evt)
                 }
                 else
                 {
+                    g_ring_link = connection_handle;
                     tmos_set_event(Peripheral_TaskID, SBP_PROCESS_BLEDATA_EVT);
                 }
             }
@@ -2315,9 +2596,8 @@ void Peripheral_SecurityCommand(uint8_t addr, uint8_t cmd_code, uint8_t *pdata, 
             return;
 
         case 0x0A:  /* Issue a one-time invite passkey */
-            /* The gate call stays so M2 can reinstate guest isolation here with
-             * a whitelist lookup instead of a blanket deny; under M1 it always
-             * allows and the real preconditions are checked below. */
+            /* Only the owner may hand out a code: a guest that got in with one
+             * is refused here, so a share cannot be re-shared. */
             if (!Peripheral_AuthorityAllowed()) {
                 status = STATUS_ERR_DENIED;
                 CH9329_SendResponse(addr, cmd_code, &status, 1, 0);
@@ -2338,6 +2618,26 @@ void Peripheral_SecurityCommand(uint8_t addr, uint8_t cmd_code, uint8_t *pdata, 
             g_inviteToken = tmos_rand() % 1000000u;
             g_inviteExpireTicks = TMOS_GetSystemClock() + (uint32_t)ttl * TMOS_TICKS_PER_SEC;
             g_inviteValid = 1;
+            /* Snapshot the bond table so a later BONDED can be classified: a
+             * count above this base means the invite really produced a bond. */
+            {
+                uint8_t bond_base = 0;
+                (void)GAPBondMgr_GetParameter(GAPBOND_BOND_COUNT, &bond_base);
+                g_invite_bond_base = bond_base;
+                g_pairing_link = GAP_CONNHANDLE_INIT;
+            }
+            /* M2: from here on the bond manager keeps new bonds in RAM instead
+             * of SNV, so whoever pairs with this code leaves nothing behind
+             * once the power rail drops. Armed at issue time rather than at the
+             * pairing itself because the two are seconds apart and a bond that
+             * lands in between must not be persisted either. Restored by
+             * Peripheral_ClearInvite() only if no guest bond was ever created;
+             * see the comment there. */
+            {
+                uint8_t bond_auto = FALSE;
+                (void)GAPBondMgr_SetParameter(GAPBOND_BOND_AUTO, sizeof(uint8_t), &bond_auto);
+                g_guest_ram_mode = 1;
+            }
             /* Issuing the code IS the handover trigger. On a live link the
              * handover window opens right away with the default duration,
              * dropping the old link ~400 ms after this response leaves: a
