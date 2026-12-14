@@ -141,26 +141,26 @@ build_firmware() {
     local config effective_mode
 
     config=$(make --no-print-directory ${make_args} show-config)
-    effective_mode=$(printf '%s\n' "${config}" \
-        | sed -n 's/.*USB_WORK_MODE=\([a-z0-9_]*\).*/\1/p')
 
-    # A bridge mode compiles every bridge descriptor into the image when
-    # USB_WORK_MODE_RUNTIME_PROFILES is on, and on BOARD_VERSION=3 that
-    # overflows RAM (bss runs into the stack). CI has pinned the flag to 0 since
-    # the mode-8 work; do the same here for any bridge mode — ECM overflows just
-    # as mode 8 did — unless the caller asked for something else, so a local
-    # build matches the artifact that gets flashed.
+    # USB_WORK_MODE_RUNTIME_PROFILES=1 compiles every descriptor variant of the
+    # mode into the image, and the mode-8 NCM work made that overflow RAM on
+    # every board (bss runs into the stack). CI pins the flag to 0 for all five
+    # products; do the same here unless the caller asked for something else, so
+    # a local build matches the artifact that gets flashed. minikvm is pinned
+    # too: it is not a *_bridge mode, and it is the board that actually broke
+    # when the NCM code landed.
     if [[ " ${EXTRA_MAKE_ARGS} " != *" USB_WORK_MODE_RUNTIME_PROFILES="* ]]; then
-        case "${effective_mode}" in
-            *_bridge)
-                make_args="${make_args} USB_WORK_MODE_RUNTIME_PROFILES=0"
-                config=$(make --no-print-directory ${make_args} show-config)
-                echo -e "${YELLOW}ℹ Bridge mode: USB_WORK_MODE_RUNTIME_PROFILES=0 (matches CI; runtime profiles overflow RAM)${NC}"
-                ;;
-        esac
+        make_args="${make_args} USB_WORK_MODE_RUNTIME_PROFILES=0"
+        config=$(make --no-print-directory ${make_args} show-config)
+        echo -e "${YELLOW}ℹ USB_WORK_MODE_RUNTIME_PROFILES=0 (matches CI; runtime profiles overflow RAM)${NC}"
     fi
 
     echo "  ${config}"
+
+    # Resolved USB work mode, read from the final config: it drives the NCM note
+    # below and the -ecm output suffix.
+    effective_mode=$(printf '%s\n' "${config}" \
+        | sed -n 's/.*USB_WORK_MODE=\([a-z0-9_]*\).*/\1/p')
 
     # Mode 8 carries no CDC-ACM interface, so a KeyMod Plus image built for NCM
     # enumerates without the host COM port that tools/kvmgo_tool.py and
