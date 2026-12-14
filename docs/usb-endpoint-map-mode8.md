@@ -2,11 +2,13 @@
 
 Status: **Reference**
 Applies to: `USB_WORK_MODE=hid_ncm_bridge` (mode 8), `PRODUCT=keymod-plus`
-Describes: firmware tree at `4aa479b` (2026-11-26)
+Describes: firmware tree at `977b042` (2026-12-14)
 
 This is the endpoint-level map of mode 8: which endpoint does what, in which
-buffer, behind which descriptor. What the link *does* with the frames (DHCP, the
-one-shot DNS greeting, the portal, forwarding rules) lives in
+buffer, behind which descriptor. It stays deliberately at that level — the
+architecture, the data path and the interrupt model are in
+[ncm-architecture.md](ncm-architecture.md); what the link *does* with the frames
+(DHCP, the one-shot DNS greeting, the portal, forwarding rules) lives in
 [ncm-bridge.md](ncm-bridge.md) and is not repeated here.
 
 Descriptor lengths below are asserted at compile time by the
@@ -370,7 +372,10 @@ image and leaves only the mode 8 descriptor paths.
 `build.sh` does both of those by itself — `./build.sh keymod-plus` is already mode 8 with
 `USB_WORK_MODE_RUNTIME_PROFILES=0` since CDC-NCM became the KeyMod default (2026-11-28), and
 `--ecm` builds the other transport. The raw `make` above stays spelled out so it works without
-the script.
+the script. Since `977b042` the profiles pin is unconditional for all five products; it used to
+fire only for `*_bridge` modes, which left `minikvm` — not a bridge mode, and the board that
+actually broke when the NCM code landed — linking the profiles-on configuration that CI never
+uses.
 
 Flash with the device in ISP mode (USB ID `4348:55e0`):
 

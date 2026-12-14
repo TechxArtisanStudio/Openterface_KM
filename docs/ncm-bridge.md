@@ -525,6 +525,10 @@ Expected: the first four answers are `192.168.20.1`, the fifth is empty
 
 ## 11. Related documents
 
+Start one level up — [ncm-architecture.md](ncm-architecture.md) is the entry
+point: the two controllers, the frame-to-NTB data path, the interrupt model and
+the memory cost. This document picks up where that one stops.
+
 Canonical:
 
 * [portal-and-file-access.md](portal-and-file-access.md) — host-side portal,

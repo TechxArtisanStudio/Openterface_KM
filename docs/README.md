@@ -14,6 +14,7 @@ Start with the document that matches your job, not with the folder listing.
 |---|---|
 | build and flash the firmware | [build-and-flash-guide.md](build-and-flash-guide.md), then [build-flash-cycle.md](build-flash-cycle.md) |
 | understand the USB device the firmware presents | [controllable-usb-endpoint-modes.md](controllable-usb-endpoint-modes.md) |
+| understand how the NCM bridge works end to end (two ports, data path, interrupts) | [ncm-architecture.md](ncm-architecture.md) |
 | choose between the ECM (mode 7) and NCM (mode 8) bridges | [cdc-ecm-vs-cdc-ncm.md](cdc-ecm-vs-cdc-ncm.md) |
 | work on the NCM side channel (DHCP, DNS, portal) | [ncm-bridge.md](ncm-bridge.md) |
 | reach files from the target PC | [portal-and-file-access.md](portal-and-file-access.md) |
@@ -28,6 +29,8 @@ Two documents are **canonical** and supersede a pile of older notes:
 `ncm-bridge.md` (firmware side of the network link) and
 `portal-and-file-access.md` (host services and the zero-install contract).
 Everything they replace is still in the tree, marked *Superseded*, for history.
+`ncm-architecture.md` sits above both on the NCM side: read it first for the
+architecture, the data path and the interrupt model, then follow it down.
 
 ---
 
@@ -81,6 +84,7 @@ for the WCH MounRiver Studio flow.
 
 | Document | Status | Covers |
 |---|---|---|
+| **[ncm-architecture.md](ncm-architecture.md)** | **Reference** | entry point: the two controllers, frame-to-NTB data path, identity/addresses, interrupt model and priority split, memory cost, limits |
 | **[ncm-bridge.md](ncm-bridge.md)** | **Canonical** | address plan, data path, DHCP options, one-shot DNS greeting, diagnostics, limits |
 | [ncm-tmos-scheduling.md](ncm-tmos-scheduling.md) | Reference | how the bridge and the BLE stack share the main loop, why loss appears with the radio on, fix options |
 | **[portal-and-file-access.md](portal-and-file-access.md)** | **Canonical** | host services (nginx/dnsmasq/file manager/wsdd), WebDAV, SMB, zero-install contract |

@@ -4,7 +4,8 @@ Status: **reference** (source analysis plus bench measurements on hardware)
 Applies to: `USB_WORK_MODE=hid_ncm_bridge` (mode 8) with `ENABLE_BLE=1`
 Analysed: 2026-11-27, firmware `04a26d7` by disassembling
 `output/openterface-km-firmware-kvmgo.elf`; measurements extended after the
-scheduling changes in this document.
+scheduling changes in this document. The interrupt priorities were re-derived
+from the tree on 2026-12-14 (`f4e1536`) — see §"Interrupts".
 
 This note answers two questions: when the radio is enabled, what delays the NCM
 bridge, and why does the damage show up as packet loss instead of latency.
@@ -113,37 +114,61 @@ hard floor on how often this work arrives.
 | Source | Handler | What it touches |
 |---|---|---|
 | Radio / link layer | `BB_IRQHandler` → `BB_IRQLibHandler`, `LLE_IRQHandler` (RAM stub) | BLE controller state |
-| USB device (host side) | `USBFS_IRQHandler` (`APP/ch32v20x_usbfs_device.c`) | EP3/EP4/EP5/EP6/EP7 |
+| USB device — target port | `USBFS_IRQHandler` (`APP/ch32v20x_usbfs_device.c`) | EP1..EP4 HID, EP5/EP6/EP7 NCM |
+| USB device — host port | `USB_LP_CAN1_RX0_IRQHandler` (`APP/USBLIB/CONFIG/hw_config.c`) | EP3/EP4/EP5 NCM |
 | 1 ms tick / RGB | `TIM2_IRQHandler` | `systick_ms`, LED |
 
-Priority is programmed in exactly one place: `Systick_Init()` puts TIM2 at
-preemption priority 1. The USB device interrupt is only `NVIC_EnableIRQ`d
-(`ch32v20x_usbfs_device.c:725`) and the radio interrupt is enabled inside the
-BLE library, so both keep the reset priority of 0. `NVIC_PriorityGroup_1` gives
-one bit of preemption, which means:
+`NVIC_PriorityGroup_1` gives one bit of preemption, i.e. **two** levels. Since
+`f4e1536` (2026-12-14) they are split like this:
 
-- USB and radio are at the same level and therefore **cannot preempt each
-  other** — a long radio ISR delays the USB ISR, and the USB FIFO has no flow
-  control to protect it.
-- TIM2 (the 1 ms tick) is the only source that can be preempted by both.
+| Source | Level | Set in |
+|---|---|---|
+| BLE radio (BB, LLE) | **0** (reset value) | `HAL/MCU.c`, `NVIC_EnableIRQ` only |
+| USBFS — target port | **1**, sub 0 | `USBFS_Device_Init()` |
+| USBD — host port | **1**, sub 0 | `hw_config.c` |
+| TIM2 — 1 ms tick | **1**, sub 0 | `Systick_Init()` |
 
-For the NCM/BLE question, the practical consequence is the first bullet: the two
-sources that matter most cannot nest, so their ISR times add.
+Consequences:
 
-### The one interrupt that calls into the bridge
+- **The radio preempts every USB handler.** It never waits behind USB work,
+  however long that work gets. This is the change: before `f4e1536` USBFS sat at
+  level 0 next to the radio, so the two could not nest and their ISR times added.
+- The three level-1 sources cannot preempt each other. A long USBFS handler
+  delays the 1 ms tick and the host-port handler; a long host-port handler
+  delays the tick.
+- Nesting is real, not nominal: the startup code writes `CSR 0x804 = 0x3`
+  (`SRC/Startup/startup_ch32v20x_D8W.S`), hardware stacking plus nesting, so a
+  level-0 radio ISR does interrupt a level-1 handler mid-flight.
 
-`EP4_IN_Callback()` (`APP/USBLIB/CONFIG/usb_endp.c`) runs in the USB ISR and
-calls `NCM_Bridge_Poll()`:
+Why it mattered: the target-side NTB parse (see below) is the longest thing in a
+USB ISR, and a host that is chatting — mDNS, ARP, DHCP, SSDP — triggers it
+continuously. While it ran at level 0 the radio could not get in, and a
+connection event landing inside it was missed outright, costing a whole 15 ms
+interval. That is the stutter the split removes. The full argument, and the
+latent `INT_FG` bug that had to be fixed first, are in
+[ncm-architecture.md](ncm-architecture.md) §5.4.
+
+### The interrupts that call into the bridge
+
+Both USB handlers do, on opposite sides of the same function:
+
+| Handler | Call |
+|---|---|
+| `USBFS_IRQHandler` — EP5 OUT | `NCM_Bridge_TargetRxDone()` → reassembly + `NCM_ParseNtb()` + `handle_target_frame()`, inline |
+| `USB_LP_CAN1_RX0_IRQHandler` — EP3 OUT | `NCM_Bridge_HostRxPacket()` → the same scheme for the host port |
+| `USB_LP_CAN1_RX0_IRQHandler` — EP4 IN | `NCM_Bridge_Poll()` (`usb_endp.c`) |
+
+So on the host-facing TX path the ISR *does* preempt the main loop and re-enters
+the same function the main loop may be inside:
 
 ```c
 USBD_Endp4_Busy = 0;
 NCM_Bridge_Poll();   /* from interrupt context */
 ```
 
-So on the host-facing TX path the ISR *does* preempt the main loop and re-enters
-the same function the main loop may be inside. `NCM_Bridge_Poll()` now carries a
-one-byte re-entry guard (`s_poll_busy`), so the loser of that race returns
-immediately instead of running the body twice; see "Open issue" below.
+`NCM_Bridge_Poll()` carries a one-byte re-entry guard (`s_poll_busy`), so the
+loser of that race returns immediately instead of running the body twice; see
+"Open issue" below.
 
 ### Interrupt load
 
@@ -164,7 +189,7 @@ Both directions buffer through a 2-entry frame queue
 
 | Direction | Producer (context) | Consumer (context) | ISR help on the drain |
 |---|---|---|---|
-| Host → target (Mac → Windows) | `NCM_Bridge_HostRxPacket` — USBFS ISR, EP3 OUT | `NCM_Bridge_Poll` → `USBFS_Endp_DataUp(DEF_UEP7)` — **main loop only** | **none** |
+| Host → target (Mac → Windows) | `NCM_Bridge_HostRxPacket` — USBD ISR, EP3 OUT | `NCM_Bridge_Poll` → `USBFS_Endp_DataUp(DEF_UEP7)` — **main loop only** | **none** |
 | Target → host (Windows → Mac) | `NCM_Bridge_TargetRxDone` — USBFS ISR, EP5 OUT | `NCM_Bridge_Poll` builds the NTB (main), `host_tx_feed()` feeds chunks — **also called from EP4 IN ISR** | yes, partially |
 
 `DEF_UEP7` is fed from exactly two places in a mode 8 build, both inside
