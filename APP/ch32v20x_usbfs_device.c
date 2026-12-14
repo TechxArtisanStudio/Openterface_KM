@@ -748,6 +748,27 @@ void USBFS_Device_Init( FunctionalState sta )
 
         USBFSD->BASE_CTRL = USBFS_UC_DEV_PU_EN | USBFS_UC_INT_BUSY | USBFS_UC_DMA_EN;
         USBFSD->UDEV_CTRL = USBFS_UD_PD_DIS | USBFS_UD_PORT_EN;
+
+        /* Preemption level 1, i.e. byte 0x80 under NVIC_PriorityGroup_1
+         * (1 bit preempt + 2 bits sub, matching NVIC_Init's encoding).
+         * Radio (BB/LLE) keeps the reset level 0, so it now preempts this
+         * handler instead of queueing behind it.
+         *
+         * Why: this ISR is the longest thing at level 0 -- NCM target RX does
+         * a memcpy plus a full NTB parse and frame routing inline (see
+         * NCM_Bridge_TargetRxDone below), and a host that is chatting (mDNS,
+         * ARP, DHCP) hits that path continuously.  While it ran, a connection
+         * event could be missed outright, costing a whole 15 ms interval and
+         * showing up as mouse/trackpad stutter.  At level 1 the radio is never
+         * held off by USB work, however long that work gets.
+         *
+         * This is only safe because USBFS_IRQHandler now claims INT_FG at the
+         * head of each branch rather than at its tail; with the old tail
+         * clear, a transfer completing inside the handler was acknowledged
+         * without being processed and the endpoint stayed busy forever.
+         * USBD (USB_LP_CAN1_RX0_IRQn) already sits at this level, so nesting
+         * depth and stack usage are unchanged from today's behaviour. */
+        NVIC_SetPriority( USBFS_IRQn, ( 1 << 7 ) );
         NVIC_EnableIRQ( USBFS_IRQn );
     }
     else
@@ -904,6 +925,19 @@ void USBFS_IRQHandler( void )
 
     if( intflag & USBFS_UIF_TRANSFER )
     {
+        /* Claim the flag *before* servicing it, not after.  INT_FG is
+         * write-one-to-clear and this handler can now be preempted (the BLE
+         * radio sits at preemption level 0, USBFS at 1).  A transfer that
+         * completes while the switch below is running sets INT_FG again;
+         * clearing it at the tail would then acknowledge an event this
+         * invocation never processed -- the endpoint stays in
+         * USBFS_Endp_Busy, is never re-armed, and that HID endpoint goes
+         * silent for good while NCM/BLE keep working.  Clearing here leaves
+         * such an event pending, so the controller re-enters immediately
+         * after we return.  Only the bit this branch owns is cleared, so a
+         * BUS_RST present in the same snapshot still gets its own pass. */
+        USBFSD->INT_FG = USBFS_UIF_TRANSFER;
+
         /* Any transfer proves the bus is alive. */
         USB_TargetSuspendSeen = 0;
 #if USBFS_TARGET_SOF_LIVENESS
@@ -2276,10 +2310,14 @@ void USBFS_IRQHandler( void )
             default :
                 break;
         }
-        USBFSD->INT_FG = USBFS_UIF_TRANSFER;
     }
     else if( intflag & USBFS_UIF_BUS_RST )
     {
+        /* Claimed up front, same reason as the transfer branch above: the
+         * endpoint re-init and bridge re-init below are long enough for a
+         * fresh reset to land mid-handler. */
+        USBFSD->INT_FG = USBFS_UIF_BUS_RST;
+
         /* usb reset interrupt processing */
         USB_TargetSuspendSeen = 0;
 
@@ -2335,7 +2373,6 @@ void USBFS_IRQHandler( void )
             g_ncm_bus_reset_count++;
         }
 #endif
-        USBFSD->INT_FG = USBFS_UIF_BUS_RST;
     }
     else if( intflag & USBFS_UIF_SUSPEND )
     {
