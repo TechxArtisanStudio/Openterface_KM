@@ -41,6 +41,7 @@ volatile uint16_t g_ble_tx_budget_hit;
 #include "usbd_composite_km.h"
 #include "include/ecm_bridge.h"
 #include "include/ncm_bridge.h"
+#include "include/km_ring.h"        /* USB_SendFromQueues() */
 #include "RGB.h"
 
 /*********************************************************************
@@ -2368,6 +2369,21 @@ void ble_usb_ServiceEvt(uint16_t connection_handle, ble_usb_evt_t *p_evt)
                                                     : BLE_CH9329_RESP_BLE);
                 CH9329_DataParser((uint8_t *)data, len);
                 Peripheral_SetBleCh9329Response(BLE_CH9329_RESP_USB);
+
+                /* A HID report is parsed and queued *here*, i.e. inside the
+                 * TMOS pass the main loop pumps at its tail, so left to
+                 * USB_SendFromQueues() at the head of the next iteration it
+                 * waits out the rest of this pass plus every bridge poll. Arm
+                 * the endpoint now instead: this already runs in the main
+                 * context (ble_usb_ServiceEvt is dispatched from
+                 * TMOS_SystemProcess, never from an ISR) and
+                 * USBFS_Endp_DataUp() only writes the PMA buffer and the
+                 * endpoint status, so there is nothing to serialise against.
+                 * Restricted to HID reports: a command's response leaves on
+                 * the USBD controller and is not latency-critical. */
+                if (Peripheral_IsHidReportCommandByte(data[3])) {
+                    USB_SendFromQueues();
+                }
             }
             else
             {

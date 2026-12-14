@@ -234,6 +234,15 @@ void Main_Circulation(void)
         }
 #endif
 
+        /* CH9329 frames from BLE are parsed inside the GATT write callback,
+         * i.e. inside TMOS_SystemProcess() just above, and they land in the
+         * HID queues that USB_SendFromQueues() drains at the *head* of this
+         * loop. With the stack pumped at the tail, a mouse report parsed here
+         * would wait a whole iteration before it could reach its endpoint.
+         * Flush again so a report parsed on this pass leaves on this pass.
+         * Empty queues cost four head/tail compares. */
+        USB_SendFromQueues();
+
         uint8_t ble_overrides_pc7 = 0;
 #if defined(ENABLE_BLE) && version == 3
         uint8_t button_level = Button_LedLevel();
