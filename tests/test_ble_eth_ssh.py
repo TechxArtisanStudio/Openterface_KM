@@ -608,8 +608,8 @@ async def test_ssh_tunnel(args):
                 print("  [PASS] TCP tunnel works!")
             except Exception as e:
                 raise AssertionError(f"TCP tunnel test failed: {e}") from e
-
-            await proxy.stop()
+            finally:
+                await proxy.stop()
             return 0
 
         # Interactive mode: keep proxy running
@@ -699,7 +699,7 @@ async def test_ble_eth_ssh_command_execution(args):
         # Run SSH in a thread executor so the event loop stays free
         # to handle BLE proxy incoming connections
         print(f"\n[4/5] Executing SSH command through BLE-Eth tunnel...")
-        print(f"  Command: ssh -p {args.local_port} pengtianyu@127.0.0.1 'echo BLE_ETH_SSH_OK && uname -a'")
+        print(f"  Command: ssh -p {args.local_port} {args.ssh_user}@127.0.0.1 'echo BLE_ETH_SSH_OK && uname -a'")
 
         import subprocess as _sp
         loop = asyncio.get_event_loop()
@@ -713,7 +713,7 @@ async def test_ble_eth_ssh_command_execution(args):
                     "-o", "StrictHostKeyChecking=no",
                     "-o", "UserKnownHostsFile=/dev/null",
                     "-o", "BatchMode=yes",
-                    "pengtianyu@127.0.0.1",
+                    f"{args.ssh_user}@127.0.0.1",
                     "echo BLE_ETH_SSH_OK && uname -a",
                 ],
                 capture_output=True,

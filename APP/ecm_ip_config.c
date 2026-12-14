@@ -1,9 +1,10 @@
 #include "include/ecm_ip_config.h"
 
-#if USB_WORK_MODE_COMPILES_BRIDGE_ECM
+#if USB_WORK_MODE_COMPILES_BRIDGE_ECM || USB_WORK_MODE_COMPILES_BRIDGE_NCM
 
 #include "ch32v20x_flash.h"
 #include "include/ecm_bridge.h"
+#include "include/ncm_bridge.h"
 #include "include/default_target_config.h"
 #include "include/ble_eth_protocol.h"
 #include "include/km_ring.h"
@@ -17,8 +18,9 @@ static const ECM_IPConfig_t ECM_IP_CONFIG_DEFAULT = {
     .subnet_mask    = ECM_IP_CONFIG_DEFAULT_SUBNET_MASK,
     .target_host_ip = ECM_IP_CONFIG_DEFAULT_TARGET_HOST_IP,
     .target_dev_ip  = ECM_IP_CONFIG_DEFAULT_TARGET_DEV_IP,
-    .reserved       = { 0, 0 },
-    .padding        = 0,
+    .portal_enabled = ECM_IP_CONFIG_DEFAULT_PORTAL_ENABLED,
+    .portal_mode    = ECM_IP_CONFIG_DEFAULT_PORTAL_MODE,
+    .portal_ip      = ECM_IP_CONFIG_DEFAULT_PORTAL_IP,
 };
 
 /* RAM cache - runtime read-only access */
@@ -106,6 +108,19 @@ static bool validate_config(const ECM_IPConfig_t *cfg)
         }
     }
 
+    /* 5. Portal config: enabled/mode are small enums, portal_ip must be a
+     * valid unicast address unless it is 0.0.0.0 (= follow host_ip).
+     * portal_mode: 0 = off, 1 = redirect the first visit only (one shot per
+     *              peer), 2 = hijack every query forever. */
+    if (cfg->portal_enabled > 1u) return false;
+    if (cfg->portal_mode > 2u) return false;
+    {
+        const uint8_t z[4] = { 0, 0, 0, 0 };
+        if (memcmp(cfg->portal_ip, z, 4) != 0 && !validate_ip_basic(cfg->portal_ip)) {
+            return false;
+        }
+    }
+
     return true;
 }
 
@@ -190,6 +205,15 @@ void ECM_IPConfig_Init(void)
     } else {
         /* Flash data invalid or uninitialized, use defaults */
         s_ram_cache = ECM_IP_CONFIG_DEFAULT;
+    }
+
+    /* Migration: builds before the captive-portal fix could persist
+     * portal_mode = 2 ("hijack every query forever").  That pins the OS in
+     * "captive portal detected" state, so every NCSI poll relaunches its
+     * portal browser -- the Edge/MSN popup storm.  Force greet-once in RAM;
+     * the corrected value is persisted the next time any field is saved. */
+    if (s_ram_cache.portal_mode > 1u) {
+        s_ram_cache.portal_mode = 1u;
     }
 }
 
@@ -317,6 +341,7 @@ uint8_t ECM_IPConfig_Set(const ECM_IPConfig_t *config)
 
     /* 8. Immediately update bridge layer IP variables to make changes take effect */
     ECM_Bridge_UpdateIPConfig();
+    NCM_Bridge_UpdateIPConfig();
 
     /* 9. Keep the BLE-Eth tunnel's target-side identity in sync, otherwise
      *    tunneled TCP frames keep the stale source IP/MAC pair. */
@@ -381,4 +406,28 @@ void ECM_IPConfig_GetCurrent(ECM_IPConfig_t *config)
     *config = s_ram_cache;
 }
 
-#endif /* USB_WORK_MODE_COMPILES_BRIDGE_ECM */
+void ECM_IPConfig_GetPortal(uint8_t *enabled, uint8_t *mode, uint8_t ip[4])
+{
+    if (enabled) *enabled = s_ram_cache.portal_enabled;
+    if (mode)    *mode    = s_ram_cache.portal_mode;
+    if (ip)      memcpy(ip, s_ram_cache.portal_ip, 4);
+}
+
+uint8_t ECM_IPConfig_SetPortal(uint8_t enabled, uint8_t mode,
+                               const uint8_t ip[4])
+{
+    ECM_IPConfig_t new_config;
+
+    if (enabled > 1u || mode > 1u || ip == NULL) {
+        return ECM_IP_CONFIG_ERR_PARAM;
+    }
+
+    memcpy(&new_config, &s_ram_cache, sizeof(new_config));
+    new_config.portal_enabled = enabled;
+    new_config.portal_mode = mode;
+    memcpy(new_config.portal_ip, ip, 4);
+
+    return ECM_IPConfig_Set(&new_config);
+}
+
+#endif /* USB_WORK_MODE_COMPILES_BRIDGE_ECM || USB_WORK_MODE_COMPILES_BRIDGE_NCM */

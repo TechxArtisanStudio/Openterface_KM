@@ -13,6 +13,7 @@
 
 /*******************************************************************************/
 /* Header File */
+#include "wch_irq.h"
 #include "include/ch32v20x_usbfs_device.h"
 #include "usbd_composite_km.h"
 #include "peripheral.h"
@@ -23,8 +24,10 @@
 #include "include/uac_handler.h"
 #include "include/acm_bridge.h"
 #include "include/ecm_bridge.h"
+#include "include/ncm_bridge.h"
 #include "include/ble_eth_protocol.h"
 #include "include/usb_mode_config.h"
+#include "include/mac_uid.h"
 #include "include/km_ring.h"  /* For Queue_Push_Response */
 /*******************************************************************************/
 /* Variable Definition */
@@ -69,9 +72,12 @@ volatile uint8_t  USBFS_HidProtocol[ 4 ];
 
 #define USBFS_MODE_HID_IF              0x03u
 #define USBFS_MODE_HID_REPORT_ID       0x30u
+#define USBFS_MODE_HID_DEBUG_REPORT_ID 0x31u
 #define USBFS_HID_REPORT_TYPE_FEATURE  0x03u
 #define USBFS_MODE_HID_REPORT_LEN      DEF_USBD_UEP0_SIZE
 static uint8_t USBFS_ModeHidLastStatus = STATUS_SUCCESS;
+static uint8_t USBFS_ModeHidDebugBuf[64];
+static volatile uint8_t USBFS_ModeHidDebugReady = 0;
 
 #define USBFS_MODE_HID_DIAG_VERSION_OFFSET          33u
 #define USBFS_MODE_HID_DIAG_FLAGS_OFFSET            34u
@@ -128,11 +134,18 @@ static void USBFS_ModeHid_FillReport(uint8_t *report)
     report[30] = USBFSD->UEP5_TX_CTRL;
     report[31] = (uint8_t)g_usbfs_ep7_in_count;
     report[32] = (uint8_t)(g_usbfs_ep7_in_count >> 8);
+#if USB_WORK_MODE_COMPILES_BRIDGE_NCM
+    report[33] = (uint8_t)g_target_ncm_notify_tx_count;
+    report[34] = (uint8_t)(g_target_ncm_notify_tx_count >> 8);
+    report[35] = g_target_ncm_notify_state;
+    report[36] = USBFS_Endp_Busy[DEF_UEP6];
+    report[37] = USBFSD->UEP6_TX_CTRL;
+#endif
 #endif
 
     /* Append-only diagnostics (do not change existing offsets above). */
     report[USBFS_MODE_HID_DIAG_VERSION_OFFSET] = 0x01u;
-#if USB_WORK_MODE_BRIDGE_ECM
+#if USB_WORK_MODE_BRIDGE_TUNNEL
     report[USBFS_MODE_HID_DIAG_FLAGS_OFFSET] = 0x01u; /* bit0: BLE-Eth stats present */
 
     ble_eth_reliability_stats_t st;
@@ -183,6 +196,32 @@ static void USBFS_ModeHid_HandleSetReport(uint8_t *report, uint16_t report_len)
         case 0x03:
             USB_ModeConfig_RequestReboot();
             break;
+        case 0x10:  /* DEBUG_MEM_READ: Set address and read memory */
+            /* report[2..5] = address (32-bit, little-endian) */
+            /* report[6] = length (max 48 bytes to fit in report) */
+            if (report_len >= 7) {
+                uint32_t addr = (uint32_t)report[2] | ((uint32_t)report[3] << 8) |
+                                ((uint32_t)report[4] << 16) | ((uint32_t)report[5] << 24);
+                uint8_t read_len = report[6];
+                if (read_len > 48) read_len = 48;
+                /* Store debug data in buffer for GET_REPORT to return */
+                memset(USBFS_ModeHidDebugBuf, 0, sizeof(USBFS_ModeHidDebugBuf));
+                USBFS_ModeHidDebugBuf[0] = USBFS_MODE_HID_DEBUG_REPORT_ID;
+                USBFS_ModeHidDebugBuf[1] = (uint8_t)addr;
+                USBFS_ModeHidDebugBuf[2] = (uint8_t)(addr >> 8);
+                USBFS_ModeHidDebugBuf[3] = (uint8_t)(addr >> 16);
+                USBFS_ModeHidDebugBuf[4] = (uint8_t)(addr >> 24);
+                USBFS_ModeHidDebugBuf[5] = read_len;
+                /* Copy memory contents */
+                volatile uint8_t *src = (volatile uint8_t *)addr;
+                for (uint8_t i = 0; i < read_len; i++) {
+                    USBFS_ModeHidDebugBuf[6 + i] = src[i];
+                }
+                USBFS_ModeHidDebugReady = 1;
+            } else {
+                USBFS_ModeHidLastStatus = STATUS_ERR_PARAM;
+            }
+            break;
         default:
             USBFS_ModeHidLastStatus = STATUS_ERR_PARAM;
             break;
@@ -208,6 +247,41 @@ static volatile uint16_t USBFS_CDC_ControlLineState;
 static uint8_t USBFS_CDC_ECM_CtrlBuf[64];
 static uint8_t USBFS_CDC_ECM_Stat[4] = { 0, 0, 0, 0 };
 static volatile uint16_t USBFS_CDC_ECM_PacketFilter;
+#endif
+
+#if USB_WORK_MODE_COMPILES_BRIDGE_NCM
+#define USBFS_CDC_NCM_IF_COMM             4u
+#define USBFS_CDC_NCM_REQ_GET_NTB_PARAMS  0x80u
+#define USBFS_CDC_NCM_REQ_GET_NET_ADDR    0x81u
+#define USBFS_CDC_NCM_REQ_SET_NET_ADDR    0x82u
+#define USBFS_CDC_NCM_REQ_GET_NTB_FMT     0x83u
+#define USBFS_CDC_NCM_REQ_SET_NTB_FMT     0x84u
+#define USBFS_CDC_NCM_REQ_GET_NTB_IN_SZ   0x85u
+#define USBFS_CDC_NCM_REQ_SET_NTB_IN_SZ   0x86u
+#define USBFS_CDC_NCM_REQ_GET_MAX_DGRAM   0x87u
+#define USBFS_CDC_NCM_REQ_SET_MAX_DGRAM   0x88u
+#define USBFS_CDC_NCM_REQ_GET_CRC_MODE    0x89u
+#define USBFS_CDC_NCM_REQ_SET_CRC_MODE    0x8Au
+/* NTB Parameters structure (28 bytes per CDC NCM 1.0 spec Table 6.3) */
+static uint8_t USBFS_CDC_NCM_NtbParams[28] = {
+    0x1C, 0x00,  /* wLength: 28 bytes */
+    0x01, 0x00,  /* bmNtbFormatsSupported: 16-bit NTB only */
+    0x00, 0x08, 0x00, 0x00,  /* dwNtbInMaxSize: 2048 bytes (0x00000800 little-endian) */
+    0x04, 0x00,  /* wNdpInDivisor: 4 */
+    0x00, 0x00,  /* wNdpInPayloadRemainder: 0 */
+    0x04, 0x00,  /* wNdpInAlignment: 4 */
+    0x00, 0x00,  /* wPadding1 (must be present: fixed layout) */
+    0x00, 0x08, 0x00, 0x00,  /* dwNtbOutMaxSize: 2048 bytes (sized for s_target_rx_buf, the NTB reassembly buffer -- NOT an endpoint buffer) */
+    0x04, 0x00,  /* wNdpOutDivisor: 4 */
+    0x00, 0x00,  /* wNdpOutPayloadRemainder: 0 */
+    0x04, 0x00,  /* wNdpOutAlignment: 4 */
+    0x10, 0x00,  /* wNtbOutMaxDatagrams: 16 */
+};
+/* MAC address for the NCM interface: the same UID-derived address the
+ * iMACAddress string descriptor reports (MAC_ROLE_TARGET_NIC), so a host that
+ * asks for the address by class request and the one that parses the
+ * descriptor cannot end up with two different MACs. */
+#define USBFS_CDC_NCM_MacAddr  MAC_TARGET_NIC
 #endif
 
 /* Endpoint Buffer */
@@ -250,10 +324,25 @@ volatile uint16_t g_usbfs_ep6_rx_len = 0;    /* last RX length */
 volatile uint32_t g_usbfs_ep6_rx_count = 0;  /* total EP6 OUT interrupts (any TOG state) */
 volatile uint16_t g_usbfs_ep7_in_count = 0;   /* total EP7 IN completions */
 volatile uint16_t g_usbfs_ep5_in_count = 0;   /* total EP5 IN (ECM notification) completions */
+/* EP5 OUT interrupts whose data toggle did not match the endpoint's expected
+ * toggle.  The controller has already ACKed the packet by then, so the host
+ * advances its toggle and never retransmits: the packet's payload is lost and
+ * only the *next* packet (with the matching toggle) gets through.  Counted to
+ * tell "the pipe is in sync" from "we lose one 64-byte chunk per event" --
+ * a lost chunk in the middle of an NTB discards the whole NTB, because the
+ * reassembler only resyncs on the 'NCMH' signature. */
+volatile uint16_t g_usbfs_ep5_tog_bad_count = 0;
+volatile uint32_t g_usbfs_set_interface_if5_count = 0;  /* total SET_INTERFACE for IF5 */
+
+/* NCM bridge diagnostic variables (from ncm_bridge.c) */
+#if USB_WORK_MODE_COMPILES_BRIDGE_NCM
+extern volatile uint16_t g_target_ncm_notify_tx_count;
+extern volatile uint8_t g_target_ncm_notify_state;
+#endif
 
 /******************************************************************************/
 /* Interrupt Service Routine Declaration*/
-void USBFS_IRQHandler(void) __attribute__((interrupt("WCH-Interrupt-fast")));
+void USBFS_IRQHandler(void) WCH_IRQ_FAST;
 #if DEF_USBD_SPEED == DEF_USBD_SPEED_LOW
   #define RepDataLoadLen    8
 #else
@@ -266,9 +355,34 @@ __attribute__((aligned(4))) UINT8 EP0_DatabufHD[64];      //ep0(64)
 __attribute__((aligned(4))) UINT8 EP1_DatabufHD[64 + 64]; //ep1_out(64)+ep1_in(64)
 __attribute__((aligned(4))) UINT8 EP2_DatabufHD[64 + 64]; //ep2_out(64)+ep2_in(64)
 __attribute__((aligned(4))) UINT8 EP4_DatabufHD[64 + 64]; //ep4_out(64)+ep4_in(64)
+#if USB_WORK_MODE_COMPILES_BRIDGE_NCM
+/* NCM data endpoints are 64-byte bulk pipes. That is not a preference, it is
+ * what the descriptors say: MyNcmCfgDescr declares wMaxPacketSize 0x40 for
+ * both EP5 OUT and EP7 IN.  UEP5_DMA therefore holds exactly ONE received
+ * packet -- the ISR passes USBFSD->RX_LEN (<= 64) to
+ * NCM_Bridge_TargetRxDone(), and ncm_bridge.c reassembles the NTB from those
+ * 64-byte packets into s_target_rx_buf.  Nothing ever DMAs a whole NTB.
+ *
+ * This block used to allocate 2048 bytes per endpoint "to match Linux
+ * cdc_ncm's minimum requirement".  That minimum is dwNtbOutMaxSize, a size
+ * negotiated in the NCM functional descriptor (usb_prop.c, still 2048); it
+ * says how large an NTB the host may build, not how much the endpoint buffer
+ * must hold.  Allocating it here cost 3968 bytes of .bss for nothing, which
+ * mattered on the BLE builds where RAM is ~95% full.
+ *
+ * EP7 is bidirectional (TX|RX enabled) and single-buffered (no UEP_BUF_MOD),
+ * so USBFS_Endp_DataUp() copy-loads TX data at offset 64 -- see the
+ * buf_load_offset == 64 branch there.  Both directions hold one packet.
+ */
+#define NCM_EP_PKT_SIZE  64
+__attribute__((aligned(4))) UINT8 EP5_DatabufHD[NCM_EP_PKT_SIZE];            //ep5_out RX (one packet)
+__attribute__((aligned(4))) UINT8 EP6_DatabufHD[64 + 64];                    //ep6 notification
+__attribute__((aligned(4))) UINT8 EP7_DatabufHD[NCM_EP_PKT_SIZE + NCM_EP_PKT_SIZE]; //ep7_out(64)+ep7_in(64)
+#else
 __attribute__((aligned(4))) UINT8 EP5_DatabufHD[64 + 64]; //ep5_out(64)+ep5_in(64)
 __attribute__((aligned(4))) UINT8 EP6_DatabufHD[64 + 64]; //ep6_out(64)+ep6_in(64)
 __attribute__((aligned(4))) UINT8 EP7_DatabufHD[64 + 64]; //ep7_out(64)+ep7_in(64)
+#endif
 
 PUINT8 pEP0_RAM_Addr; //ep0(64)
 PUINT8 pEP1_RAM_Addr; //ep1_out(64)+ep1_in(64)
@@ -351,7 +465,35 @@ const uint8_t Return1[2] = {0x31, 0x00};
 const uint8_t Return2[2] = {0xC3, 0x00};
 const uint8_t Return3[2] = {0x9F, 0xEE};
 
-void USBFS_IRQHandler(void) __attribute__((interrupt("WCH-Interrupt-fast")));
+/* Microsoft OS 1.0 string descriptor (string index 0xEE).  Windows needs this
+ * plus a CompatibleID feature descriptor with "WINNCM" before its in-box
+ * UsbNcm host driver (usbncm.inf) will start the target-side CDC-NCM NIC;
+ * without it the NIC sits at Code 56 (CM_PROB_NEED_CLASS_CONFIG). */
+static const uint8_t MsOsStringDesc[18] = {
+    0x12, 0x03,                                             /* len, STRING   */
+    'M', 0x00, 'S', 0x00, 'F', 0x00, 'T', 0x00,
+    '1', 0x00, '0', 0x00, '0', 0x00,                        /* "MSFT100"     */
+    0x52,                                                   /* bMS_VendorCode: 0xC0/0x52 GET_MS_DESCRIPTOR */
+    0x00                                                    /* bPad          */
+};
+
+/* Microsoft OS 1.0 CompatibleID feature descriptor (40 bytes).  Returned for
+ * vendor request 0x52, wIndex = 0x0004.  bFirstInterface = 4 selects the
+ * CDC-NCM function (IF4 comm + IF5 data, IAD first interface = 4). */
+static const uint8_t MsOsCompatIdDesc[40] = {
+    0x28, 0x00, 0x00, 0x00,                                 /* dwLength = 40 */
+    0x00, 0x01,                                             /* bcdVersion 1.00 */
+    0x04, 0x00,                                             /* wIndex = 4 (CompatibleID) */
+    0x01,                                                   /* bCount = 1    */
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,               /* reserved[7]   */
+    0x04,                                                   /* bFirstInterface = 4 */
+    0x00,                                                   /* reserved      */
+    'W', 'I', 'N', 'N', 'C', 'M', 0x00, 0x00,               /* CompatibleID  */
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,         /* SubCompatibleID */
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00                      /* reserved[6]   */
+};
+
+void USBFS_IRQHandler(void) WCH_IRQ_FAST;
 /*********************************************************************
  * @fn      USBFS_RCC_Init
  *
@@ -410,7 +552,7 @@ void USBFS_Device_Endp_Init( void )
     USBFSD->UEP2_3_MOD = USBFS_UEP2_TX_EN | USBFS_UEP3_TX_EN;
 #endif
 
-#if defined(ENABLE_UAC) || USB_WORK_MODE_COMPILES_TARGET_CDC_ACM || USB_WORK_MODE_COMPILES_TARGET_CDC_ECM || USB_WORK_MODE_HAS_HOST_ACM_AND_ECM
+#if defined(ENABLE_UAC) || USB_WORK_MODE_COMPILES_TARGET_CDC_ACM || USB_WORK_MODE_COMPILES_TARGET_CDC_ECM || USB_WORK_MODE_HAS_HOST_ACM_AND_ECM || USB_WORK_MODE_COMPILES_BRIDGE_NCM
     /* EP5: ISO IN  (Target→Host audio) or ACM interrupt IN (Host→Target).
      * EP6: ISO OUT (Host→Target audio) or ACM data OUT (Host→Target).
      * EP7: ACM data IN (Host→Target).
@@ -440,6 +582,15 @@ void USBFS_Device_Endp_Init( void )
     }
     else
 #endif
+#if USB_WORK_MODE_COMPILES_BRIDGE_NCM
+    if (USB_ModeConfig_ActiveModeBridgeNcm()) {
+        /* NCM bridge: EP6 IN (notification), EP5 OUT (data RX), EP7 IN (data TX) */
+        USBFSD->UEP5_6_MOD = USBFS_UEP5_RX_EN | USBFS_UEP6_TX_EN;
+        /* Try bidirectional EP7 like ECM mode - USBFS may require this for bulk */
+        USBFSD_UEP_MOD( 3 ) = USBFS_UEP7_TX_EN | USBFS_UEP7_RX_EN;
+    }
+    else
+#endif
     if (USB_ModeConfig_ActiveModeHasTargetCdcAcm() || USB_ModeConfig_ActiveModeHasTargetCdcEcm()) {
         /* Target ACM/ECM only (no Host ACM+ECM): EP6 for Target data, EP7 for Target ECM IN */
         USBFSD->UEP5_6_MOD = USBFS_UEP5_TX_EN | USBFS_UEP6_RX_EN;
@@ -456,7 +607,7 @@ void USBFS_Device_Endp_Init( void )
     USBFSD->UEP2_DMA = (uint32_t)USBFS_EP2_Buf;
     USBFSD->UEP3_DMA = (uint32_t)USBFS_EP3_Buf;  /* HID AbsMouse IN */
     USBFSD->UEP4_DMA = (uint32_t)USBFS_EP4_Buf;
-#if defined(ENABLE_UAC) || USB_WORK_MODE_COMPILES_TARGET_CDC_ACM || USB_WORK_MODE_COMPILES_TARGET_CDC_ECM || USB_WORK_MODE_HAS_HOST_ACM_AND_ECM
+#if defined(ENABLE_UAC) || USB_WORK_MODE_COMPILES_TARGET_CDC_ACM || USB_WORK_MODE_COMPILES_TARGET_CDC_ECM || USB_WORK_MODE_HAS_HOST_ACM_AND_ECM || USB_WORK_MODE_COMPILES_BRIDGE_NCM
 #ifdef ENABLE_UAC
     if (USB_ModeConfig_ActiveModeHasTargetUac() && !USB_ModeConfig_ActiveModeHasTargetCdcEcm()) {
         USBFSD->UEP5_DMA = (uint32_t)USBFS_EP5_Buf;
@@ -469,6 +620,15 @@ void USBFS_Device_Endp_Init( void )
         /* Combined ACM+ECM: EP5 notification + EP7 Target ECM data.
          * Host ACM/ECM buffers belong to the USBLIB controller. */
         USBFSD->UEP5_DMA = (uint32_t)EP5_DatabufHD;
+        USBFSD->UEP7_DMA = (uint32_t)EP7_DatabufHD;
+    }
+    else
+#endif
+#if USB_WORK_MODE_COMPILES_BRIDGE_NCM
+    if (USB_ModeConfig_ActiveModeBridgeNcm()) {
+        /* NCM bridge: EP6 IN (notification), EP5 OUT (data RX), EP7 IN (data TX) */
+        USBFSD->UEP5_DMA = (uint32_t)EP5_DatabufHD;
+        USBFSD->UEP6_DMA = (uint32_t)EP6_DatabufHD;
         USBFSD->UEP7_DMA = (uint32_t)EP7_DatabufHD;
     }
     else
@@ -487,7 +647,7 @@ void USBFS_Device_Endp_Init( void )
     USBFSD->UEP2_TX_CTRL = USBFS_UEP_T_RES_NAK;
     USBFSD->UEP3_TX_CTRL = USBFS_UEP_T_RES_NAK;  /* HID AbsMouse IN */
     USBFSD->UEP4_TX_CTRL = USBFS_UEP_T_RES_NAK;
-#if defined(ENABLE_UAC) || USB_WORK_MODE_COMPILES_TARGET_CDC_ACM || USB_WORK_MODE_COMPILES_TARGET_CDC_ECM || USB_WORK_MODE_HAS_HOST_ACM_AND_ECM
+#if defined(ENABLE_UAC) || USB_WORK_MODE_COMPILES_TARGET_CDC_ACM || USB_WORK_MODE_COMPILES_TARGET_CDC_ECM || USB_WORK_MODE_HAS_HOST_ACM_AND_ECM || USB_WORK_MODE_COMPILES_BRIDGE_NCM
     /* EP5 ISO IN: NAK until alt-setting 1 activated; TX_LEN=0 initially */
 #ifdef ENABLE_UAC
     if (USB_ModeConfig_ActiveModeHasTargetUac() && !USB_ModeConfig_ActiveModeHasTargetCdcEcm()) {
@@ -509,6 +669,20 @@ void USBFS_Device_Endp_Init( void )
         USBFSD->UEP7_TX_CTRL = USBFS_UEP_T_RES_NAK;
         USBFSD->UEP7_RX_CTRL = USBFS_UEP_R_RES_ACK;
 #endif
+    }
+    else
+#endif
+#if USB_WORK_MODE_COMPILES_BRIDGE_NCM
+    if (USB_ModeConfig_ActiveModeBridgeNcm()) {
+        /* NCM bridge: EP6 IN (notification), EP5 OUT (data RX), EP7 IN (data TX) */
+        USBFSD->UEP5_TX_CTRL = USBFS_UEP_T_RES_NAK;  /* Not used */
+        USBFSD->UEP5_RX_CTRL = USBFS_UEP_R_RES_NAK;  /* Will be ACKed on SET_INTERFACE */
+        USBFSD->UEP6_TX_LEN  = 0;
+        USBFSD->UEP6_TX_CTRL = USBFS_UEP_T_RES_NAK;  /* Notification endpoint */
+        USBFSD->UEP7_TX_LEN  = 0;
+        USBFSD->UEP7_TX_CTRL = USBFS_UEP_T_RES_NAK;  /* Data IN endpoint */
+        USBFSD->UEP7_RX_CTRL = USBFS_UEP_R_RES_NAK;  /* RX not used but required for bulk */
+        USBFS_Endp_Busy[DEF_UEP7] = 0;
     }
     else
 #endif
@@ -547,6 +721,26 @@ void USBFS_Device_Init( FunctionalState sta )
 
         /* Initialize USB device configuration */
         USBFS_Device_Endp_Init( );
+
+#if USB_WORK_MODE_COMPILES_BRIDGE_NCM
+        /* Force NCM endpoint configuration - USBFS_Device_Endp_Init may not set it correctly */
+        if (USB_ModeConfig_ActiveModeBridgeNcm()) {
+            USBFSD->UEP5_6_MOD = USBFS_UEP5_RX_EN | USBFS_UEP6_TX_EN;
+            /* Try bidirectional EP7 like ECM mode - USBFS may require this for bulk */
+            USBFSD_UEP_MOD( 3 ) = USBFS_UEP7_TX_EN | USBFS_UEP7_RX_EN;
+            USBFSD->UEP5_DMA = (uint32_t)EP5_DatabufHD;
+            USBFSD->UEP6_DMA = (uint32_t)EP6_DatabufHD;
+            USBFSD->UEP7_DMA = (uint32_t)EP7_DatabufHD;
+            USBFSD->UEP6_TX_LEN = 0;
+            USBFSD->UEP6_TX_CTRL = USBFS_UEP_T_RES_NAK;
+            USBFSD->UEP5_RX_CTRL = USBFS_UEP_R_RES_ACK;
+            USBFSD->UEP7_TX_LEN = 0;
+            USBFSD->UEP7_TX_CTRL = USBFS_UEP_T_RES_NAK;
+            USBFSD->UEP7_RX_CTRL = USBFS_UEP_R_RES_NAK;
+            USBFS_Endp_Busy[DEF_UEP7] = 0;
+        }
+#endif
+
         USBFSD->INT_EN = USBFS_UIE_SUSPEND | USBFS_UIE_BUS_RST | USBFS_UIE_TRANSFER;
 
         /* Wait for power stability before enabling D+ pull-up */
@@ -785,7 +979,7 @@ void USBFS_IRQHandler( void )
                         USBFS_Endp_Busy[ DEF_UEP4 ] = 0;
                         break;
 
-#if defined(ENABLE_UAC) || USB_WORK_MODE_COMPILES_TARGET_CDC_ACM || USB_WORK_MODE_COMPILES_TARGET_CDC_ECM
+#if defined(ENABLE_UAC) || USB_WORK_MODE_COMPILES_TARGET_CDC_ACM || USB_WORK_MODE_COMPILES_TARGET_CDC_ECM || USB_WORK_MODE_COMPILES_BRIDGE_NCM
                     case USBFS_UIS_TOKEN_IN | DEF_UEP5:
 #ifdef ENABLE_UAC
                         if (USB_ModeConfig_ActiveModeHasTargetUac()) {
@@ -801,12 +995,33 @@ void USBFS_IRQHandler( void )
                         }
                         break;
 
-#if USB_WORK_MODE_COMPILES_TARGET_CDC_ACM || USB_WORK_MODE_COMPILES_TARGET_CDC_ECM
+#if (USB_WORK_MODE_COMPILES_TARGET_CDC_ACM || USB_WORK_MODE_COMPILES_TARGET_CDC_ECM) && !USB_WORK_MODE_COMPILES_BRIDGE_NCM
                     case USBFS_UIS_TOKEN_IN | DEF_UEP7:
                         g_usbfs_ep7_in_count++;
                         USBFSD->UEP7_TX_CTRL = ( USBFSD->UEP7_TX_CTRL & ~USBFS_UEP_T_RES_MASK ) | USBFS_UEP_T_RES_NAK;
                         USBFSD->UEP7_TX_CTRL ^= USBFS_UEP_T_TOG;
                         USBFS_Endp_Busy[ DEF_UEP7 ] = 0;
+                        break;
+#endif
+
+#if USB_WORK_MODE_COMPILES_BRIDGE_NCM
+                    case USBFS_UIS_TOKEN_IN | DEF_UEP6:
+                        /* NCM bridge mode: EP6 interrupt IN (link notification) */
+                        if (USB_ModeConfig_ActiveModeBridgeNcm()) {
+                            USBFSD->UEP6_TX_CTRL = ( USBFSD->UEP6_TX_CTRL & ~USBFS_UEP_T_RES_MASK ) | USBFS_UEP_T_RES_NAK;
+                            USBFSD->UEP6_TX_CTRL ^= USBFS_UEP_T_TOG;
+                            USBFS_Endp_Busy[ DEF_UEP6 ] = 0;
+                        }
+                        break;
+
+                    case USBFS_UIS_TOKEN_IN | DEF_UEP7:
+                        /* NCM bridge mode: EP7 bulk IN (NTB data to host) */
+                        if (USB_ModeConfig_ActiveModeBridgeNcm()) {
+                            g_usbfs_ep7_in_count++;
+                            USBFSD->UEP7_TX_CTRL = ( USBFSD->UEP7_TX_CTRL & ~USBFS_UEP_T_RES_MASK ) | USBFS_UEP_T_RES_NAK;
+                            USBFSD->UEP7_TX_CTRL ^= USBFS_UEP_T_TOG;
+                            USBFS_Endp_Busy[ DEF_UEP7 ] = 0;
+                        }
                         break;
 #endif
 #endif
@@ -894,7 +1109,30 @@ void USBFS_IRQHandler( void )
                         }
                         break;
 
-#if defined(ENABLE_UAC) || USB_WORK_MODE_COMPILES_TARGET_CDC_ACM || USB_WORK_MODE_COMPILES_TARGET_CDC_ECM
+#if defined(ENABLE_UAC) || USB_WORK_MODE_COMPILES_TARGET_CDC_ACM || USB_WORK_MODE_COMPILES_TARGET_CDC_ECM || USB_WORK_MODE_COMPILES_BRIDGE_NCM
+
+#if USB_WORK_MODE_COMPILES_BRIDGE_NCM
+                    case USBFS_UIS_TOKEN_OUT | DEF_UEP5:
+                        /* NCM bridge mode: EP5 bulk OUT (NTB data from host) */
+                        g_usbfs_ep5_in_count++;  /* Reuse counter for debug */
+                        if (USB_ModeConfig_ActiveModeBridgeNcm()) {
+                            if (intst & USBFS_UIS_TOG_OK) {
+                                NCM_Bridge_TargetRxDone(EP5_DatabufHD, USBFSD->RX_LEN);
+                                USBFSD->UEP5_RX_CTRL ^= USBFS_UEP_R_TOG;
+                            }
+                            else {
+                                /* ACKed but discarded: one chunk of the NTB
+                                 * byte stream is gone (see the counter's
+                                 * comment).  Never flip the expected toggle
+                                 * here -- that is what makes the pipe
+                                 * converge again on the next packet. */
+                                g_usbfs_ep5_tog_bad_count++;
+                            }
+                            USBFSD->UEP5_RX_CTRL = (USBFSD->UEP5_RX_CTRL & ~USBFS_UEP_R_RES_MASK) | USBFS_UEP_R_RES_ACK;
+                        }
+                        break;
+#endif
+
                     case USBFS_UIS_TOKEN_OUT | DEF_UEP6:
 #ifdef ENABLE_UAC
                         if (USB_ModeConfig_ActiveModeHasTargetUac()) {
@@ -974,11 +1212,21 @@ void USBFS_IRQHandler( void )
 
                             case HID_GET_REPORT:
                                 if( ( (uint8_t)( USBFS_SetupReqIndex & 0xFF ) == USBFS_MODE_HID_IF ) &&
-                                    ( (uint8_t)( USBFS_SetupReqValue >> 8 ) == USBFS_HID_REPORT_TYPE_FEATURE ) &&
-                                    ( (uint8_t)( USBFS_SetupReqValue & 0xFF ) == USBFS_MODE_HID_REPORT_ID ) )
+                                    ( (uint8_t)( USBFS_SetupReqValue >> 8 ) == USBFS_HID_REPORT_TYPE_FEATURE ) )
                                 {
-                                    USBFS_ModeHid_FillReport( USBFS_EP0_Buf );
-                                    USBFS_SetupReqLen = USBFS_MODE_HID_REPORT_LEN;
+                                    uint8_t req_report_id = (uint8_t)( USBFS_SetupReqValue & 0xFF );
+                                    if( req_report_id == USBFS_MODE_HID_REPORT_ID ) {
+                                        USBFS_ModeHid_FillReport( USBFS_EP0_Buf );
+                                        USBFS_SetupReqLen = USBFS_MODE_HID_REPORT_LEN;
+                                    }
+                                    else if( req_report_id == USBFS_MODE_HID_DEBUG_REPORT_ID && USBFS_ModeHidDebugReady ) {
+                                        memcpy( USBFS_EP0_Buf, USBFS_ModeHidDebugBuf, USBFS_MODE_HID_REPORT_LEN );
+                                        USBFS_SetupReqLen = USBFS_MODE_HID_REPORT_LEN;
+                                        USBFS_ModeHidDebugReady = 0;  /* Clear flag after reading */
+                                    }
+                                    else {
+                                        errflag = 0xFF;
+                                    }
                                 }
                                 else
                                 {
@@ -1186,6 +1434,104 @@ void USBFS_IRQHandler( void )
                                 break;
 #endif
 
+#if USB_WORK_MODE_COMPILES_BRIDGE_NCM
+                            case USBFS_CDC_NCM_REQ_GET_NTB_PARAMS:
+                                if( USB_ModeConfig_ActiveModeBridgeNcm() &&
+                                    ( ( USBFS_SetupReqType & USB_REQ_RECIP_MASK ) == USB_REQ_RECIP_INTERF ) &&
+                                    ( (uint8_t)( USBFS_SetupReqIndex & 0xFF ) == USBFS_CDC_NCM_IF_COMM ) )
+                                {
+                                    memcpy( USBFS_EP0_Buf, USBFS_CDC_NCM_NtbParams, sizeof( USBFS_CDC_NCM_NtbParams ) );
+                                    if( USBFS_SetupReqLen > sizeof( USBFS_CDC_NCM_NtbParams ) )
+                                    {
+                                        USBFS_SetupReqLen = sizeof( USBFS_CDC_NCM_NtbParams );
+                                    }
+                                    len = USBFS_SetupReqLen;
+                                }
+                                else
+                                {
+                                    errflag = 0xFF;
+                                }
+                                break;
+
+                            case USBFS_CDC_NCM_REQ_GET_NET_ADDR:
+                                if( USB_ModeConfig_ActiveModeBridgeNcm() &&
+                                    ( ( USBFS_SetupReqType & USB_REQ_RECIP_MASK ) == USB_REQ_RECIP_INTERF ) &&
+                                    ( (uint8_t)( USBFS_SetupReqIndex & 0xFF ) == USBFS_CDC_NCM_IF_COMM ) )
+                                {
+                                    memcpy( USBFS_EP0_Buf, USBFS_CDC_NCM_MacAddr, MAC_ADDR_LEN );
+                                    if( USBFS_SetupReqLen > MAC_ADDR_LEN )
+                                    {
+                                        USBFS_SetupReqLen = MAC_ADDR_LEN;
+                                    }
+                                    len = USBFS_SetupReqLen;
+                                }
+                                else
+                                {
+                                    errflag = 0xFF;
+                                }
+                                break;
+
+                            case USBFS_CDC_NCM_REQ_GET_NTB_FMT:
+                            case USBFS_CDC_NCM_REQ_GET_NTB_IN_SZ:
+                            case USBFS_CDC_NCM_REQ_GET_MAX_DGRAM:
+                            case USBFS_CDC_NCM_REQ_GET_CRC_MODE:
+                                if( USB_ModeConfig_ActiveModeBridgeNcm() &&
+                                    ( ( USBFS_SetupReqType & USB_REQ_RECIP_MASK ) == USB_REQ_RECIP_INTERF ) &&
+                                    ( (uint8_t)( USBFS_SetupReqIndex & 0xFF ) == USBFS_CDC_NCM_IF_COMM ) )
+                                {
+                                    uint32_t value = 0;
+                                    uint16_t value_len = 2;
+
+                                    switch( USBFS_SetupReqCode )
+                                    {
+                                        case USBFS_CDC_NCM_REQ_GET_NTB_IN_SZ:
+                                            value = NCM_NTB_MAX_SIZE;
+                                            value_len = 4;
+                                            break;
+                                        case USBFS_CDC_NCM_REQ_GET_MAX_DGRAM:
+                                            value = 1514u;
+                                            value_len = 2;
+                                            break;
+                                        default:
+                                            /* NTB format 0 = NTB-16, CRC mode 0 = no CRC */
+                                            break;
+                                    }
+
+                                    USBFS_EP0_Buf[0] = (uint8_t)value;
+                                    USBFS_EP0_Buf[1] = (uint8_t)( value >> 8 );
+                                    USBFS_EP0_Buf[2] = (uint8_t)( value >> 16 );
+                                    USBFS_EP0_Buf[3] = (uint8_t)( value >> 24 );
+                                    if( USBFS_SetupReqLen > value_len )
+                                    {
+                                        USBFS_SetupReqLen = value_len;
+                                    }
+                                    len = USBFS_SetupReqLen;
+                                }
+                                else
+                                {
+                                    errflag = 0xFF;
+                                }
+                                break;
+
+                            case USBFS_CDC_NCM_REQ_SET_NET_ADDR:
+                            case USBFS_CDC_NCM_REQ_SET_NTB_FMT:
+                            case USBFS_CDC_NCM_REQ_SET_NTB_IN_SZ:
+                            case USBFS_CDC_NCM_REQ_SET_MAX_DGRAM:
+                            case USBFS_CDC_NCM_REQ_SET_CRC_MODE:
+                                if( USB_ModeConfig_ActiveModeBridgeNcm() &&
+                                    ( ( USBFS_SetupReqType & USB_REQ_RECIP_MASK ) == USB_REQ_RECIP_INTERF ) &&
+                                    ( (uint8_t)( USBFS_SetupReqIndex & 0xFF ) == USBFS_CDC_NCM_IF_COMM ) )
+                                {
+                                    /* Accept but ignore SET requests for now */
+                                    USBFS_SetupReqLen = 0;
+                                }
+                                else
+                                {
+                                    errflag = 0xFF;
+                                }
+                                break;
+#endif
+
                             default:
 #ifdef ENABLE_UAC
                                                                 /* UAC 1.0 endpoint sampling-frequency control. */
@@ -1218,6 +1564,75 @@ void USBFS_IRQHandler( void )
                                 break;
                         }
                     }
+                    else if( ( USBFS_SetupReqType & USB_REQ_TYP_MASK ) == USB_REQ_TYP_VENDOR )
+                    {
+                        /* Vendor Request */
+                        switch( USBFS_SetupReqCode )
+                        {
+                            case 0x50:  /* DEBUG_MEM_READ */
+                            /* bmRequestType: 0xC1 (vendor, device-to-host, device) */
+                            /* bRequest: 0x50 (DEBUG_MEM_READ) */
+                            /* wValue: address high (upper 16 bits) */
+                            /* wIndex: address low (lower 16 bits) */
+                            /* wLength: number of bytes to read */
+                            {
+                                uint32_t addr = ((uint32_t)USBFS_SetupReqValue << 16) | USBFS_SetupReqIndex;
+                                uint16_t read_len = USBFS_SetupReqLen;
+                                volatile uint8_t *src = (volatile uint8_t *)addr;
+                                if( read_len > 64 ) read_len = 64;  /* Limit to EP0 buffer size */
+                                /* Copy byte by byte to ensure completion */
+                                for( uint16_t i = 0; i < read_len; i++ ) {
+                                    USBFS_EP0_Buf[i] = src[i];
+                                }
+                                USBFS_SetupReqLen = read_len;  /* Tell common code how much to send */
+                                len = read_len;
+                            }
+                            break;
+
+                        case 0x51:  /* DEBUG_TEST - return fixed pattern */
+                            {
+                                USBFS_EP0_Buf[0] = 0xDE;
+                                USBFS_EP0_Buf[1] = 0xAD;
+                                USBFS_EP0_Buf[2] = 0xBE;
+                                USBFS_EP0_Buf[3] = 0xEF;
+                                USBFS_SetupReqLen = 4;  /* Tell common code how much to send */
+                                len = 4;
+                            }
+                            break;
+
+                        case 0x52:  /* GET_MS_DESCRIPTOR (Microsoft OS 1.0) */
+                            /* wIndex = 0x0004 -> CompatibleID feature descriptor.
+                             * Windows requests this (after reading string 0xEE)
+                             * before binding the in-box UsbNcm host driver.
+                             * NOTE: cap the response at the host's wLength —
+                             * Windows may read the 16-byte header first; sending
+                             * more than requested makes the query fail and the
+                             * driver falls back to a generic class match. */
+                            {
+#if USB_WORK_MODE_COMPILES_BRIDGE_NCM
+                                if( USB_ModeConfig_ActiveModeBridgeNcm() &&
+                                    USBFS_SetupReqIndex == 0x0004 )
+                                {
+                                    memcpy( USBFS_EP0_Buf, MsOsCompatIdDesc, sizeof(MsOsCompatIdDesc) );
+                                    if( USBFS_SetupReqLen > sizeof(MsOsCompatIdDesc) )
+                                    {
+                                        USBFS_SetupReqLen = sizeof(MsOsCompatIdDesc);
+                                    }
+                                    len = USBFS_SetupReqLen;
+                                }
+                                else
+#endif
+                                {
+                                    errflag = 0xFF;
+                                }
+                            }
+                            break;
+
+                        default:
+                            errflag = 0xFF;
+                            break;
+                    }
+                }
                 }
                 else
                 {
@@ -1343,6 +1758,36 @@ void USBFS_IRQHandler( void )
                                             {
                                                 pUSBFS_Descr = MyTargetEcmMacInfo;
                                                 len = DEF_USBD_ECM_MAC_DESC_LEN;
+                                            }
+                                            else
+                                            {
+                                                errflag = 0xFF;
+                                            }
+                                            break;
+#endif
+
+#if USB_WORK_MODE_COMPILES_BRIDGE_NCM
+                                        case 0x06:
+                                            /* NCM MAC address string */
+                                            if( USB_ModeConfig_ActiveModeBridgeNcm() )
+                                            {
+                                                pUSBFS_Descr = MyNcmMacInfo;
+                                                len = 0x1A;  /* 26 bytes */
+                                            }
+                                            else
+                                            {
+                                                errflag = 0xFF;
+                                            }
+                                            break;
+
+                                        case 0xEE:
+                                            /* Microsoft OS 1.0 string descriptor:
+                                             * tells Windows the vendor-code request
+                                             * that serves the WINNCM CompatibleID. */
+                                            if( USB_ModeConfig_ActiveModeBridgeNcm() )
+                                            {
+                                                pUSBFS_Descr = MsOsStringDesc;
+                                                len = sizeof(MsOsStringDesc);
                                             }
                                             else
                                             {
@@ -1664,6 +2109,43 @@ void USBFS_IRQHandler( void )
                                 }
                             }
 #endif /* USB_WORK_MODE_COMPILES_TARGET_CDC_ECM */
+
+#if USB_WORK_MODE_COMPILES_BRIDGE_NCM
+                            /* CDC-NCM data interface: alt=0 disables endpoints,
+                             * alt=1 enables EP5 (bulk OUT) and EP7 (bulk IN).
+                             * NCM data interface is IF5 in mode 8 (HID+NCM bridge). */
+                            if (USB_ModeConfig_ActiveModeBridgeNcm() && USBFS_SetupReqIndex == 5) {
+                                g_usbfs_set_interface_if5_count++;
+                                uint8_t alt = (uint8_t)(USBFS_SetupReqValue & 0xFF);
+                                if (alt == 1) {
+                                    /* Enable Target NCM endpoints.
+                                     * EP5 OUT: bulk RX from host
+                                     * EP7 IN: bulk TX to host
+                                     * Explicitly reset data toggle to DATA0 to ensure
+                                     * host and device are in sync. */
+                                    USBFSD->UEP5_RX_CTRL = (USBFSD->UEP5_RX_CTRL & ~USBFS_UEP_R_TOG) | USBFS_UEP_R_RES_ACK;
+                                    USBFSD->UEP7_TX_CTRL = (USBFSD->UEP7_TX_CTRL & ~USBFS_UEP_T_TOG) | USBFS_UEP_T_RES_NAK;
+                                    USBFSD->UEP7_RX_CTRL = (USBFSD->UEP7_RX_CTRL & ~USBFS_UEP_R_TOG) | USBFS_UEP_R_RES_NAK;
+                                    USBFSD->UEP7_TX_LEN  = 0;
+                                    USBFS_Endp_Busy[DEF_UEP7] = 0;
+                                    /* Re-arm link notification so host sees link-up */
+                                    NCM_Bridge_Target_SetDataAlt(1);
+                                    g_target_ncm_data_if_active = 1;
+                                }
+                                else {
+                                    /* Keep RX active even on alt=0 — host may deactivate
+                                       then immediately reactivate, and we need to receive
+                                       during this window. */
+                                    USBFSD->UEP5_RX_CTRL = (USBFSD->UEP5_RX_CTRL & ~USBFS_UEP_R_TOG) | USBFS_UEP_R_RES_ACK;
+                                    USBFSD->UEP7_TX_CTRL = (USBFSD->UEP7_TX_CTRL & ~USBFS_UEP_T_TOG) | USBFS_UEP_T_RES_NAK;
+                                    USBFSD->UEP7_RX_CTRL = (USBFSD->UEP7_RX_CTRL & ~USBFS_UEP_R_TOG) | USBFS_UEP_R_RES_NAK;
+                                    USBFSD->UEP7_TX_LEN  = 0;
+                                    USBFS_Endp_Busy[DEF_UEP7] = 0;
+                                    NCM_Bridge_Target_SetDataAlt(0);
+                                    g_target_ncm_data_if_active = 1;
+                                }
+                            }
+#endif /* USB_WORK_MODE_COMPILES_BRIDGE_NCM */
                             break;
 
                         /* host get status of specified device/interface/end-points */
@@ -1810,6 +2292,24 @@ void USBFS_IRQHandler( void )
         USBFSD->DEV_ADDR = 0;
         USBFS_Device_Endp_Init( );
 
+#if USB_WORK_MODE_COMPILES_BRIDGE_NCM
+        /* Ensure NCM endpoint configuration is correct after reset */
+        if (USB_ModeConfig_ActiveModeBridgeNcm()) {
+            USBFSD->UEP5_6_MOD = USBFS_UEP5_RX_EN | USBFS_UEP6_TX_EN;
+            USBFSD_UEP_MOD( 3 ) = USBFS_UEP7_TX_EN | USBFS_UEP7_RX_EN;
+            USBFSD->UEP5_DMA = (uint32_t)EP5_DatabufHD;
+            USBFSD->UEP6_DMA = (uint32_t)EP6_DatabufHD;
+            USBFSD->UEP7_DMA = (uint32_t)EP7_DatabufHD;
+            USBFSD->UEP6_TX_LEN = 0;
+            USBFSD->UEP6_TX_CTRL = USBFS_UEP_T_RES_NAK;
+            USBFSD->UEP5_RX_CTRL = USBFS_UEP_R_RES_ACK;
+            USBFSD->UEP7_TX_LEN = 0;
+            USBFSD->UEP7_TX_CTRL = USBFS_UEP_T_RES_NAK;
+            USBFSD->UEP7_RX_CTRL = USBFS_UEP_R_RES_NAK;
+            USBFS_Endp_Busy[DEF_UEP7] = 0;
+        }
+#endif
+
         /* Restore critical control registers (consistent with USBFS_Device_Init) */
         USBFSD->INT_EN    = USBFS_UIE_SUSPEND | USBFS_UIE_BUS_RST | USBFS_UIE_TRANSFER;
         USBFSD->BASE_CTRL = USBFS_UC_DEV_PU_EN | USBFS_UC_INT_BUSY | USBFS_UC_DMA_EN;
@@ -1821,6 +2321,20 @@ void USBFS_IRQHandler( void )
         else if (USB_ModeConfig_ActiveModeBridgeEcm()) {
             ECM_Bridge_InitTarget();
         }
+#if USB_WORK_MODE_COMPILES_BRIDGE_NCM
+        else if (USB_ModeConfig_ActiveModeBridgeNcm()) {
+            NCM_Bridge_InitTarget();
+            /* Force notification state to DOWN if not already set */
+            extern volatile uint8_t g_target_ncm_notify_state;
+            extern volatile uint32_t g_ncm_init_target_count;
+            g_ncm_init_target_count++;
+            if (g_target_ncm_notify_state == 0) {
+                g_target_ncm_notify_state = 1;  /* NCM_NOTIFY_DOWN */
+            }
+            extern volatile uint32_t g_ncm_bus_reset_count;
+            g_ncm_bus_reset_count++;
+        }
+#endif
         USBFSD->INT_FG = USBFS_UIF_BUS_RST;
     }
     else if( intflag & USBFS_UIF_SUSPEND )

@@ -10,7 +10,7 @@
  *
  * Timing:
  *   - TIM2 provides a 1 ms systick (systick_ms) used by all non-blocking effects.
- *   - TIM3 runs at 1 MHz (72 MHz / 72), ARR=999 -> 1 kHz PWM, 0~999 duty.
+ *   - TIM3 runs at 1 MHz (96 MHz timer clock / 96), ARR=999 -> 1 kHz PWM, 0~999 duty.
  *     Because the RGB LED is common-anode (active-low), a larger duty value
  *     means lower brightness: pwm = (1.0 - intensity) * 999.
  *
@@ -29,6 +29,7 @@
  *   - PC13 is a feedback output (not PWM), reset LOW at init.
  */
 
+#include "wch_irq.h"
 #include "RGB.h"
 #include "sd_switch.h"
 #include <math.h>
@@ -69,8 +70,8 @@ static uint8_t startup_active = 0;      /* 1 while startup sequence is running *
 
 /* ====================== TIM2: 1 ms Systick ====================== */
 /*
- * TIM2 is clocked at 36 MHz (APB1 x2), prescaler 36 -> 1 MHz tick.
- * ARR = 999 -> 1 kHz update interrupt = 1 ms period.
+ * HCLK = 96 MHz, PCLK1 = HCLK/2, so the TIM2 clock is 96 MHz.
+ * Prescaler 96 -> 1 MHz tick; ARR = 999 -> 1 kHz update = 1 ms period.
  * Used only as a timebase for RGB effects; does not drive any GPIO.
  */
 void RGB_TIM_Init(void)
@@ -79,7 +80,7 @@ void RGB_TIM_Init(void)
 
     TIM_TimeBaseInitTypeDef TIM_TimeBaseStructure = {0};
     TIM_TimeBaseStructure.TIM_Period = 999;          /* 1000 ticks per period */
-    TIM_TimeBaseStructure.TIM_Prescaler = 35;        /* 36 MHz / 36 = 1 MHz */
+    TIM_TimeBaseStructure.TIM_Prescaler = SystemCoreClock / 1000000 - 1;
     TIM_TimeBaseStructure.TIM_ClockDivision = 0;
     TIM_TimeBaseStructure.TIM_CounterMode = TIM_CounterMode_Up;
     TIM_TimeBaseInit(TIM2, &TIM_TimeBaseStructure);
@@ -96,7 +97,7 @@ void RGB_TIM_Init(void)
 }
 
 /* TIM2 interrupt: increment the millisecond counter */
-void TIM2_IRQHandler(void) __attribute__((interrupt("WCH-Interrupt-fast")));
+void TIM2_IRQHandler(void) WCH_IRQ_FAST;
 void TIM2_IRQHandler(void)
 {
     if (TIM_GetITStatus(TIM2, TIM_IT_Update) != RESET)
@@ -131,13 +132,13 @@ void RGB_Init(void)
 
     /* --- Step 2: TIM3 PWM timebase --- */
     /*
-     * TIM3 clock = 72 MHz, prescaler 72 -> 1 MHz,
+     * TIM3 clock = PCLK1 x2 = 96 MHz, prescaler 96 -> 1 MHz,
      * ARR = 999 -> 1 kHz PWM frequency, duty range 0~999.
      */
     RCC_APB1PeriphClockCmd(RCC_APB1Periph_TIM3, ENABLE);
     TIM_TimeBaseInitTypeDef TIM_TimeBaseStructure = {0};
     TIM_TimeBaseStructure.TIM_Period = 999;
-    TIM_TimeBaseStructure.TIM_Prescaler = 71;
+    TIM_TimeBaseStructure.TIM_Prescaler = SystemCoreClock / 1000000 - 1;
     TIM_TimeBaseStructure.TIM_ClockDivision = 0;
     TIM_TimeBaseStructure.TIM_CounterMode = TIM_CounterMode_Up;
     TIM_TimeBaseInit(TIM3, &TIM_TimeBaseStructure);
@@ -160,7 +161,11 @@ void RGB_Init(void)
     TIM_Cmd(TIM3, ENABLE);
 
     /* --- Step 3: TIM2 systick --- */
+    /* TIM2 is now initialized early in main() via Systick_Init() */
+    /* Only call RGB_TIM_Init() for KVM-Go (version 1) which has RGB LEDs */
+#if version == 1
     RGB_TIM_Init();
+#endif
 
     /* --- Step 4: PA14 as input pull-up (SD LED enable, active-low) --- */
     RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOA, ENABLE);

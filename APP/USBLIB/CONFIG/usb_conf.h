@@ -71,6 +71,19 @@
 #define ENDP6_RX_ECM_ADDR       (0x180)                     /* 32B, ECM bulk OUT */
 #define ENDP6_TX_ECM_ADDR       (0x1A0)                     /* 32B, ECM bulk IN (same EP, other direction) */
 
+/* Mode 8 (NCM bridge) USBLIB-side PMA buffers.  They reuse PMA regions
+ * whose owners are unused in this mode (no CDC-ACM serial, no UAC, no HID
+ * on the USBLIB controller):
+ *   EP5 IN  notification INT 16B  -> EP1 TX slot
+ *   EP3 OUT bulk RX 64B           -> EP3 TX slot (EP3 is OUT-only in mode 8)
+ *   EP4 IN  bulk TX 64B           -> UAC ISO IN slot
+ * NTBs are streamed in 64-byte packets; PMA cannot hold a whole NTB. */
+#if USB_WORK_MODE_COMPILES_BRIDGE_NCM
+#define ENDP5_NCM_TXADDR    (0xC0)                          /* 16B, NCM notification IN */
+#define ENDP3_NCM_RXADDR    (0x110)                         /* 64B, NCM bulk OUT */
+#define ENDP4_NCM_TXADDR    (0x150)                         /* 64B, NCM bulk IN */
+#endif
+
 /* Serial data endpoint for CDC-ACM. */
 #define USBD_SERIAL_ENDP       ENDP3
 #define USBD_SERIAL_BUSY       USBD_Endp3_Busy
@@ -96,6 +109,20 @@
 #define ECM_USBD_BULK_IN_BUSY    USBD_Endp3_Busy
 #define ECM_USBD_EP_INT_IN       EP1_IN
 #define ECM_USBD_EP_BULK_IN      EP3_IN
+#endif
+
+/* CDC NCM bridge endpoint configuration:
+ *   Notification: EP5 IN (interrupt)
+ *   Data: EP3 OUT (host->device), EP4 IN (device->host) */
+#if USB_WORK_MODE_COMPILES_BRIDGE_NCM
+#define NCM_USBD_INT_ENDP        ENDP5
+#define NCM_USBD_BULK_OUT_ENDP   ENDP3
+#define NCM_USBD_BULK_IN_ENDP    ENDP4
+#define NCM_USBD_INT_BUSY        USBD_Endp5_Busy
+#define NCM_USBD_BULK_IN_BUSY    USBD_Endp4_Busy
+#define NCM_USBD_EP_INT_IN       EP5_IN
+#define NCM_USBD_EP_BULK_OUT     EP3_OUT
+#define NCM_USBD_EP_BULK_IN      EP4_IN
 #endif
 
 
@@ -127,12 +154,20 @@
 #endif
 // #define  EP3_IN_Callback   NOP_Process
 // #define  EP4_IN_Callback   NOP_Process  /* UAC ISO IN handled in uac_handler */
+#if USB_WORK_MODE_COMPILES_BRIDGE_NCM
+/* EP5 IN handled in usb_endp.c for NCM bridge mode */
+#else
 #define  EP5_IN_Callback   NOP_Process
+#endif
 #define  EP7_IN_Callback   NOP_Process
 
 #define  EP1_OUT_Callback   NOP_Process
 // #define  EP2_OUT_Callback   NOP_Process
+#if USB_WORK_MODE_COMPILES_BRIDGE_NCM
+/* EP3 OUT handled in usb_endp.c for NCM bridge mode */
+#else
 #define  EP3_OUT_Callback   NOP_Process
+#endif
 // #define  EP4_OUT_Callback   NOP_Process  /* EP4 ISO OUT handled in usb_endp.c */
 // #define  EP5_OUT_Callback   NOP_Process  /* CDC bulk OUT relocated to EP5 */
 #if USB_WORK_MODE_HAS_HOST_ACM_AND_ECM

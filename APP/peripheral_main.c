@@ -24,11 +24,42 @@
 #include "include/uac_handler.h"
 #include "include/acm_bridge.h"
 #include "include/ecm_bridge.h"
+#include "include/ncm_bridge.h"
 #include "include/usb_mode_config.h"
 #include "include/default_target_config.h"
 #include "include/pwm_led.h"
 #include "include/button.h"
 #include "include/ecm_ip_config.h"
+#include "include/usbd_desc.h"
+#include "include/mac_uid.h"
+
+/*********************************************************************
+ * @fn      Systick_Init
+ *
+ * @brief   Initialize TIM2 as 1ms systick timer (works for all hardware variants)
+ */
+static void Systick_Init(void)
+{
+    RCC_APB1PeriphClockCmd(RCC_APB1Periph_TIM2, ENABLE);
+
+    TIM_TimeBaseInitTypeDef TIM_TimeBaseStructure = {0};
+    TIM_TimeBaseStructure.TIM_Period = 999;          /* 1000 ticks per period */
+    /* HCLK = 96 MHz, PCLK1 = HCLK/2 = 48 MHz, TIM2 clock = PCLK1 x2 = 96 MHz */
+    TIM_TimeBaseStructure.TIM_Prescaler = SystemCoreClock / 1000000 - 1;
+    TIM_TimeBaseStructure.TIM_ClockDivision = 0;
+    TIM_TimeBaseStructure.TIM_CounterMode = TIM_CounterMode_Up;
+    TIM_TimeBaseInit(TIM2, &TIM_TimeBaseStructure);
+
+    TIM_ITConfig(TIM2, TIM_IT_Update, ENABLE);
+    TIM_Cmd(TIM2, ENABLE);
+
+    NVIC_InitTypeDef NVIC_InitStructure = {0};
+    NVIC_InitStructure.NVIC_IRQChannel = TIM2_IRQn;
+    NVIC_InitStructure.NVIC_IRQChannelPreemptionPriority = 1;
+    NVIC_InitStructure.NVIC_IRQChannelSubPriority = 0;
+    NVIC_InitStructure.NVIC_IRQChannelCmd = ENABLE;
+    NVIC_Init(&NVIC_InitStructure);
+}
 
 /*********************************************************************
  * GLOBAL TYPEDEFS
@@ -146,12 +177,10 @@ void Main_Circulation(void)
 #else
         Update_SDcard();
 #endif
-        //Enable Bluetooth broadcasting
-#ifdef ENABLE_BLE
-        if (version == 1 || version == 3) {
-            TMOS_SystemProcess();
-        }
-#endif
+        /* The BLE stack is pumped *after* the bridges, not before: TMOS runs
+         * application code inline (including the two notification pumps), so
+         * putting it first handed the NCM bridge whatever time was left over
+         * at the tail of every iteration. See docs/ncm-tmos-scheduling.md. */
         //Instruction code receiving protocol
         USB_DataRx_To_KMHandle();
         //Keyboard and mouse control code sending loop
@@ -169,6 +198,12 @@ void Main_Circulation(void)
             ECM_Bridge_Poll();
             ecm_polled = 1;
         }
+#if USB_WORK_MODE_COMPILES_BRIDGE_NCM
+        else if (USB_ModeConfig_ActiveModeBridgeNcm()) {
+            NCM_Bridge_Poll();
+            ecm_polled = 1;
+        }
+#endif
 #if USB_WORK_MODE_HAS_HOST_ACM_AND_ECM
         else if (USB_ModeConfig_ActiveModeHasHostCdcEcm() &&
                  USB_ModeConfig_ActiveModeHasHostCdcAcm()) {
@@ -189,6 +224,13 @@ void Main_Circulation(void)
         else if (BLE_Eth_HasActiveOrPendingConnection()) {
             ECM_Bridge_Poll();
             ecm_polled = 1;
+        }
+#endif
+
+        //Enable Bluetooth broadcasting
+#ifdef ENABLE_BLE
+        if (version == 1 || version == 3) {
+            TMOS_SystemProcess();
         }
 #endif
 
@@ -256,6 +298,13 @@ int main(void) {
     NVIC_PriorityGroupConfig(NVIC_PriorityGroup_1);
     SystemCoreClockUpdate();
     Delay_Init();
+    Systick_Init();  /* Initialize 1ms timer early - needed by all modules */
+
+    /* Derive this unit's four Ethernet addresses from the chip UID before
+     * anything can format a descriptor or send a frame.  Cheap (twelve byte
+     * reads plus a hash) and idempotent, so module inits may call it again. */
+    MacUid_Init();
+
     USB_ModeConfig_Init();
     ECM_IPConfig_Init();  // Initialize ECM IP configuration (before dependent modules)
     DefaultTargetConfig_Init();  // Uses ECM target IP as its fallback
@@ -264,7 +313,7 @@ int main(void) {
     Set_USBConfig();
     USB_Init();
     USB_Interrupts_Config();
-#ifdef ENABLE_BLE
+#if defined(ENABLE_BLE)
     WCHBLE_Init();
 #endif
     if (version == 1)
@@ -273,6 +322,8 @@ int main(void) {
     }
     //usbfs_init
     USBFS_RCC_Init();
+    /* iMACAddress strings must be filled before the port is connected. */
+    MyMacInfo_Init();
     USBFS_Device_Init(ENABLE);
     USB_Sleep_Wakeup_CFG();
 #ifdef USB_BRINGUP_DIAG
@@ -288,7 +339,7 @@ int main(void) {
     Keyboard_Init();
     Mouse_Init();
     //ble_init(Must be placed after USB initialization)
-#ifdef ENABLE_BLE
+#if defined(ENABLE_BLE)
     HAL_Init();
     GAPRole_PeripheralInit();
     Peripheral_Init();

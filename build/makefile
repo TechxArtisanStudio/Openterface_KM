@@ -24,6 +24,23 @@ RM := rm -rf
 # Everything here is ?=, so a command-line override still wins:
 #   make PRODUCT=kvmgo ENABLE_BLE=1
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# USB transport for the KeyMod family (BOARD_VERSION=3 only).
+#   ncm (default) — mode 8: the host sees a CDC-NCM NIC, which Windows binds
+#                   with its in-box UsbNcm.sys. Mode 8 compiles no CDC-ACM
+#                   interface, so there is no host COM port.
+#   ecm           — mode 7/4: the host sees a CDC-ECM NIC and keeps the
+#                   CDC-ACM port (mode 7). Windows needs a driver for it.
+# kvmgo and minikvm are deliberately not affected: their ECM compositions are
+# what ships, and silently dropping the COM port of a released product to make
+# a local build look like the bench image is how entry points drift apart.
+# A command-line override still wins: make USB_TRANSPORT=ecm PRODUCT=keymod-plus
+# ---------------------------------------------------------------------------
+USB_TRANSPORT ?= ncm
+ifneq ($(filter $(USB_TRANSPORT),ncm ecm),$(USB_TRANSPORT))
+$(error USB_TRANSPORT must be ncm or ecm, got '$(USB_TRANSPORT)')
+endif
+
 PRODUCT ?=
 
 ifeq ($(PRODUCT),kvmgo)
@@ -41,19 +58,19 @@ BOARD_VERSION ?= 3
 ENABLE_BLE ?= 1
 USE_LTO ?= 1
 ENABLE_OSCILLATOR ?= 1
-USB_WORK_MODE ?= hid_acm_ecm_bridge
+USB_WORK_MODE ?= $(if $(filter ecm,$(USB_TRANSPORT)),hid_acm_ecm_bridge,hid_ncm_bridge)
 else ifeq ($(PRODUCT),keymod-mini)
 BOARD_VERSION ?= 3
 ENABLE_BLE ?= 1
 USE_LTO ?= 1
 ENABLE_OSCILLATOR ?= 0
-USB_WORK_MODE ?= hid_ecm_bridge
+USB_WORK_MODE ?= $(if $(filter ecm,$(USB_TRANSPORT)),hid_ecm_bridge,hid_ncm_bridge)
 else ifeq ($(PRODUCT),keymod-plus-beta)
 BOARD_VERSION ?= 3
 ENABLE_BLE ?= 1
 USE_LTO ?= 1
 ENABLE_OSCILLATOR ?= 0
-USB_WORK_MODE ?= hid_acm_ecm_bridge
+USB_WORK_MODE ?= $(if $(filter ecm,$(USB_TRANSPORT)),hid_acm_ecm_bridge,hid_ncm_bridge)
 else ifneq ($(PRODUCT),)
 $(error Unknown PRODUCT '$(PRODUCT)' — use kvmgo, minikvm, keymod-plus, keymod-plus-beta or keymod-mini)
 else
@@ -93,10 +110,11 @@ endif
 #   hid_acm             = target HID, host CDC ACM
 #   hid_uac_acm         = + UAC
 #   hid_acm_bridge      = target CDC ACM scaffold + host CDC ACM
-#   hid_ecm_bridge      = CDC ECM toward host and target, no CDC ACM  (keymod-mini)
+#   hid_ecm_bridge      = CDC ECM toward host and target, no CDC ACM  (keymod-mini, ECM)
 #   hid_uac_ecm         = ECM + UAC; no shipping product uses it
 #   hid_acm_ecm         = CDC ACM + CDC ECM                                   (minikvm)
-#   hid_acm_ecm_bridge  = CDC ACM + CDC ECM + target-side ECM bridge         (kvmgo, keymod-plus)
+#   hid_acm_ecm_bridge  = CDC ACM + CDC ECM + target-side ECM bridge         (kvmgo, keymod-plus ECM)
+#   hid_ncm_bridge      = CDC NCM toward host, target-side NCM bridge        (KeyMod default)
 USB_WORK_MODE ?= $(if $(filter 0,$(ENABLE_UAC)),hid_acm,hid_uac_acm)
 
 ifeq ($(USB_WORK_MODE),hid_acm)
@@ -116,6 +134,9 @@ USB_WORK_MODE_ID := 6
 USB_WORK_MODE_ENABLE_UAC := 0
 else ifeq ($(USB_WORK_MODE),hid_acm_ecm_bridge)
 USB_WORK_MODE_ID := 7
+USB_WORK_MODE_ENABLE_UAC := 0
+else ifeq ($(USB_WORK_MODE),hid_ncm_bridge)
+USB_WORK_MODE_ID := 8
 USB_WORK_MODE_ENABLE_UAC := 0
 else
 $(error Unsupported USB_WORK_MODE '$(USB_WORK_MODE)')
@@ -208,7 +229,7 @@ all:
 # Print the flags a product resolves to. Entry points echo this instead of
 # restating the table, which is how build.sh and CI drifted from each other.
 show-config:
-	@echo "PRODUCT=$(PRODUCT) BOARD_VERSION=$(BOARD_VERSION) USB_WORK_MODE=$(USB_WORK_MODE) (mode $(USB_WORK_MODE_ID)) ENABLE_BLE=$(ENABLE_BLE) ENABLE_OSCILLATOR=$(ENABLE_OSCILLATOR) USE_LTO=$(USE_LTO) BLE_NAME=$(BLE_NAME) ENABLE_STYLUS=$(ENABLE_STYLUS)"
+	@echo "PRODUCT=$(PRODUCT) BOARD_VERSION=$(BOARD_VERSION) USB_WORK_MODE=$(USB_WORK_MODE) (mode $(USB_WORK_MODE_ID)) USB_TRANSPORT=$(USB_TRANSPORT) ENABLE_BLE=$(ENABLE_BLE) ENABLE_OSCILLATOR=$(ENABLE_OSCILLATOR) USE_LTO=$(USE_LTO) BLE_NAME=$(BLE_NAME) ENABLE_STYLUS=$(ENABLE_STYLUS)"
 
 # Board targets: convenience wrappers over the product table above, for the
 # MounRiver IDE and manual builds. They run cp/objcopy locally, so the CI
@@ -288,7 +309,8 @@ CFLAGS += -DUSB_WORK_MODE=$(USB_WORK_MODE_ID)
 
 # All firmware versions: disable runtime profile switching to prevent
 # accidental mode changes. Each board uses its compiled work mode.
-CFLAGS += -DUSB_WORK_MODE_RUNTIME_PROFILES=1
+USB_WORK_MODE_RUNTIME_PROFILES ?= 1
+CFLAGS += -DUSB_WORK_MODE_RUNTIME_PROFILES=$(USB_WORK_MODE_RUNTIME_PROFILES)
 
 ifeq ($(ENABLE_OSCILLATOR),1)
 CFLAGS += -DCLK_OSC32K=0
@@ -309,19 +331,24 @@ endif
 ifeq ($(ENABLE_BLE),1)
 CFLAGS += -DENABLE_BLE
 CFLAGS += -DBLE_DEVICE_NAME="\"$(BLE_NAME)\""
-# BLE heap size in bytes — WCH minimum is 6144 (6 KB); default was 10240.
-# 10 KB: two peripheral connections (the invite handover keeps the previous
-# owner's link alive until the invited phone actually connects) need more
-# link contexts and TX buffers than a single-connection build.
+# BLE heap size in bytes — WCH minimum is 6144 (6 KB).
+# 10 KB gives the ATT pool and the enlarged controller cache (251-byte packets
+# x 8 buffers x up to 2 connections) enough headroom; the BLE-Eth tunnel needs
+# 246-byte fragments, so 8 KB leaves too little margin.
 BLE_MEMHEAP_SIZE ?= 10240
 CFLAGS += -DBLE_MEMHEAP_SIZE=$(BLE_MEMHEAP_SIZE)
 # Max BLE packet length (ATT_MTU = BLE_BUFF_MAX_LEN - 4).
-# 64 is the WCH default; fully adequate for HID keyboard/mouse reports.
-BLE_BUFF_MAX_LEN ?= 64
+# 64 (ATT_MTU 60) is the WCH default and enough for HID reports, but it forces
+# the BLE-Eth 246-byte fragments to span many notifications and throttles the
+# tunnel. 251 -> ATT_MTU 247 lets one fragment ride in a single notification.
+BLE_BUFF_MAX_LEN ?= 251
 CFLAGS += -DBLE_BUFF_MAX_LEN=$(BLE_BUFF_MAX_LEN)
 # Controller packet cache, shared by TX and RX (WCH default 5). Four TX
-# packets per event would leave the RX side a single buffer, so raise the pool.
-BLE_BUFF_NUM ?= 8
+# packets per event would leave the RX side a single buffer, so raise the
+# pool. 12 covers 4 in-flight TX notifies plus bidirectional tunnel traffic;
+# with 8 the RX side dropped write-without-response frames under load
+# (observed as one host DATA-ACK timeout per session on large echoes).
+BLE_BUFF_NUM ?= 12
 CFLAGS += -DBLE_BUFF_NUM=$(BLE_BUFF_NUM)
 # Max TX packets per connection event. One is enough for HID reports, but it
 # also caps every notification stream (BLE-Eth, CH9329 replies) to one packet

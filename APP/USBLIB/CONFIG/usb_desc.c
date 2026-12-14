@@ -12,6 +12,7 @@
 #include "../../include/Version_selection.h"
 #include "../../include/uac_desc.h"
 #include "../../include/usb_mode_config.h"
+#include "../../include/mac_uid.h"
 #include <string.h>
 
 /* USB Device Descriptors */
@@ -36,11 +37,74 @@ const uint8_t  USBD_DeviceDescriptor[] = {
     0x04, 0x01,                     // bcdDevice
     0x01,                           // iManufacturer
     0x02,                           // iProduct
-    0x00,                           // iSerialNumber
+    /* string index 3, filled at runtime with the UID-derived address.  With
+     * this left at 0 every unit presented the same (absent) serial, so two
+     * dongles looked like one device to Windows -- which keeps COM port
+     * numbers and driver bindings per serial -- and were indistinguishable in
+     * ioreg.  Every mode gets a serial: there is no mode where a per-unit
+     * identity is unwanted. */
+    0x03,                           // iSerialNumber
     0x01,                           // bNumConfigurations
 };
 
 /* USB Configuration Descriptors */
+#if USB_WORK_MODE_BRIDGE_NCM
+/* Mode 8 (hid_ncm_bridge): host-facing CDC-NCM NIC on the USBLIB (PMA)
+ * controller.  IF0 = NCM comm (EP5 IN notification), IF1 = NCM data
+ * (EP3 OUT / EP4 IN bulk).  iMACAddress=4 -> USBD_StringNcmMac.
+ * NOTE: the legacy USBD_ConfigDescriptor (CDC-ACM layout) below is not
+ * compiled in this mode; ECM support is intentionally omitted for now. */
+const uint8_t  USBD_NcmConfigDescriptor[USBD_SIZE_CONFIG_DESC] = {
+    /* Configuration Descriptor */
+    0x09,                           // bLength
+    0x02,                           // bDescriptorType
+    USBD_SIZE_CONFIG_DESC & 0xFF, USBD_SIZE_CONFIG_DESC >> 8, // wTotalLength: 102
+    0x02,                           // bNumInterfaces: NCM comm + NCM data
+    0x01,                           // bConfigurationValue
+    0x00,                           // iConfiguration
+    0x80,                           // bmAttributes: Bus Powered
+    0x32,                           // MaxPower: 100mA
+
+    /* IAD: CDC NCM (IF0=comm + IF1=data) */
+    0x08, 0x0B, 0x00, 0x02, 0x02, 0x0D, 0x00, 0x00,
+
+    /* Interface 0: CDC NCM Communication */
+    0x09, 0x04, 0x00, 0x00, 0x01, 0x02, 0x0D, 0x00, 0x00,
+    0x05, 0x24, 0x00, 0x10, 0x01,           /* Header, CDC 1.10 */
+    0x05, 0x24, 0x06, 0x00, 0x01,           /* Union: control IF0, data IF1 */
+    0x0D, 0x24, 0x0F, 0x04,                 /* Ethernet Networking, iMACAddress=4 */
+    0x00, 0x00, 0x00, 0x00,                 /* bmEthernetStatistics */
+    0xEA, 0x05,                             /* wMaxSegmentSize: 1514 */
+    0x00, 0x00,                             /* wNumberMCFilters: none */
+    0x00,                                   /* bNumberPowerFilters */
+    /* NCM Functional Descriptor: exactly 6 bytes (NCM 1.0 section 5.2).
+     * bmNetworkCapabilities is one byte; wMaxSegmentSize and the filter
+     * counts belong to the Ethernet Networking descriptor above.  The old
+     * 14-byte form is what makes Windows fail with Code 10. */
+    0x06, 0x24, 0x1A,                       /* NCM Functional */
+    0x00, 0x01,                             /* bcdNCMVersion: 1.00 */
+    0x01,                                   /* bmNetworkCapabilities: NET_ADDRESS */
+
+    /* Endpoint Descriptor: NCM notification EP5 IN (interrupt) */
+    0x07, 0x05, 0x85, 0x03, 0x10, 0x00, 0x10,
+
+    /* Interface 1: CDC NCM Data (alt 0, idle).
+     * bInterfaceProtocol must be 0x01 (NCM): macOS binds AppleUSBNCMData
+     * only to class 0x0A / subclass 0x00 / protocol 0x01, and with 0x00 the
+     * device enumerates but no network interface is created. */
+    0x09, 0x04, 0x01, 0x00, 0x00, 0x0A, 0x00, 0x01, 0x00,
+    /* Interface 1: CDC NCM Data (alt 1, active) */
+    0x09, 0x04, 0x01, 0x01, 0x02, 0x0A, 0x00, 0x01, 0x00,
+
+    /* Endpoint Descriptor: NCM data OUT EP3 (bulk) */
+    0x07, 0x05, 0x03, 0x02, 0x40, 0x00, 0x00,
+    /* Endpoint Descriptor: NCM data IN EP4 (bulk) */
+    0x07, 0x05, 0x84, 0x02, 0x40, 0x00, 0x00,
+};
+typedef char USBD_NcmConfigDescriptor_SizeCheck[
+    (sizeof(USBD_NcmConfigDescriptor) == USBD_SIZE_CONFIG_DESC) ? 1 : -1
+];
+#else
 const uint8_t  USBD_ConfigDescriptor[] = {
     /* Configuration Descriptor */
     0x09,                           // bLength
@@ -715,6 +779,7 @@ const uint8_t  USBD_ConfigDescriptor[] = {
 typedef char USBD_ConfigDescriptor_SizeCheck[
     (sizeof(USBD_ConfigDescriptor) == USBD_SIZE_CONFIG_DESC) ? 1 : -1
 ];
+#endif /* !USB_WORK_MODE_BRIDGE_NCM */
 
 #if USB_WORK_MODE_RUNTIME_PROFILES
 #define USBD_RUNTIME_ACM_CONFIG_DESC_SIZE 75u
@@ -939,10 +1004,18 @@ const uint8_t *USBD_GetActiveConfigDescriptorData(uint16_t *len)
     }
     return USBD_RuntimeAcmConfigDescriptor;
 #else
+#if USB_WORK_MODE_BRIDGE_NCM
+    /* Mode 8: serve the host-facing CDC-NCM configuration descriptor. */
+    if (len != 0) {
+        *len = USBD_SIZE_CONFIG_DESC;
+    }
+    return USBD_NcmConfigDescriptor;
+#else
     if (len != 0) {
         *len = USBD_SIZE_CONFIG_DESC;
     }
     return USBD_ConfigDescriptor;
+#endif
 #endif
 }
 
@@ -974,11 +1047,19 @@ const uint8_t USBD_StringProduct[USBD_SIZE_STRING_PRODUCT] = {
     'O', 0, 'p', 0, 'e', 0, 'n', 0, 't', 0, 'e', 0, 'r', 0, 'f', 0, 'a', 0, 'c', 0, 'e', 0,
     ' ', 0, 'H', 0, 'o', 0, 's', 0, 't', 0};
 
-/* USB Device String Serial */
+/* USB Device String Serial.
+ *
+ * iSerialNumber = 3, so this is what the Host stores as the device serial and
+ * what Windows keys its per-device state on.  It used to be the constant
+ * "0123456789"; now it is the UID-derived host NIC address, i.e. the same
+ * twelve hex digits beside the MAC the Host adopts on this port (see
+ * mac_uid.h).  Locally administered, so it cannot be mistaken for a vendor
+ * serial number. */
 uint8_t USBD_StringSerial[USBD_SIZE_STRING_SERIAL] = {
-	USBD_SIZE_STRING_SERIAL,          
-	USB_STRING_DESCRIPTOR_TYPE,                   
-	'0', 0, '1', 0, '2', 0, '3', 0, '4', 0, '5', 0 , '6', 0, '7', 0, '8', 0, '9', 0
+	USBD_SIZE_STRING_SERIAL,
+	USB_STRING_DESCRIPTOR_TYPE,
+	'0', 0, '2', 0, '0', 0, '0', 0, '0', 0, '0', 0,
+	'0', 0, '0', 0, '0', 0, '0', 0, '0', 0, '1', 0
 };
 
 const uint8_t USBD_StringAudioFunction[USBD_SIZE_STRING_AUDIO_FUNC] = {
@@ -1004,7 +1085,14 @@ const uint8_t USBD_StringMicrophone[USBD_SIZE_STRING_MICROPHONE] = {
     'A', 0, '-', 0, 'I', 0, 'N', 0
 };
 
-const uint8_t USBD_StringEcmMac[USBD_SIZE_STRING_ECM_MAC] = {
+/* Host-facing CDC ECM MAC address string.
+ *
+ * The initialiser is only a fallback for a read that happens before
+ * USBD_MacString_Init() (it is the pre-UID constant).  At every real
+ * enumeration the digits are rewritten from MacUid_Get(MAC_ROLE_HOST_NIC),
+ * which is also what CDC NCM GET_NET_ADDRESS answers, so the descriptor and
+ * the class request can never disagree. */
+uint8_t USBD_StringEcmMac[USBD_SIZE_STRING_ECM_MAC] = {
     USBD_SIZE_STRING_ECM_MAC,
     USB_STRING_DESCRIPTOR_TYPE,
     '0', 0, '2', 0, '0', 0, '0', 0, '0', 0, '0', 0,
@@ -1018,5 +1106,36 @@ const uint8_t USBD_StringTargetEcmMac[USBD_SIZE_STRING_TARGET_ECM_MAC] = {
     '0', 0, '2', 0, '0', 0, '0', 0, '0', 0, '0', 0,
     '0', 0, '0', 0, '0', 0, '0', 0, '0', 0, '3', 0
 };
+
+/* NCM MAC string descriptor (iMACAddress=4 in the mode 8 descriptor). */
+uint8_t USBD_StringNcmMac[USBD_SIZE_STRING_NCM_MAC] = {
+    USBD_SIZE_STRING_NCM_MAC,
+    USB_STRING_DESCRIPTOR_TYPE,
+    '0', 0, '2', 0, '0', 0, '0', 0, '0', 0, '0', 0,
+    '0', 0, '0', 0, '0', 0, '0', 0, '0', 0, '1', 0
+};
+
+/**
+ * Rewrites the iMACAddress and iSerialNumber string descriptors from the
+ * UID-derived MACs.
+ *
+ * Called from USBD_init() before the D+ pull-up is enabled, i.e. before the
+ * Host can ask for a descriptor, so the constants above never reach the wire.
+ * Both ECM and NCM reference string index 4 depending on which mode is
+ * compiled; the two buffers exist side by side because only one of them is
+ * reachable in a given image.
+ */
+void USBD_MacString_Init(void)
+{
+    /* Serial is mode-independent: every image reports its own identity. */
+    MacUid_FormatSerial(USBD_StringSerial, MAC_ROLE_HOST_NIC);
+
+#if USB_WORK_MODE_COMPILES_HOST_CDC_ECM
+    MacUid_FormatString(USBD_StringEcmMac, MAC_HOST_NIC);
+#endif
+#if USB_WORK_MODE_BRIDGE_NCM
+    MacUid_FormatString(USBD_StringNcmMac, MAC_HOST_NIC);
+#endif
+}
 
 

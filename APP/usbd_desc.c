@@ -17,6 +17,7 @@
 #include "include/Version_selection.h"
 #include "include/uac_desc.h"
 #include "include/usb_mode_config.h"
+#include "include/mac_uid.h"
 #include <string.h>
 
 /*******************************************************************************/
@@ -38,7 +39,9 @@ const uint8_t MyDevDescr[ ] =
     DEF_USBD_UEP0_SIZE,                                     // bMaxPacketSize0
     (uint8_t)DEF_USB_VID, (uint8_t)( DEF_USB_VID >> 8 ),    // idVendor
     (uint8_t)DEF_USB_PID, (uint8_t)( DEF_USB_PID >> 8 ),    // idProduct
-    0x00, DEF_IC_PRG_VER,                                   // bcdDevice
+    0x02, DEF_IC_PRG_VER,                                   // bcdDevice (bumped to bust Windows descriptor cache)
+                                                            // Windows invalidates its cached Microsoft
+                                                            // OS descriptor lookup for this VID/PID)
     0x01,                                                   // iManufacturer
     0x02,                                                   // iProduct
     0x03,                                                   // iSerialNumber
@@ -57,6 +60,10 @@ const uint8_t MyCfgDescr[ ] =
 #elif USB_WORK_MODE_HAS_HOST_ACM_AND_ECM
     0x0D, 0x01,                                             // wTotalLength: 269 = 0x010D (9 cfg + 50 HID + 66 ACM + 72 Host ECM + 72 Target ECM)
     0x08,                                                   // bNumInterfaces: 2 HID + 2 ACM + 2 Host ECM + 2 Target ECM = 8
+#elif USB_WORK_MODE_HAS_HOST_CDC_NCM
+    0xC2, 0x00,                                             // wTotalLength: 194 = 0x00C2 (9 cfg + 4*25 HID + 85 NCM:
+                                                            // NCM functional descriptor is 6 bytes per NCM 1.0 spec)
+    0x06,                                                   // bNumInterfaces: 4 HID + 2 CDC NCM = 6
 #elif USB_WORK_MODE_HAS_TARGET_CDC_ACM
     0xAF, 0x00,                                             // wTotalLength: 175 = 0x00AF (100 HID + 9 cfg + 66 CDC ACM)
     0x06,                                                   // bNumInterfaces: 4 HID + 2 CDC ACM = 6
@@ -281,7 +288,7 @@ const uint8_t MyCfgDescr[ ] =
     /* CDC ECM Functional Descriptors */
     0x05, 0x24, 0x00, 0x10, 0x01,                           // Header, CDC 1.10
     0x05, 0x24, 0x06, 0x04, 0x05,                           // Union: control IF4, data IF5
-    0x0D, 0x24, 0x0F, 0x04,                                 // Ethernet Networking, iMACAddress=4
+    0x0D, 0x24, 0x0F, 0x00,                                 // Ethernet Networking, iMACAddress=0 (no string)
     0x00, 0x00, 0x00, 0x00,                                 // bmEthernetStatistics
     0xEA, 0x05,                                             // wMaxSegmentSize: 1514
     0x00, 0x00,                                             // wNumberMCFilters: none
@@ -398,6 +405,101 @@ const uint8_t MyCfgDescr[ ] =
     0x20, 0x00,                                             // wMaxPacketSize: 32B (matches PMA buffer)
     0x00,                                                   // bInterval
 #endif /* USB_WORK_MODE_HAS_TARGET_CDC_ECM */
+
+#elif USB_WORK_MODE_HAS_HOST_CDC_NCM
+    /* CDC-NCM bridge mode: 4 HID interfaces + 2 CDC NCM interfaces
+     * IF0: Keyboard (EP1 IN)
+     * IF1: Mouse (EP2 IN)
+     * IF2: Absolute Mouse (EP3 IN)
+     * IF3: Media/Consumer (EP4 IN)
+     * IF4: CDC NCM Communication (EP6 IN - notification)
+     * IF5: CDC NCM Data (EP5 OUT, EP7 IN - bulk data)
+     *
+     * This mode provides native Windows 10/11 support via usbncm.sys.
+     */
+
+    /* IAD: CDC NCM (IF4=comm + IF5=data) */
+    0x08,                                                   // bLength
+    0x0B,                                                   // bDescriptorType (IAD)
+    0x04,                                                   // bFirstInterface
+    0x02,                                                   // bInterfaceCount
+    0x02,                                                   // bFunctionClass: Communications
+    0x0D,                                                   // bFunctionSubClass: Network Control Model (NCM)
+    0x00,                                                   // bFunctionProtocol
+    0x00,                                                   // iFunction
+
+    /* Interface Descriptor: CDC NCM Communication (IF4) */
+    0x09,                                                   // bLength
+    0x04,                                                   // bDescriptorType
+    0x04,                                                   // bInterfaceNumber
+    0x00,                                                   // bAlternateSetting
+    0x01,                                                   // bNumEndpoints (notification)
+    0x02,                                                   // bInterfaceClass: Communications
+    0x0D,                                                   // bInterfaceSubClass: Network Control Model (NCM)
+    0x00,                                                   // bInterfaceProtocol
+    0x00,                                                   // iInterface
+
+    /* CDC NCM Functional Descriptors */
+    0x05, 0x24, 0x00, 0x10, 0x01,                           // Header, CDC 1.10
+    0x05, 0x24, 0x06, 0x04, 0x05,                           // Union: control IF4, data IF5
+    0x0D, 0x24, 0x0F, 0x06,                                 // Ethernet Networking, iMACAddress=6 (NCM MAC)
+    0x00, 0x00, 0x00, 0x00,                                 // bmEthernetStatistics
+    0xEA, 0x05,                                             // wMaxSegmentSize: 1514
+    0x00, 0x00,                                             // wNumberMCFilters: none
+    0x00,                                                   // bNumberPowerFilters
+    /* NCM Functional Descriptor (NCM 1.0 spec 5.2): exactly 6 bytes.
+     * Windows' UsbNcm.sys validates bFunctionLength == 6 — the trailing
+     * wMaxSegmentSize/MC-filter fields belong in the ECM (0x0F) descriptor
+     * only, and a wrong length makes the driver fail device start (Code 10). */
+    0x06, 0x24, 0x1A,                                       // NCM Functional (subtype 0x1A)
+    0x00, 0x01,                                             // bcdNCMVersion: 1.00
+    0x02,                                                   // bmNetworkCapabilities: NET_ADDRESS
+
+    /* Endpoint Descriptor: CDC NCM notification EP6 IN */
+    0x07,                                                   // bLength
+    0x05,                                                   // bDescriptorType
+    0x86,                                                   // bEndpointAddress: EP6 IN
+    0x03,                                                   // bmAttributes: Interrupt
+    0x10, 0x00,                                             // wMaxPacketSize: 16 bytes
+    0x10,                                                   // bInterval: 16ms
+
+    /* Interface Descriptor: CDC NCM Data (IF5 alt 0, idle) */
+    0x09,                                                   // bLength
+    0x04,                                                   // bDescriptorType
+    0x05,                                                   // bInterfaceNumber
+    0x00,                                                   // bAlternateSetting
+    0x00,                                                   // bNumEndpoints
+    0x0A,                                                   // bInterfaceClass: Data
+    0x00,                                                   // bInterfaceSubClass
+    0x01,                                                   // bInterfaceProtocol: NCM (Windows UsbNcm requires 0x01)
+    0x00,                                                   // iInterface
+
+    /* Interface Descriptor: CDC NCM Data (IF5 alt 1, active) */
+    0x09,                                                   // bLength
+    0x04,                                                   // bDescriptorType
+    0x05,                                                   // bInterfaceNumber
+    0x01,                                                   // bAlternateSetting
+    0x02,                                                   // bNumEndpoints
+    0x0A,                                                   // bInterfaceClass: Data
+    0x00,                                                   // bInterfaceSubClass
+    0x01,                                                   // bInterfaceProtocol: NCM (Windows UsbNcm requires 0x01)
+    0x00,                                                   // iInterface
+
+    /* Endpoint Descriptor: CDC NCM data OUT EP5 */
+    0x07,                                                   // bLength
+    0x05,                                                   // bDescriptorType
+    0x05,                                                   // bEndpointAddress: EP5 OUT
+    0x02,                                                   // bmAttributes: Bulk
+    0x40, 0x00,                                             // wMaxPacketSize: 64 bytes
+    0x00,                                                   // bInterval
+
+    /* Endpoint Descriptor: CDC NCM data IN EP7 */
+    0x07,                                                   // bLength
+    0x05,                                                   // bDescriptorType
+    0x87,                                                   // bEndpointAddress: EP7 IN
+    0x02,                                                   // bmAttributes: Bulk
+    0x40, 0x00,                                             // wMaxPacketSize: 64 bytes
+    0x00,                                                   // bInterval
 
 #elif USB_WORK_MODE_HAS_TARGET_CDC_ACM
     /* IAD: CDC ACM (IF4=comm + IF5=data) */
@@ -751,6 +853,8 @@ const uint8_t MyCfgDescr[ ] =
 typedef char MyCfgDescr_SizeCheck[(sizeof(MyCfgDescr) == 274) ? 1 : -1];
 #elif USB_WORK_MODE_HAS_HOST_ACM_AND_ECM
 typedef char MyCfgDescr_SizeCheck[(sizeof(MyCfgDescr) == 269) ? 1 : -1];
+#elif USB_WORK_MODE_HAS_HOST_CDC_NCM
+typedef char MyCfgDescr_SizeCheck[(sizeof(MyCfgDescr) == 194) ? 1 : -1];
 #elif USB_WORK_MODE_HAS_TARGET_CDC_ACM
 typedef char MyCfgDescr_SizeCheck[(sizeof(MyCfgDescr) == 175) ? 1 : -1];
 #elif USB_WORK_MODE_HAS_TARGET_CDC_ECM
@@ -811,6 +915,50 @@ static const uint8_t USBFS_RuntimeEcmBlock[USBFS_RUNTIME_ECM_BLOCK_SIZE] = {
     0x07, 0x05, 0x06, 0x02, 0x20, 0x00, 0x00,
     0x07, 0x05, 0x87, 0x02, 0x20, 0x00, 0x00,
 };
+
+/* NCM runtime block: Host CDC-NCM for Windows native support
+ * IF4: CDC NCM Communication (EP6 IN notification)
+ * IF5: CDC NCM Data (EP5 OUT, EP7 IN)
+ */
+#define USBFS_RUNTIME_NCM_BLOCK_SIZE  93u   /* NCM block: IAD(8) + CommIF(9) + FDs(37) + NotifEP(7) + DataIF0(9) + DataIF1(9) + BulkEPs(14) = 93 */
+static const uint8_t USBFS_RuntimeNcmBlock[USBFS_RUNTIME_NCM_BLOCK_SIZE] = {
+    /* IAD: CDC NCM (IF4=comm + IF5=data) */
+    0x08, 0x0B, 0x04, 0x02, 0x02, 0x0D, 0x00, 0x00,
+    /* Interface Descriptor: CDC NCM Communication (IF4) */
+    0x09, 0x04, 0x04, 0x00, 0x01, 0x02, 0x0D, 0x00, 0x00,
+    /* CDC NCM Functional Descriptors */
+    0x05, 0x24, 0x00, 0x10, 0x01,                           // Header, CDC 1.10
+    0x05, 0x24, 0x06, 0x04, 0x05,                           // Union: control IF4, data IF5
+    0x0D, 0x24, 0x0F, 0x06,                                 // Ethernet Networking, iMACAddress=6 (NCM MAC string)
+    0x00, 0x00, 0x00, 0x00,                                 // bmEthernetStatistics
+    0xEA, 0x05,                                             // wMaxSegmentSize: 1514
+    0x00, 0x00,                                             // wNumberMCFilters: none
+    0x00,                                                   // bNumberPowerFilters
+    /* NCM Functional Descriptor (NCM 1.0 spec 5.2): exactly 6 bytes.
+     * Windows' UsbNcm.sys validates bFunctionLength == 6 — the trailing
+     * wMaxSegmentSize/MC-filter fields belong in the ECM (0x0F) descriptor
+     * only, and a wrong length makes the driver fail device start (Code 10). */
+    0x06, 0x24, 0x1A,                                       // NCM Functional (subtype 0x1A)
+    0x00, 0x01,                                             // bcdNCMVersion: 1.00
+    0x02,                                                   // bmNetworkCapabilities: NET_ADDRESS
+    /* Endpoint Descriptor: CDC NCM notification EP6 IN */
+    0x07, 0x05, 0x86, 0x03, 0x10, 0x00, 0x10,
+    /* Interface Descriptor: CDC NCM Data (IF5 alt 0, idle).
+     * bInterfaceProtocol must be 0x01: that is the value NCM 1.0 defines and
+     * the only one AppleUSBNCMData matches on class 0x0A / subclass 0x00.
+     * Windows' UsbNcm.sys keys off the communication interface's class 0x02 /
+     * subclass 0x0D, so it is indifferent to this byte -- leaving it 0x00 only
+     * locked macOS out of the target port. */
+    0x09, 0x04, 0x05, 0x00, 0x00, 0x0A, 0x00, 0x01, 0x00,
+    /* Interface Descriptor: CDC NCM Data (IF5 alt 1, active) */
+    0x09, 0x04, 0x05, 0x01, 0x02, 0x0A, 0x00, 0x01, 0x00,
+    /* Endpoint Descriptor: CDC NCM data OUT EP5 */
+    0x07, 0x05, 0x05, 0x02, 0x40, 0x00, 0x00,
+    /* Endpoint Descriptor: CDC NCM data IN EP7 */
+    0x07, 0x05, 0x87, 0x02, 0x40, 0x00, 0x00,
+};
+
+typedef char USBFS_RuntimeNcmBlock_SizeCheck[(sizeof(USBFS_RuntimeNcmBlock) == USBFS_RUNTIME_NCM_BLOCK_SIZE) ? 1 : -1];
 
 /* Mode 7 ECM block: Target ECM uses EP5 IN (notification) + EP7 bidirectional (data).
  * Structure: IAD + Control IF + functional descriptors + EP5 IN + Data IF alt0/alt1 + EP7 OUT/IN */
@@ -1010,6 +1158,13 @@ static void USBFS_BuildRuntimeConfigDescriptor(void)
                 // Target ECM only (no Target ACM): IF4-IF5
                 num_interfaces = 6u;
             }
+        }
+        if (USB_ModeConfig_ModeHasHostCdcNcm(mode)) {
+            /* CDC-NCM bridge mode: NCM block at IF4-IF5 with EP6 IN notification
+             * + EP5 OUT / EP7 IN bulk. */
+            memcpy(&USBFS_RuntimeConfigDescriptor[total_len], USBFS_RuntimeNcmBlock, USBFS_RUNTIME_NCM_BLOCK_SIZE);
+            total_len = (uint16_t)(total_len + USBFS_RUNTIME_NCM_BLOCK_SIZE);
+            num_interfaces = 6u;
         }
     }
 
@@ -1406,23 +1561,39 @@ const uint8_t MyProdInfo[ ]  =
     't', 0
 };
 
-/* Serial Number Information */
-const uint8_t  MySerNumInfo[ ] =
+/* Serial Number Information (iSerialNumber = 3).
+ *
+ * This was the literal "20250721" -- a build date, identical on every unit, so
+ * two boards attached to the same machine were one device to Windows (COM port
+ * numbers and driver bindings are keyed on the serial).  It now carries the
+ * UID-derived target NIC address, i.e. the twelve hex digits beside the MAC
+ * this port's OS adopts (mac_uid.h).  Same 26-byte layout as iMACAddress, and
+ * DEF_USBD_SN_DESC_LEN reads the length from byte 0, so the size follows.  The
+ * initialiser is the pre-init fallback and documents the legacy value. */
+uint8_t MySerNumInfo[ ] =
 {
-    0x12, // Descriptor length (8 chars * 2 + 2)
+    0x1A, // Descriptor length (12 chars * 2 + 2)
     0x03, // Descriptor type (STRING)
-    '2', 0,
     '0', 0,
     '2', 0,
-    '5', 0,
     '0', 0,
-    '7', 0,
-    '2', 0,
-    '1', 0
+    '0', 0,
+    '0', 0,
+    '0', 0,
+    '0', 0,
+    '0', 0,
+    '0', 0,
+    '0', 0,
+    '0', 0,
+    '0', 0
 };
 
-/* CDC ECM MAC address string: ASCII hex, no separators. */
-const uint8_t MyEcmMacInfo[ ] =
+/* CDC ECM MAC address string: ASCII hex, no separators.
+ *
+ * All three MAC strings below are rewritten from the chip UID by
+ * MyMacInfo_Init() before the USBFS pull-up is enabled; the literals are only
+ * the pre-init fallback (and document the legacy values). */
+uint8_t MyEcmMacInfo[ ] =
 {
     0x1A,
     0x03,
@@ -1432,16 +1603,45 @@ const uint8_t MyEcmMacInfo[ ] =
 
 /* Target CDC ECM MAC address string: ASCII hex, no separators.
  * This iMACAddress is the descriptor MAC macOS adopts as its OWN interface
- * address (e.g. en11 = 02:00:00:00:03:00). It must therefore DIFFER from
- * ECM_TARGET_DEV_MAC / g_dev_mac (02:00:00:00:03:32), the source MAC we put on
- * every ARP/GARP/ICMP/TCP frame: if the two match, macOS drops our frames as
- * self-MAC and the target can never be ARP-resolved (SSH CONNECT times out
- * with 0xE1). Same split as the host side (...00:02 descriptor vs ...00:32 peer).
- * Descriptor MAC: 02:00:00:00:03:00 */
-const uint8_t MyTargetEcmMacInfo[ ] =
+ * address. It must therefore DIFFER from the source MAC we put on every
+ * ARP/GARP/ICMP/TCP frame toward the Target (MAC_ROLE_TARGET_PEER): if the two
+ * match, macOS drops our frames as self-MAC and the target can never be
+ * ARP-resolved (SSH CONNECT times out with 0xE1). Same split as the host side
+ * (MAC_ROLE_HOST_NIC vs MAC_ROLE_HOST_PEER). At runtime this holds
+ * MAC_ROLE_TARGET_NIC. */
+uint8_t MyTargetEcmMacInfo[ ] =
 {
     0x1A,
     0x03,
     '0', 0, '2', 0, '0', 0, '0', 0, '0', 0, '0', 0,
     '0', 0, '0', 0, '0', 0, '3', 0, '0', 0, '0', 0
 };
+
+/* CDC NCM MAC address string (target port): at runtime MAC_ROLE_TARGET_NIC,
+ * the same address USBFS answers for NCM GET_NET_ADDRESS. */
+uint8_t MyNcmMacInfo[ ] =
+{
+    0x1A,
+    0x03,
+    '0', 0, '2', 0, '0', 0, '0', 0, '0', 0, '0', 0,
+    '0', 0, '0', 0, '0', 0, '0', 0, '0', 0, '1', 0
+};
+
+/**
+ * Rewrites the USBFS-side iMACAddress and iSerialNumber strings from the
+ * UID-derived MACs.  Must run before USBFS_Device_Init(ENABLE) connects the
+ * port; main() calls it right before that for exactly this reason.
+ */
+void MyMacInfo_Init(void)
+{
+    /* Mode-independent: this port always reports its own identity. */
+    MacUid_FormatSerial(MySerNumInfo, MAC_ROLE_TARGET_NIC);
+
+#if USB_WORK_MODE_COMPILES_TARGET_CDC_ECM
+    MacUid_FormatString(MyEcmMacInfo,       MAC_HOST_NIC);
+    MacUid_FormatString(MyTargetEcmMacInfo, MAC_TARGET_NIC);
+#endif
+#if USB_WORK_MODE_COMPILES_BRIDGE_NCM
+    MacUid_FormatString(MyNcmMacInfo,       MAC_TARGET_NIC);
+#endif
+}

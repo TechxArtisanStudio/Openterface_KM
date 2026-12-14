@@ -21,6 +21,7 @@
 #include "../../include/uac_handler.h"
 #include "../../include/acm_bridge.h"
 #include "../../include/ecm_bridge.h"
+#include "../../include/ncm_bridge.h"
 #include "../../include/usb_mode_config.h"
 #include "../../include/usbd_composite_km.h"
 
@@ -28,6 +29,10 @@ uint8_t USBD_Endp1_Busy;
 uint8_t USBD_Endp3_Busy;
 uint8_t USBD_Endp2_Busy;  /* ECM INT busy (also used in ACM+ECM combined mode) */
 uint8_t USBD_Endp6_Busy;  /* ECM bulk IN busy — EP6 is bidirectional in combined mode */
+#if USB_WORK_MODE_COMPILES_BRIDGE_NCM
+uint8_t USBD_Endp4_Busy;  /* NCM bulk IN busy */
+uint8_t USBD_Endp5_Busy;  /* NCM INT busy */
+#endif
 uint16_t USB_Rx_Cnt=0;
 
 /* Debug counters for EP5_OUT_Callback */
@@ -146,13 +151,43 @@ void EP3_IN_Callback (void)
 	Uart.USB_Up_IngFlag = 0x00;
 }
 
+#if USB_WORK_MODE_COMPILES_BRIDGE_NCM
+/*********************************************************************
+ * @fn      EP3_OUT_Callback
+ *
+ * @brief  Endpoint 3 OUT — CDC NCM bulk data (host → device).
+ *         Bulk OUT delivers one 64-byte packet per CTR interrupt while an
+ *         NTB is up to NCM_NTB_MAX_SIZE, so packets are accumulated by
+ *         NCM_Bridge_HostRxPacket and the completed NTB is parsed there
+ *         (mirrors the USBFS-side NCM_Bridge_TargetRxDone reassembly).
+ *
+ * @return  none
+ */
+void EP3_OUT_Callback(void)
+{
+    if (USB_ModeConfig_ActiveModeBridgeNcm()) {
+        uint8_t buf[64];            /* one bulk packet */
+        uint32_t len;
+        len = GetEPRxCount(ENDP3);
+        if (len > sizeof(buf)) {
+            len = sizeof(buf);
+        }
+        PMAToUserBufferCopy(buf, GetEPRxAddr(ENDP3), len);
+        NCM_Bridge_HostRxPacket(buf, (uint16_t)len);
+        SetEPRxCount(ENDP3, 64);
+        SetEPRxValid(ENDP3);
+    }
+}
+#endif
+
 
 
 /*********************************************************************
  * @fn      EP4_IN_Callback
  *
- * @brief  Endpoint 4 IN (UAC ISO IN — Host audio → Target PC).
- *         Called when the Target PC consumed one ISO frame.
+ * @brief  Endpoint 4 IN — UAC ISO IN (Host audio → Target PC) or
+ *         CDC NCM bulk IN (device → host NTB completion).
+ *         Called when the host consumed one frame.
  *
  * @return  none
  */
@@ -160,6 +195,13 @@ void EP4_IN_Callback(void)
 {
 #ifdef ENABLE_UAC
     UAC_USBD_EP3_TxDone();   /* loads next H→T frame into EP4 PMA buffer */
+#endif
+#if USB_WORK_MODE_COMPILES_BRIDGE_NCM
+    if (USB_ModeConfig_ActiveModeBridgeNcm()) {
+        USBD_Endp4_Busy = 0;
+        /* Trigger next NTB transmission if pending */
+        NCM_Bridge_Poll();
+    }
 #endif
 }
 
@@ -204,6 +246,23 @@ void EP5_OUT_Callback(void)
         SetEPRxValid( ENDP5 );
     }
 }
+
+#if USB_WORK_MODE_COMPILES_BRIDGE_NCM
+/*********************************************************************
+ * @fn      EP5_IN_Callback
+ *
+ * @brief  Endpoint 5 IN — CDC NCM interrupt notification completion.
+ *         Called when the host consumed a link status notification.
+ *
+ * @return  none
+ */
+void EP5_IN_Callback(void)
+{
+    if (USB_ModeConfig_ActiveModeBridgeNcm()) {
+        USBD_Endp5_Busy = 0;
+    }
+}
+#endif
 
 #if USB_WORK_MODE_HAS_HOST_ACM_AND_ECM
 /*********************************************************************
@@ -323,6 +382,38 @@ uint8_t USBD_ENDPx_DataUp( uint8_t endp, uint8_t *pbuf, uint16_t len )
         USB_SIL_Write( EP6_IN, pbuf, len );
         USBD_Endp6_Busy = 1;
         SetEPTxStatus( ENDP6, EP_TX_VALID );
+    }
+#endif
+#if USB_WORK_MODE_COMPILES_BRIDGE_NCM
+    else if( endp == ENDP5 )
+    {
+        /* NCM interrupt notification endpoint */
+        if (len > DEF_USBD_MAX_PACK_SIZE)
+        {
+            return USB_ERROR;
+        }
+        if (USBD_Endp5_Busy)
+        {
+            return USB_ERROR;
+        }
+        USB_SIL_Write( EP5_IN, pbuf, len );
+        USBD_Endp5_Busy = 1;
+        SetEPTxStatus( ENDP5, EP_TX_VALID );
+    }
+    else if( endp == ENDP4 )
+    {
+        /* NCM bulk IN endpoint */
+        if (len > NCM_NTB_MAX_SIZE)
+        {
+            return USB_ERROR;
+        }
+        if (USBD_Endp4_Busy)
+        {
+            return USB_ERROR;
+        }
+        USB_SIL_Write( EP4_IN, pbuf, len );
+        USBD_Endp4_Busy = 1;
+        SetEPTxStatus( ENDP4, EP_TX_VALID );
     }
 #endif
 

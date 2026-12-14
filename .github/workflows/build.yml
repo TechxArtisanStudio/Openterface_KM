@@ -39,6 +39,21 @@ env:
   # For push/pull_request events, inputs.enable_ble is undefined, so we only
   # apply the override for workflow_dispatch/workflow_call events.
   BLE_OVERRIDE: ${{ (github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call') && inputs.enable_ble == '0' && ' ENABLE_BLE=0' || '' }}
+  # CI builds the static USB modes. RUNTIME_PROFILES=1 compiles every bridge's
+  # descriptors into every product, which breaks non-NCM modes at compile time
+  # (ENDP3_NCM_RXADDR is guarded by USB_WORK_MODE_BRIDGE_NCM) and overflows the
+  # 64 KB RAM at link time. Runtime USB switching is validated on hardware.
+  PROFILES_OVERRIDE: ' USB_WORK_MODE_RUNTIME_PROFILES=0'
+  # The BLE-Eth tunnel on this branch runs over the CDC-NCM bridge (mode 8),
+  # and since the KeyMod family defaults to USB_TRANSPORT=ncm in build/makefile,
+  # PRODUCT=keymod-plus already resolves to that mode. No mode override here:
+  # the table is the single place that decides it (an explicit
+  # USB_TRANSPORT=ecm build is done by hand on the bench).
+  # The shipping KVMGo image is mode 7 (hid_acm_ecm_bridge), but the BLE-Eth
+  # tunnel is validated on hardware running mode 8 on board version 1. That
+  # combination is compiled only by this extra step — without it, mode 8 board-1
+  # descriptor/endpoint changes reach the bench untested by CI.
+  KVMGO_MODE8: ' USB_WORK_MODE=hid_ncm_bridge'
 
 jobs:
   build:
@@ -102,7 +117,7 @@ jobs:
         $env:RISC_COMPILER_PATH = "C:\tools\risc-none-embed-gcc"
         make clean
         make --no-print-directory PRODUCT=kvmgo show-config
-        make -j4 PRODUCT=kvmgo${{ env.BLE_OVERRIDE }} all
+        make -j4 PRODUCT=kvmgo${{ env.BLE_OVERRIDE }}${{ env.PROFILES_OVERRIDE }} all
         if ($LASTEXITCODE -ne 0) {
           Write-Host "✗ KVMGo build failed with exit code $LASTEXITCODE" -ForegroundColor Red
           exit 1
@@ -118,6 +133,32 @@ jobs:
         Copy-Item "${{ env.BUILD_DIR }}\openterface-km-firmware.map" "${{ env.OUTPUT_DIR }}\openterface-km-firmware-kvmgo.map"
         Copy-Item "${{ env.BUILD_DIR }}\openterface-km-firmware.siz" "${{ env.OUTPUT_DIR }}\openterface-km-firmware-kvmgo.siz"
 
+    - name: Build KVMGo mode 8 (board 1, CDC-NCM bridge)
+      run: |
+        echo "Building KVMGo with the CDC-NCM bridge (mode 8)..."
+
+        # Build
+        cd build
+        $env:PATH = "C:\tools\risc-none-embed-gcc\bin;" + $env:PATH
+        $env:RISC_COMPILER_PATH = "C:\tools\risc-none-embed-gcc"
+        make clean
+        make --no-print-directory PRODUCT=kvmgo${{ env.KVMGO_MODE8 }} show-config
+        make -j4 PRODUCT=kvmgo${{ env.KVMGO_MODE8 }}${{ env.PROFILES_OVERRIDE }}${{ env.BLE_OVERRIDE }} all
+        if ($LASTEXITCODE -ne 0) {
+          Write-Host "✗ KVMGo mode 8 build failed with exit code $LASTEXITCODE" -ForegroundColor Red
+          exit 1
+        }
+        riscv-none-embed-objcopy -O binary "openterface-km-firmware.elf" "openterface-km-firmware.bin"
+        riscv-none-embed-size --format=berkeley openterface-km-firmware.elf | Tee-Object -FilePath openterface-km-firmware.siz
+        Write-Host "✓ KVMGo mode 8 build succeeded" -ForegroundColor Green
+
+        # Copy artifact with version suffix to output directory
+        Copy-Item "${{ env.BUILD_DIR }}\openterface-km-firmware.hex" "${{ env.OUTPUT_DIR }}\openterface-km-firmware-kvmgo-mode8.hex"
+        Copy-Item "${{ env.BUILD_DIR }}\openterface-km-firmware.bin" "${{ env.OUTPUT_DIR }}\openterface-km-firmware-kvmgo-mode8.bin"
+        Copy-Item "${{ env.BUILD_DIR }}\openterface-km-firmware.elf" "${{ env.OUTPUT_DIR }}\openterface-km-firmware-kvmgo-mode8.elf"
+        Copy-Item "${{ env.BUILD_DIR }}\openterface-km-firmware.map" "${{ env.OUTPUT_DIR }}\openterface-km-firmware-kvmgo-mode8.map"
+        Copy-Item "${{ env.BUILD_DIR }}\openterface-km-firmware.siz" "${{ env.OUTPUT_DIR }}\openterface-km-firmware-kvmgo-mode8.siz"
+
     - name: Build Mini-KVM v1.2 (version 2)
       run: |
         echo "Building Mini-KVM v1.2..."
@@ -128,7 +169,7 @@ jobs:
         $env:RISC_COMPILER_PATH = "C:\tools\risc-none-embed-gcc"
         make clean
         make --no-print-directory PRODUCT=minikvm show-config
-        make -j4 PRODUCT=minikvm${{ env.BLE_OVERRIDE }} all
+        make -j4 PRODUCT=minikvm${{ env.BLE_OVERRIDE }}${{ env.PROFILES_OVERRIDE }} all
         if ($LASTEXITCODE -ne 0) {
           Write-Host "✗ Mini-KVM v1.2 build failed with exit code $LASTEXITCODE" -ForegroundColor Red
           exit 1
@@ -154,7 +195,7 @@ jobs:
         $env:RISC_COMPILER_PATH = "C:\tools\risc-none-embed-gcc"
         make clean
         make --no-print-directory PRODUCT=keymod-plus show-config
-        make -j4 PRODUCT=keymod-plus${{ env.BLE_OVERRIDE }} all
+        make -j4 PRODUCT=keymod-plus${{ env.BLE_OVERRIDE }}${{ env.PROFILES_OVERRIDE }} all
         if ($LASTEXITCODE -ne 0) {
           Write-Host "✗ KeyMod Plus build failed with exit code $LASTEXITCODE" -ForegroundColor Red
           exit 1
@@ -180,7 +221,7 @@ jobs:
         $env:RISC_COMPILER_PATH = "C:\tools\risc-none-embed-gcc"
         make clean
         make --no-print-directory PRODUCT=keymod-mini show-config
-        make -j4 PRODUCT=keymod-mini${{ env.BLE_OVERRIDE }} all
+        make -j4 PRODUCT=keymod-mini${{ env.BLE_OVERRIDE }}${{ env.PROFILES_OVERRIDE }} all
         if ($LASTEXITCODE -ne 0) {
           Write-Host "✗ KeyMod Mini build failed with exit code $LASTEXITCODE" -ForegroundColor Red
           exit 1
@@ -206,7 +247,7 @@ jobs:
         $env:RISC_COMPILER_PATH = "C:\tools\risc-none-embed-gcc"
         make clean
         make --no-print-directory PRODUCT=keymod-plus-beta show-config
-        make -j4 PRODUCT=keymod-plus-beta${{ env.BLE_OVERRIDE }} all
+        make -j4 PRODUCT=keymod-plus-beta${{ env.BLE_OVERRIDE }}${{ env.PROFILES_OVERRIDE }} all
         if ($LASTEXITCODE -ne 0) {
           Write-Host "✗ KeyMod Plus Beta build failed with exit code $LASTEXITCODE" -ForegroundColor Red
           exit 1
@@ -228,9 +269,29 @@ jobs:
         name: openterface-km-firmware-kvmgo
         if-no-files-found: error
         retention-days: 7
+        # ELF and MAP ride along so a CI binary can be disassembled and compared
+        # against a local build. GCC 8.2 (CI) and 15.x (bench) have already
+        # diverged in runtime behaviour with identical source, so the bench
+        # needs the symbols to tell the two compilations apart.
         path: |
           ${{ env.OUTPUT_DIR }}\openterface-km-firmware-kvmgo.hex
           ${{ env.OUTPUT_DIR }}\openterface-km-firmware-kvmgo.bin
+          ${{ env.OUTPUT_DIR }}\openterface-km-firmware-kvmgo.elf
+          ${{ env.OUTPUT_DIR }}\openterface-km-firmware-kvmgo.map
+
+    - name: Upload KVMGo mode 8 firmware
+      uses: actions/upload-artifact@v4
+      with:
+        name: openterface-km-firmware-kvmgo-mode8
+        if-no-files-found: error
+        retention-days: 7
+        # This is the artifact the bench actually flashes and tests, so the ELF
+        # and MAP are mandatory here rather than nice-to-have.
+        path: |
+          ${{ env.OUTPUT_DIR }}\openterface-km-firmware-kvmgo-mode8.hex
+          ${{ env.OUTPUT_DIR }}\openterface-km-firmware-kvmgo-mode8.bin
+          ${{ env.OUTPUT_DIR }}\openterface-km-firmware-kvmgo-mode8.elf
+          ${{ env.OUTPUT_DIR }}\openterface-km-firmware-kvmgo-mode8.map
 
     - name: Upload Mini-KVM v1.2 firmware
       uses: actions/upload-artifact@v4
@@ -241,6 +302,8 @@ jobs:
         path: |
           ${{ env.OUTPUT_DIR }}\openterface-km-firmware-mini-kvm.hex
           ${{ env.OUTPUT_DIR }}\openterface-km-firmware-mini-kvm.bin
+          ${{ env.OUTPUT_DIR }}\openterface-km-firmware-mini-kvm.elf
+          ${{ env.OUTPUT_DIR }}\openterface-km-firmware-mini-kvm.map
 
     - name: Upload KeyMod Plus firmware (external oscillator)
       uses: actions/upload-artifact@v4
@@ -251,6 +314,8 @@ jobs:
         path: |
           ${{ env.OUTPUT_DIR }}\openterface-km-firmware-keymod-plus.hex
           ${{ env.OUTPUT_DIR }}\openterface-km-firmware-keymod-plus.bin
+          ${{ env.OUTPUT_DIR }}\openterface-km-firmware-keymod-plus.elf
+          ${{ env.OUTPUT_DIR }}\openterface-km-firmware-keymod-plus.map
 
     - name: Upload KeyMod Mini firmware (internal RC oscillator)
       uses: actions/upload-artifact@v4
@@ -261,6 +326,8 @@ jobs:
         path: |
           ${{ env.OUTPUT_DIR }}\openterface-km-firmware-keymod-mini.hex
           ${{ env.OUTPUT_DIR }}\openterface-km-firmware-keymod-mini.bin
+          ${{ env.OUTPUT_DIR }}\openterface-km-firmware-keymod-mini.elf
+          ${{ env.OUTPUT_DIR }}\openterface-km-firmware-keymod-mini.map
 
     - name: Upload KeyMod Plus Beta firmware (internal RC oscillator)
       uses: actions/upload-artifact@v4
@@ -271,4 +338,31 @@ jobs:
         path: |
           ${{ env.OUTPUT_DIR }}\openterface-km-firmware-keymod-plus-beta.hex
           ${{ env.OUTPUT_DIR }}\openterface-km-firmware-keymod-plus-beta.bin
+          ${{ env.OUTPUT_DIR }}\openterface-km-firmware-keymod-plus-beta.elf
+          ${{ env.OUTPUT_DIR }}\openterface-km-firmware-keymod-plus-beta.map
 
+  # Hardware-free part of the regression suite: the receive-window pricing
+  # tables in docs/ble-eth-receive-window.md against the formula, for every
+  # segment size the bench has produced. It needs no board, no ssh and no
+  # network, so it belongs on every push — it catches the one class of change
+  # that silently re-prices the window (see tests/regression/README.md).
+  #
+  # The `ble` and `ncm` layers need the physical bench and are run by hand:
+  #   python tests/run_regression.py --layer all --with-legacy
+  formula:
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v4
+
+    - name: Set up Python
+      uses: actions/setup-python@v5
+      with:
+        python-version: '3.11'
+
+    - name: Install test dependencies
+      run: pip install -r tests/requirements.txt
+
+    - name: Window tables vs formula
+      run: python -m pytest tests/regression -m formula -q
