@@ -31,6 +31,7 @@
 #define STATUS_ERR_CHECKSUM        0xE4  // Frame checksum verification failed
 #define STATUS_ERR_PARAM           0xE5  // Invalid parameter (out of range, wrong length, or NULL)
 #define STATUS_ERR_FRAME           0xE6  // Frame format error, malformed frame, or execution failed
+#define STATUS_ERR_DENIED          0xE7  // Command not permitted on this link (device shared, guest has no authority)
 #define STATUS_ERR_FLASH_ERASE     0xE9  // Flash page erase operation failed (hardware fault)
 #define STATUS_ERR_FLASH_PROGRAM   0xEA  // Flash word program operation failed (hardware fault)
 #define STATUS_ERR_FLASH_VERIFY    0xEB  // Flash write-back verification failed (data mismatch)
@@ -66,6 +67,7 @@
 #define STATUS_ERR_CHECKSUM        0xE4  // Frame checksum verification failed
 #define STATUS_ERR_PARAM           0xE5  // Invalid parameter (out of range, wrong length, or NULL)
 #define STATUS_ERR_FRAME           0xE6  // Frame format error, malformed frame, or execution failed
+#define STATUS_ERR_DENIED          0xE7  // Command not permitted on this link (device shared, guest has no authority)
 #define STATUS_ERR_FLASH_ERASE     0xE9  // Flash page erase operation failed (hardware fault)
 #define STATUS_ERR_FLASH_PROGRAM   0xEA  // Flash word program operation failed (hardware fault)
 #define STATUS_ERR_FLASH_VERIFY    0xEB  // Flash write-back verification failed (data mismatch)

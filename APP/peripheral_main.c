@@ -110,6 +110,9 @@ void Main_Circulation(void)
          */
         USBFS_CheckEndpointBusyTimeout();
 
+        /* Push connection status update if changed (event-driven notification) */
+        USBFS_PushConnectionStatusUpdate();
+
 #if defined(ENABLE_BLE) && version == 3
         Button_Poll();
 #endif
@@ -165,6 +168,7 @@ void Main_Circulation(void)
                     case 4: RGB_SetColorSolid(RGB_RED, 1.0f); break;    // error → solid red
                     case 5: RGB_SetColorSolid(RGB_BLUE, 1.0f); break;   // pairing ok → solid blue
                     case 6: RGB_SetFlashMode(120, RGB_RED); break;      // pairing failed → fast red
+                    case 7: RGB_SetFlashMode(120, RGB_BLUE); break;     // handover window closing → fast blue
                 }
             }
         }
@@ -248,6 +252,7 @@ void Main_Circulation(void)
                 case 4: PWM_LED_SetBrightness((systick_ms / 80) % 2 ? 100 : 0); break;   // error rapid blink
                 case 5: PWM_LED_SetBrightness(100); break;                               // pairing ok: solid
                 case 6: PWM_LED_SetBrightness((systick_ms / 250) % 2 ? 100 : 0); break;  // pairing failed blink
+                case 7: PWM_LED_SetBrightness((systick_ms / 120) % 2 ? 100 : 0); break;  // handover window closing: rapid blink
             }
         }
 #endif

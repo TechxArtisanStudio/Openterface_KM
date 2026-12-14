@@ -12,6 +12,11 @@
 #ifndef version
 #define version 3
 #endif
+
+/* Firmware version - incremented with each release */
+#ifndef FIRMWARE_VERSION
+#define FIRMWARE_VERSION 0x06
+#endif
 /* EP3_USE_STYLUS is now controlled by the build system.
  * Use:  make ENABLE_STYLUS=1   (stylus / touchscreen mode)
  *       make                   (absolute mouse mode, default)

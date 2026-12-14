@@ -21,3 +21,4 @@ tests/logs/
 tests/results.jsonl
 tests/stderr_tail.txt
 tools/.ctrl_state.json
+.workbuddy-ai/

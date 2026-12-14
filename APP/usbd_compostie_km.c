@@ -155,18 +155,21 @@ void CH9329_Cmd_GetInfo_Reply(uint8_t addr)
     /* Hardware selector: mirrors the board version (1 = KVM-GO,
      * 2 = MiniKVM, 3 = KeyMod). */
     data[0] = version;
-    /* Device connection / enumeration status */
-    if (USBFS_Connect == 1) {
-        data[1] = 0x01;   // Connected (enumerated)
+    /* Device connection / enumeration status
+     * USBFS_Connect is set on SET_CONFIGURATION and cleared on BUS_RESET.
+     * The reported byte additionally treats a bus that stays suspended as
+     * "gone" (unplug/power-off/sleep), with a short debounce. */
+    if (USBFS_TargetIsOnline()) {
+        data[1] = 0x01;   // Connected (enumerated and bus alive)
     } else {
         data[1] = 0x00;   // Not connected
     }
     data[2] = Keyboard_GetLEDStatus() & 0x07; // bit2-bit0: LED status
-    data[3] = 0x06; // bit6 placeholder
-    data[4] = 0x00; // bit5 placeholder
-    data[5] = 0x00; // bit4 placeholder
-    data[6] = 0x00; // bit3 placeholder
-    data[7] = 0x00; // bit3 placeholder
+    data[3] = FIRMWARE_VERSION; // Firmware version
+    data[4] = 0x00; // Reserved
+    data[5] = 0x00; // Reserved
+    data[6] = 0x00; // Reserved
+    data[7] = 0x00; // Reserved
     CH9329_SendResponse(addr, CMD_GET_INFO , data, 8, 1);
 }
 
@@ -346,6 +349,15 @@ void CH9329_DispatchCommand(uint8_t addr, uint8_t cmd_code, uint8_t* pdata, uint
                 uint8_t status = STATUS_SUCCESS;
                 char name[21] = {0};
 
+#ifdef ENABLE_BLE
+                /* A shared device must not be renamed by the guest. */
+                if (!Peripheral_AuthorityAllowed()) {
+                    status = STATUS_ERR_DENIED;
+                    CH9329_SendResponse(addr, cmd_code, &status, 1, 0);
+                    break;
+                }
+#endif
+
                 /* Debug output removed - was causing latency in command path */
                 /* PRINT("CMD_BLE_SET_NAME reached! data_len=%d\n", data_len); */
 
@@ -403,6 +415,16 @@ void CH9329_DispatchCommand(uint8_t addr, uint8_t cmd_code, uint8_t* pdata, uint
         case CMD_SYSTEM_RESET:
             {
                 uint8_t status = STATUS_SUCCESS;
+
+#ifdef ENABLE_BLE
+                /* Payload 0x00 resets the BLE name, and a guest must not be
+                 * able to reboot or rename the shared device. */
+                if (!Peripheral_AuthorityAllowed()) {
+                    status = STATUS_ERR_DENIED;
+                    CH9329_SendResponse(addr, cmd_code, &status, 1, 0);
+                    break;
+                }
+#endif
 
 #ifdef ENABLE_BLE
                 // Check if payload contains 0x00 (reset to default name)
@@ -663,6 +685,15 @@ void CH9329_DispatchCommand(uint8_t addr, uint8_t cmd_code, uint8_t* pdata, uint
         // ECM IP configuration commands (0x26/0x27)
         case CMD_SET_ECM_IP_CONFIG:
         {
+#ifdef ENABLE_BLE
+            /* A shared device must not have its network reconfigured by the
+             * guest. USB always passes (recovery path). */
+            if (!Peripheral_AuthorityAllowed()) {
+                uint8_t denied = STATUS_ERR_DENIED;
+                CH9329_SendResponse(addr, cmd_code, &denied, 1, 0);
+                break;
+            }
+#endif
 #if USB_WORK_MODE_COMPILES_BRIDGE_ECM
             uint8_t status = STATUS_SUCCESS;
             bool send_response_now = true;
@@ -838,7 +869,6 @@ void CH9329_DispatchCommand(uint8_t addr, uint8_t cmd_code, uint8_t* pdata, uint
 #if USB_WORK_MODE_COMPILES_BRIDGE_ECM
             extern volatile uint8_t g_host_ecm_data_if_active;
             extern volatile uint8_t g_target_ecm_data_if_active;
-            extern volatile uint8_t USBFS_Connect;
 
             uint8_t status = STATUS_SUCCESS;
 
@@ -894,7 +924,7 @@ void CH9329_DispatchCommand(uint8_t addr, uint8_t cmd_code, uint8_t* pdata, uint
                 case 0x03: // Get ECM Bridge Status
                 {
                     response[0] = STATUS_SUCCESS;
-                    response[1] = USBFS_Connect;           // Target connection status
+                    response[1] = USBFS_TargetIsOnline();      // Target connection status
                     response[2] = g_host_ecm_data_if_active;   // Host ECM active
                     response[3] = g_target_ecm_data_if_active; // Target ECM active
                     CH9329_SendResponse(addr, cmd_code, response, 4, 1);
@@ -1031,6 +1061,13 @@ void CH9329_RxBuffer_Add(uint8_t *data, uint16_t len) {
 void USB_DataRx_To_KMHandle(void) {
     // Step 1: Handle data from BLE ring buffer
 #ifdef ENABLE_BLE
+    /* These bytes were queued by the BLE write handler (frames it did not
+     * dispatch synchronously). Tag the batch as BLE and hand the gate the link
+     * that queued it, so a management command cannot hide behind the deferred
+     * path: a guest's frame stays a guest's frame, and a frame whose link is
+     * gone comes back as PERIPHERAL_NO_LINK, which the gate refuses. */
+    Peripheral_SetBleCh9329Response(BLE_CH9329_RESP_BLE);
+    Peripheral_SetCurrentLink(Peripheral_GetRingLink());
     while (RingMemBLE.CurrentLen > 0) {
         uint8_t temp[64];
         uint8_t len = (RingMemBLE.CurrentLen > sizeof(temp)) ? sizeof(temp) : (uint8_t)RingMemBLE.CurrentLen;
@@ -1040,6 +1077,16 @@ void USB_DataRx_To_KMHandle(void) {
             break;
         }
     }
+    Peripheral_SetBleCh9329Response(BLE_CH9329_RESP_USB);
+    /* Hand the tag back before step 2 touches the wire. g_ring_link is only
+     * written when a BLE write is deferred, so it outlives the bytes it
+     * describes: a guest that sent one report leaves its handle sitting there,
+     * and without this line the next EP5 frame — which came from USB — inherits
+     * that handle and is judged as guest-originated. The gate then answers
+     * 0xE7 on the one transport that is supposed to be unconditional, exactly
+     * when the owner plugs in to fix a shared unit. Nothing queued means
+     * NO_LINK, which the gate treats as "the wire". */
+    Peripheral_SetCurrentLink(PERIPHERAL_NO_LINK);
 #endif /* ENABLE_BLE */
 
     // Step 2: Handle data from UART2 transmit buffer (EP5 OUT ring buffer)

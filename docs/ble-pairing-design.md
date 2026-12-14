@@ -201,7 +201,7 @@ typedef struct {
     uint8_t  version;
     uint8_t  max_bonds;          /* 1..4, default 1 */
     uint8_t  has_pin_override;
-    uint8_t  rsvd;
+    uint8_t  visibility;         /* 原 padding：0=始终可见，1=仅已绑定可连 */
     uint32_t pin_override;       /* 0..999999 */
     uint16_t seq;                /* write sequence, so a stale record cannot win */
     uint32_t crc;                /* FNV-1a, same pattern as ble_name_config */

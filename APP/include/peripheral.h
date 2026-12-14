@@ -38,6 +38,9 @@ extern "C" {
 #define SBP_SYSTEM_RESET_EVT    0x0100
 #define SBP_PAIR_LED_EVT        0x0200
 #define SBP_SECURITY_REQ_EVT    0x0400
+#define SBP_ADV_RESTART_EVT     0x0800
+#define SBP_SHARE_DISCONNECT_EVT 0x1000
+#define SBP_WINDOW_WARN_EVT     0x2000
 
 /*********************************************************************
  * MACROS
@@ -94,6 +97,33 @@ void Peripheral_SetBleCh9329Response(uint8_t mode);
  * Called by CH9329_SendResponse to decide where to send the response.
  */
 uint8_t Peripheral_GetBleCh9329Response(void);
+
+/*
+ * Record which BLE link the command being dispatched arrived on, so the
+ * authority gate can tell a guest link from every other one. Pass
+ * PERIPHERAL_NO_LINK for frames whose origin link can no longer be identified;
+ * the gate treats those as untrusted.
+ */
+#define PERIPHERAL_NO_LINK 0xFFFEu /* == GAP_CONNHANDLE_INIT */
+void Peripheral_SetCurrentLink(uint16_t conn_handle);
+
+/*
+ * Link that queued the bytes sitting in RingMemBLE, for the drain that runs in
+ * the USB task context. Returns PERIPHERAL_NO_LINK when nothing is queued or
+ * the link has since dropped, so the gate can refuse an unattributable frame
+ * instead of blaming (or trusting) the wrong peer.
+ */
+uint16_t Peripheral_GetRingLink(void);
+
+/*
+ * Authority gate for credential / identity / configuration commands.
+ * USB is always trusted. Over BLE the only link that is refused is the one
+ * that paired with a one-time invite code (M2): it gets the KVM path but no
+ * management. Every other link — in practice the devices that paired with the
+ * long-term PIN — is allowed without any extra proof. Frames whose origin link
+ * is unknown fail closed.
+ */
+uint8_t Peripheral_AuthorityAllowed(void);
 
 /*
  * Handle BLE security commands (pairing, bonding, etc.)
