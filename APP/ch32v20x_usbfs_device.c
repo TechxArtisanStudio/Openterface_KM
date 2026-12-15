@@ -749,26 +749,22 @@ void USBFS_Device_Init( FunctionalState sta )
         USBFSD->BASE_CTRL = USBFS_UC_DEV_PU_EN | USBFS_UC_INT_BUSY | USBFS_UC_DMA_EN;
         USBFSD->UDEV_CTRL = USBFS_UD_PD_DIS | USBFS_UD_PORT_EN;
 
-        /* Preemption level 1, i.e. byte 0x80 under NVIC_PriorityGroup_1
-         * (1 bit preempt + 2 bits sub, matching NVIC_Init's encoding).
-         * Radio (BB/LLE) keeps the reset level 0, so it now preempts this
-         * handler instead of queueing behind it.
+        /* Preemption level 0, i.e. NOT preemptible by the BLE radio.
          *
-         * Why: this ISR is the longest thing at level 0 -- NCM target RX does
-         * a memcpy plus a full NTB parse and frame routing inline (see
-         * NCM_Bridge_TargetRxDone below), and a host that is chatting (mDNS,
-         * ARP, DHCP) hits that path continuously.  While it ran, a connection
-         * event could be missed outright, costing a whole 15 ms interval and
-         * showing up as mouse/trackpad stutter.  At level 1 the radio is never
-         * held off by USB work, however long that work gets.
-         *
-         * This is only safe because USBFS_IRQHandler now claims INT_FG at the
-         * head of each branch rather than at its tail; with the old tail
-         * clear, a transfer completing inside the handler was acknowledged
-         * without being processed and the endpoint stayed busy forever.
-         * USBD (USB_LP_CAN1_RX0_IRQn) already sits at this level, so nesting
-         * depth and stack usage are unchanged from today's behaviour. */
-        NVIC_SetPriority( USBFS_IRQn, ( 1 << 7 ) );
+         * f4e1536 moved USBFS to level 1 so the radio would no longer queue
+         * behind this handler.  That is unsafe as long as the controller
+         * answers IN tokens on its own until firmware rewrites UEP0_TX_CTRL:
+         * the window between a completed IN packet and the handler disarming
+         * the endpoint must stay at bare interrupt latency.  When the radio
+         * preempts the handler that window grows to the radio's critical
+         * section, and a host re-poll landing inside it is answered with the
+         * previous packet (duplicate PID) -- or, while EP0_Buf is being
+         * rewritten, with a half-old/half-new one.  Level 0 keeps the window
+         * closed; see the EP0 IN branch in USBFS_IRQHandler (2026-12-15).
+         * The earlier tail-clear of INT_FG stays fixed: claiming the flag at
+         * branch entry is correct on its own and is what the EP0 fix builds
+         * on. */
+        NVIC_SetPriority( USBFS_IRQn, ( 0 << 7 ) );
         NVIC_EnableIRQ( USBFS_IRQn );
     }
     else
@@ -967,13 +963,50 @@ void USBFS_IRQHandler( void )
                             switch( USBFS_SetupReqCode )
                             {
                                 case USB_GET_DESCRIPTOR:
+                                {
+                                    /* Disarm EP0 IN (NAK) before refilling EP0_Buf.
+                                     *
+                                     * The controller does not auto-NAK after an
+                                     * IN packet: until firmware rewrites
+                                     * UEP0_TX_CTRL it keeps answering IN tokens
+                                     * with the same buffer, same length and the
+                                     * same data toggle.  The host re-polls as
+                                     * soon as it has ACKed a packet, so it
+                                     * regularly arrives while this handler is
+                                     * still copying the next 64 bytes.  Two
+                                     * things go wrong then:
+                                     *   - the in-flight packet is transmitted
+                                     *     while EP0_Buf is being overwritten, so
+                                     *     it goes out half old / half new;
+                                     *   - that re-poll completes as a transfer
+                                     *     and sets INT_FG again, so the next
+                                     *     pass runs twice and pUSBFS_Descr skips
+                                     *     a whole packet.  A 194-byte config
+                                     *     descriptor then comes back shifted
+                                     *     and/or short (Linux logs
+                                     *     "descriptor too short (expected 194,
+                                     *     got 192)"), which is what kept the
+                                     *     NCM interfaces from binding.
+                                     * Going to NAK first closes both holes: a
+                                     * re-poll now sees NAK (no transfer event,
+                                     * no extra pass) and nothing is transmitted
+                                     * until the new packet is fully staged.
+                                     * The toggle for the completed packet is
+                                     * read first and written back explicitly --
+                                     * the old `^=` was a read-modify-write of a
+                                     * register the controller is updating. */
+                                    uint8_t tog = USBFSD->UEP0_TX_CTRL & USBFS_UEP_T_TOG;
+                                    USBFSD->UEP0_TX_CTRL = (uint8_t)( tog | USBFS_UEP_T_RES_NAK );
+
                                     len = USBFS_SetupReqLen >= DEF_USBD_UEP0_SIZE ? DEF_USBD_UEP0_SIZE : USBFS_SetupReqLen;
                                     memcpy( USBFS_EP0_Buf, pUSBFS_Descr, len );
                                     USBFS_SetupReqLen -= len;
                                     pUSBFS_Descr += len;
+
                                     USBFSD->UEP0_TX_LEN = len;
-                                    USBFSD->UEP0_TX_CTRL ^= USBFS_UEP_T_TOG;
+                                    USBFSD->UEP0_TX_CTRL = (uint8_t)( ( tog ^ USBFS_UEP_T_TOG ) | USBFS_UEP_T_RES_ACK );
                                     break;
+                                }
 
                                 case USB_SET_ADDRESS:
                                     USBFSD->DEV_ADDR = ( USBFSD->DEV_ADDR & USBFS_UDA_GP_BIT ) | USBFS_DevAddr;
