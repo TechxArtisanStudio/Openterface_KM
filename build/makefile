@@ -309,7 +309,9 @@ CFLAGS += -DUSB_WORK_MODE=$(USB_WORK_MODE_ID)
 
 # All firmware versions: disable runtime profile switching to prevent
 # accidental mode changes. Each board uses its compiled work mode.
-USB_WORK_MODE_RUNTIME_PROFILES ?= 1
+# Keep this in sync with CI and build.sh: =1 compiles every bridge's buffers
+# into one image and overflows RAM on the shipping boards.
+USB_WORK_MODE_RUNTIME_PROFILES ?= 0
 CFLAGS += -DUSB_WORK_MODE_RUNTIME_PROFILES=$(USB_WORK_MODE_RUNTIME_PROFILES)
 
 ifeq ($(ENABLE_OSCILLATOR),1)

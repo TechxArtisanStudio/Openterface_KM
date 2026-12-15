@@ -920,7 +920,7 @@ static const uint8_t USBFS_RuntimeEcmBlock[USBFS_RUNTIME_ECM_BLOCK_SIZE] = {
  * IF4: CDC NCM Communication (EP6 IN notification)
  * IF5: CDC NCM Data (EP5 OUT, EP7 IN)
  */
-#define USBFS_RUNTIME_NCM_BLOCK_SIZE  93u   /* NCM block: IAD(8) + CommIF(9) + FDs(37) + NotifEP(7) + DataIF0(9) + DataIF1(9) + BulkEPs(14) = 93 */
+#define USBFS_RUNTIME_NCM_BLOCK_SIZE  85u   /* NCM block: IAD(8) + CommIF(9) + FDs(29) + NotifEP(7) + DataIF0(9) + DataIF1(9) + BulkEPs(14) = 85 */
 static const uint8_t USBFS_RuntimeNcmBlock[USBFS_RUNTIME_NCM_BLOCK_SIZE] = {
     /* IAD: CDC NCM (IF4=comm + IF5=data) */
     0x08, 0x0B, 0x04, 0x02, 0x02, 0x0D, 0x00, 0x00,
