@@ -14,7 +14,7 @@ and no UART is involved. Two CH9329 sub-commands expose them:
                 for the NCM endpoint, and segments dropped after the wait)
 
 All of them travel over the normal CH9329 dispatcher, so the BLE control channel
-(FFF2 write / FFF1 notify) is enough. One sample costs one 7-byte write and
+(RX write / TX notify characteristics) is enough. One sample costs one 7-byte write and
 one 32-byte notification, which is small enough to leave running during a
 transfer.
 
@@ -50,9 +50,10 @@ try:
 except ImportError:  # pragma: no cover
     sys.exit("bleak is required: pip install bleak")
 
-SERVICE_UUID = "0000fff0-0000-1000-8000-00805f9b34fb"
-NOTIFY_UUID = "0000fff1-0000-1000-8000-00805f9b34fb"   # device -> host
-WRITE_UUID = "0000fff2-0000-1000-8000-00805f9b34fb"    # host -> device
+try:
+    from tools.ble_uuids import NOTIFY_UUID, SERVICE_UUID, WRITE_UUID
+except ModuleNotFoundError:  # executed directly as tools/<script>.py
+    from ble_uuids import NOTIFY_UUID, SERVICE_UUID, WRITE_UUID
 
 CMD_ISP_DEBUG = 0x33
 SUB_TXSTAT = 0x16

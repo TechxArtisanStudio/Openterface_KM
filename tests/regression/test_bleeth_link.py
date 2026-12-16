@@ -25,7 +25,7 @@ SYN_WINDOW_S = 50.0
 async def test_control_channel_answers(ble):
     """GET_INFO (0x01) comes back as 0x81 with a correct checksum."""
     info = await ble.diag.info()
-    assert info, "no GET_INFO response on FFF2 (checksum or response byte wrong)"
+    assert info, "no GET_INFO response on the write characteristic (checksum or response byte wrong)"
     raw = bytes.fromhex(info["raw"])
     assert len(raw) >= 4, f"short INFO payload: {info['raw']}"
     assert raw[0] != 0, "firmware version reads 0"

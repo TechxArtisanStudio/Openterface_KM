@@ -127,6 +127,7 @@ for the WCH MounRiver Studio flow.
 | [ble-pairing-design.md](ble-pairing-design.md) | Design | pairing and security model |
 | [ble-pairing-security-user-guide.md](ble-pairing-security-user-guide.md) | Guide | pairing code from the user's side |
 | [ble-ota-design.md](ble-ota-design.md) | Design | BLE OTA update |
+| [ble-gatt-uuid-migration-plan.md](ble-gatt-uuid-migration-plan.md) | Plan | one shared 128-bit GATT UUID family for all BLE products, dual-service transition, host constant centralisation |
 | [BLE_ADV_PARAM_0x19_COMMAND_SPECIFICATION.md](BLE_ADV_PARAM_0x19_COMMAND_SPECIFICATION.md) | Reference | advertising-parameter command `0x19` |
 
 ### Performance, memory and stability

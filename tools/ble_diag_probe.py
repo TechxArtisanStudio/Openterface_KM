@@ -3,7 +3,7 @@
 
 Self-contained health check for the BLE-Eth tunnel data path. For each run it:
 
-1. Connects to the KeyMod device over BLE (GATT fff0/fff1/fff2).
+1. Connects to the device over BLE (GATT 128-bit family, legacy FFF0 fallback).
 2. Snapshots the firmware TCP diagnostic counters (`0x33/0x11`) and
    connection-slot table (`0x33/0x12`).
 3. Performs N tunnel CONNECT attempts to a TCP endpoint reachable through the
@@ -41,6 +41,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
+from tools.ble_uuids import WRITE_UUID  # noqa: E402
 from tools.ble_eth_tunnel import BleEthClient  # noqa: E402
 
 DEFAULT_ADDR = "1CC44426-51DA-E45A-73C8-2B01006A2D1E"
@@ -48,7 +49,7 @@ DEFAULT_HOST = "192.168.20.2"
 DEFAULT_PORT = 22
 DEFAULT_JSONL = REPO_ROOT / "tests/logs/diag_probe.jsonl"
 
-TX_UUID = "0000fff2-0000-1000-8000-00805f9b34fb"
+TX_UUID = WRITE_UUID
 SNAP_SLOT = 16
 
 TCP_STATE_NAMES = {0: "CLOSED", 1: "ARP_PENDING", 2: "SYN_SENT", 3: "ESTABLISHED"}

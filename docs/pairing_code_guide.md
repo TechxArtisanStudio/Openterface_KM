@@ -166,7 +166,7 @@ def _device_matches(discovered, name_hint: str) -> bool:
     metadata = getattr(discovered, "metadata", {}) or {}
     service_uuids = metadata.get("uuids") or metadata.get("service_uuids") or []
     normalized = {str(uuid).lower() for uuid in service_uuids}
-    if SERVICE_UUID.lower() in normalized or "0000fff0" in " ".join(normalized):
+    if any(u in normalized for u in SERVICE_UUIDS) or "0000fff0" in " ".join(normalized):
         return True
 
     return False
@@ -174,7 +174,7 @@ def _device_matches(discovered, name_hint: str) -> bool:
 
 **Matching Criteria**:
 1. **Name substring match**: Device name (lowercased) contains any of: `kvm-go`, `keymod`, `openterface`, or the optional `name_hint`
-2. **Service UUID match**: Advertised BLE service UUIDs contain `0000fff0-0000-1000-8000-00805f9b34fb`
+2. **Service UUID match**: Advertised BLE service UUIDs contain the shared 128-bit service `00000001-e3ec-4c1b-96b1-29195b8d5096` (or legacy `0000fff0-0000-1000-8000-00805f9b34fb` during the compatibility window) — see `tools/ble_uuids.py`
 
 ### Windows Test Matching
 
@@ -261,7 +261,7 @@ def _device_matches(discovered, name_hint: str) -> bool:
 
 ### 4.3 Host-Side: Service UUID
 
-The service UUID `0000fff0-0000-1000-8000-00805f9b34fb` is hardcoded in `tools/ble_eth_tunnel.py`. If the firmware's advertised service UUID changes, this constant must be updated.
+Service UUIDs live in one place, `tools/ble_uuids.py`: the shared 128-bit family (`00000001-e3ec-4c1b-96b1-29195b8d5096` service, notify/write slots `...0002`/`...0003`) is preferred, with the legacy `0000fff0` service kept as fallback. `tools/ble_eth_tunnel.py` resolves the notify/write characteristics from the connected device's GATT table via `resolve_characteristics()`. See `docs/ble-gatt-uuid-migration-plan.md`.
 
 ### 4.4 Windows Test: Name/UUID Parameters
 
@@ -277,7 +277,7 @@ The `matches_device()` function accepts `name_matches` and `service_uuid` as con
 1. Device powers up → advertises BLE name (KVM-GO/Mini-KVM/KeyMod)
 2. Host discovers device via _device_matches() 
    - Checks name contains alias (kvm-go/keymod/openterface)
-   - Checks service UUID 0000fff0
+   - Checks service UUID (128-bit family, legacy 0000fff0 fallback)
 3. Host initiates connection
 4. Firmware handles security request (0x22)
 5. PIN entry: 666666 default, or overridden PIN if configured
@@ -296,7 +296,7 @@ The `matches_device()` function accepts `name_matches` and `service_uuid` as con
 | **Visibility After Pairing** | 0 (always visible) | Flash (ble_pair_config.c) or CH9329 0x22/0x08 (USB only) |
 | **BLE Device Name** | Board-dependent | Flash (ble_name_config.c) or CH9329 0x23 |
 | **Matching Aliases** | kvm-go, keymod, openterface | tools/ble_eth_tunnel.py |
-| **Service UUID** | 0000fff0-0000-1000-8000-00805f9b34fb | tools/ble_eth_tunnel.py (must match firmware) |
+| **Service UUID** | 00000001-e3ec-4c1b-96b1-29195b8d5096 (legacy 0000fff0 fallback) | tools/ble_uuids.py (must match firmware; see APP/include/ble_uuids.h) |
 
 ---
 

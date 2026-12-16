@@ -4,8 +4,10 @@ import time
 from bleak import BleakClient, BleakScanner
 
 BLE_ADDR = "DC:32:62:00:A9:77"
-TX_CHAR = "0000fff2-0000-1000-8000-00805f9b34fb"
-RX_CHAR = "0000fff1-0000-1000-8000-00805f9b34fb"
+try:
+    from tools.ble_uuids import NOTIFY_UUID as RX_CHAR, WRITE_UUID as TX_CHAR
+except ModuleNotFoundError:  # executed directly as tools/<script>.py
+    from ble_uuids import NOTIFY_UUID as RX_CHAR, WRITE_UUID as TX_CHAR
 
 def calc_csum(data):
     return sum(data) & 0xFF

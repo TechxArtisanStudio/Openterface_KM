@@ -14,10 +14,17 @@ The protocol runs on the CH32V208 / CH32V20x MCU firmware and communicates with 
 
 The protocol uses the existing BLE USB service characteristics:
 
-| Characteristic | UUID   | Direction | Description |
-|---------------|--------|-----------|-------------|
-| RX            | 0xFFF2 | Host->Dev | Write / Write-no-response for commands and data |
-| TX            | 0xFFF1 | Dev->Host | Notify for responses and incoming data |
+| Characteristic | UUID | Direction | Description |
+|---------------|------|-----------|-------------|
+| Service       | `00000001-e3ec-4c1b-96b1-29195b8d5096` | GATT service | Primary rawpass service (all BLE products) |
+| RX (write)    | `00000003-e3ec-4c1b-96b1-29195b8d5096` | Host->Dev | Write / Write-no-response for commands and data |
+| TX (notify)   | `00000002-e3ec-4c1b-96b1-29195b8d5096` | Dev->Host | Notify for responses and incoming data |
+
+Legacy compatibility window: current firmware also exposes the old WCH rawpass
+service `0xFFF0` with write `0xFFF2` and notify `0xFFF1` on the same link.
+Hosts should resolve the 128-bit service first and fall back to the legacy
+service when it is absent (pre-migration firmware). The frame format below is
+unchanged. See [ble-gatt-uuid-migration-plan.md](ble-gatt-uuid-migration-plan.md).
 
 The BLE MTU is negotiated at connection time. The protocol fragments messages to fit within the MTU limit.
 

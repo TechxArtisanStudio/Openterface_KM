@@ -2,12 +2,15 @@
 """BLE connection integration tests for KeyMod firmware.
 
 Connects to the KeyMod device over BLE and exercises the CH9329 protocol
-through the rawpass BLE service (UUID 0xFFF0).
+through the rawpass BLE service (128-bit family, legacy 0xFFF0 fallback).
 
-BLE Service layout:
-  Service UUID:  0000fff0-0000-1000-8000-00805f9b34fb
-  TX (Notify):   0000fff1-0000-1000-8000-00805f9b34fb  (device → host)
-  RX (Write):    0000fff2-0000-1000-8000-00805f9b34fb  (host → device)
+BLE Service layout (current 128-bit family):
+  Service UUID:  96508d5b-1929-b196-1b4c-ece301000000
+  TX (Notify):   96508d5b-1929-b196-1b4c-ece302000000  (device → host)
+  RX (Write):    96508d5b-1929-b196-1b4c-ece303000000  (host → device)
+
+Legacy service 0000fff0-… with notify fff1 / write fff2 is still exposed
+during the compatibility window; discovery prefers the 128-bit service.
 
 The CH9329 frame format is the same as the serial path:
   57 AB <addr> <cmd> <len> <payload...> <checksum>
@@ -40,9 +43,24 @@ except ImportError:
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
-SERVICE_UUID = "0000fff0-0000-1000-8000-00805f9b34fb"
-TX_CHAR_UUID = "0000fff1-0000-1000-8000-00805f9b34fb"  # Notify (device → host)
-RX_CHAR_UUID = "0000fff2-0000-1000-8000-00805f9b34fb"  # Write  (host → device)
+_repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _repo_root not in sys.path:
+    sys.path.insert(0, _repo_root)
+
+from tools.ble_uuids import (  # noqa: E402
+    LEGACY_NOTIFY_UUID,
+    LEGACY_SERVICE_UUID,
+    LEGACY_WRITE_UUID,
+    NOTIFY_UUID,
+    SERVICE_UUID,
+    WRITE_UUID,
+    resolve_characteristics,
+)
+
+# Resolved after connecting: the device exposes the 128-bit family and, during
+# the compatibility window, the legacy 0xFFF0 service as well.
+TX_CHAR_UUID = NOTIFY_UUID  # Notify (device → host), default for new firmware
+RX_CHAR_UUID = WRITE_UUID   # Write  (host → device), default for new firmware
 
 KNOWN_BLE_NAMES = ("KeyMod", "KVM-GO", "Mini-KVM")
 
@@ -148,9 +166,12 @@ def _detect_ble_device():
 class BleTestClient:
     """Async BLE test client that collects notifications."""
 
-    def __init__(self, client: BleakClient, loop):
+    def __init__(self, client: BleakClient, loop, notify_uuid: str = TX_CHAR_UUID,
+                 write_uuid: str = RX_CHAR_UUID):
         self.client = client
         self.loop = loop
+        self._notify_uuid = notify_uuid
+        self._write_uuid = write_uuid
         self.notifications = bytearray()
         self._notify_event = asyncio.Event()
 
@@ -159,17 +180,17 @@ class BleTestClient:
         self._notify_event.set()
 
     async def _enable_notifications(self):
-        await self.client.start_notify(TX_CHAR_UUID, self._on_notify)
+        await self.client.start_notify(self._notify_uuid, self._on_notify)
         await asyncio.sleep(0.3)
 
     async def _disable_notifications(self):
-        await self.client.stop_notify(TX_CHAR_UUID)
+        await self.client.stop_notify(self._notify_uuid)
 
     async def _send_and_collect_async(self, frame: bytes, timeout: float = RESPONSE_TIMEOUT) -> bytes:
         """Send a frame via BLE write and collect response notifications."""
         self.notifications.clear()
         self._notify_event.clear()
-        await self.client.write_gatt_char(RX_CHAR_UUID, frame, response=False)
+        await self.client.write_gatt_char(self._write_uuid, frame, response=False)
         try:
             await asyncio.wait_for(self._wait_complete(), timeout=timeout)
         except asyncio.TimeoutError:
@@ -192,7 +213,7 @@ class BleTestClient:
         async def _send():
             self.notifications.clear()
             self._notify_event.clear()
-            await self.client.write_gatt_char(RX_CHAR_UUID, frame, response=False)
+            await self.client.write_gatt_char(self._write_uuid, frame, response=False)
             await asyncio.sleep(quiet_s)
             return bytes(self.notifications)
         return self.loop.run_until_complete(_send())
@@ -233,7 +254,15 @@ def ble_client(ble_device):
         except Exception as exc:
             await client.disconnect()
             raise RuntimeError(f"BLE connect to {name} ({addr}) failed: {exc}") from exc
-        tc = BleTestClient(client, loop)
+        notify_uuid, write_uuid = resolve_characteristics(client.services)
+        if notify_uuid is None or write_uuid is None:
+            await client.disconnect()
+            raise RuntimeError(
+                f"BLE connect to {name} ({addr}): neither the 128-bit service "
+                f"{SERVICE_UUID} nor the legacy service {LEGACY_SERVICE_UUID} "
+                f"exposes both notify and write characteristics"
+            )
+        tc = BleTestClient(client, loop, notify_uuid, write_uuid)
         await tc._enable_notifications()
         return tc
 

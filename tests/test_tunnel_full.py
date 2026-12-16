@@ -33,9 +33,11 @@ _repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, _repo_root)
 
 from tools.ble_eth_tunnel import BleEthClient  # noqa: E402
+from tools.ble_uuids import WRITE_UUID  # noqa: E402
 
 FRAME_HEAD = b"\x57\xAB"
-TX_CHAR_UUID = "0000fff2-0000-1000-8000-00805f9b34fb"
+# Write characteristic resolved by the client (128-bit preferred, legacy FFF2 fallback)
+TX_CHAR_UUID = WRITE_UUID
 
 
 def build_frame(cmd: int, payload: bytes, addr: int = 0) -> bytes:
@@ -84,11 +86,11 @@ class Suite:
         return bytes(f)
 
     async def _query_diag(self, sub: int, wait_s: float = 1.2) -> bytes:
-        """Send CMD_ISP_DEBUG 0x33 sub over fff2, return 0xB3 payload."""
+        """Send CMD_ISP_DEBUG 0x33 sub over the write characteristic, return 0xB3 payload."""
         before = len(self.raw_responses)
         async with self.client._tx_lock:
             await self.client._bleak_client.write_gatt_char(
-                "0000fff2-0000-1000-8000-00805f9b34fb",
+                self.client._write_uuid,
                 self._ch9329_frame(0x33, bytes([sub])), response=True)
         await asyncio.sleep(wait_s)
         stream = b"".join(d for t, d in list(self.raw_responses)[before:])
@@ -480,7 +482,7 @@ class Suite:
         # E1 garbage injection between frames
         try:
             await self.client._bleak_client.write_gatt_char(
-                TX_CHAR_UUID, bytes(range(256))[:120], response=False)
+                self.client._write_uuid, bytes(range(256))[:120], response=False)
             pong = await asyncio.wait_for(
                 self.client.ping(b"after-garbage", timeout=5.0), timeout=6.0)
             self.record("E", "garbage_resync", pong == b"after-garbage")
@@ -491,7 +493,7 @@ class Suite:
         try:
             bad = bytearray(build_frame(0x1E, b"badcsum"))
             bad[-1] ^= 0xFF
-            await self.client._bleak_client.write_gatt_char(TX_CHAR_UUID, bytes(bad),
+            await self.client._bleak_client.write_gatt_char(self.client._write_uuid, bytes(bad),
                                                             response=False)
             pong = await asyncio.wait_for(
                 self.client.ping(b"after-badcsum", timeout=5.0), timeout=6.0)

@@ -30,6 +30,27 @@ from dataclasses import dataclass, field
 from enum import IntEnum
 from typing import Callable, Optional
 
+try:
+    from tools.ble_uuids import (
+        LEGACY_SERVICE_UUID,
+        NOTIFY_UUID,
+        SERVICE_UUID,
+        SERVICE_UUIDS,
+        WRITE_UUID,
+        is_our_service,
+        resolve_characteristics,
+    )
+except ModuleNotFoundError:  # executed directly as tools/<script>.py
+    from ble_uuids import (
+        LEGACY_SERVICE_UUID,
+        NOTIFY_UUID,
+        SERVICE_UUID,
+        SERVICE_UUIDS,
+        WRITE_UUID,
+        is_our_service,
+        resolve_characteristics,
+    )
+
 logger = logging.getLogger(__name__)
 
 # ---------------------------------------------------------------------------
@@ -117,10 +138,11 @@ MAX_REASSEMBLED = MAX_FRAG_DATA * 6  # fits one full-size TCP segment in firmwar
 # trip on every 1441-1476 byte transfer.
 MAX_MESSAGE_LEN = MAX_REASSEMBLED  # 1476 bytes
 
-# BLE GATT UUIDs (16-bit, used with Nordic UUID base)
-SERVICE_UUID = "0000fff0-0000-1000-8000-00805f9b34fb"
-TX_CHAR_UUID = "0000fff1-0000-1000-8000-00805f9b34fb"   # notify (device → host)
-RX_CHAR_UUID = "0000fff2-0000-1000-8000-00805f9b34fb"   # write  (host → device)
+# BLE GATT UUIDs: single source is tools/ble_uuids.py. The 128-bit family is
+# preferred; the legacy 16-bit service is kept as a fallback for firmware
+# built before the UUID migration (see docs/ble-gatt-uuid-migration-plan.md).
+TX_CHAR_UUID = NOTIFY_UUID  # notify (device → host)
+RX_CHAR_UUID = WRITE_UUID   # write  (host → device)
 
 
 def _device_matches(discovered, name_hint: str) -> bool:
@@ -137,7 +159,10 @@ def _device_matches(discovered, name_hint: str) -> bool:
     metadata = getattr(discovered, "metadata", {}) or {}
     service_uuids = metadata.get("uuids") or metadata.get("service_uuids") or []
     normalized = {str(uuid).lower() for uuid in service_uuids}
-    if SERVICE_UUID.lower() in normalized or "0000fff0" in " ".join(normalized):
+    if is_our_service(normalized):
+        return True
+    # Some platforms report the legacy UUID in its short 16-bit form.
+    if any(short in {"fff0", "0000fff0"} for short in normalized):
         return True
 
     return False
@@ -610,6 +635,10 @@ class BleEthClient:
         self.trace_frames = trace_frames
 
         self._bleak_client = None
+        # GATT characteristics resolved at connect time: the 128-bit family
+        # when the device exposes it, the legacy FFF0 pair otherwise.
+        self._notify_uuid = NOTIFY_UUID
+        self._write_uuid = WRITE_UUID
         self._parser = FrameParser(lenient=True, trace=trace_frames)
         self._reassembler = DataReassembler(trace=trace_frames)
         self._tx_frame_count = 0
@@ -791,15 +820,28 @@ class BleEthClient:
         logger.info(f"Connecting to {device.name} ({device.address})...")
         self._loop = asyncio.get_running_loop()
         self._disconnecting = False
+        # No service filter: the device may expose the 128-bit service, the
+        # legacy FFF0 service (transition firmware) or both. The notify/write
+        # pair is resolved from service discovery right after connecting.
         self._bleak_client = BleakClient(
             device,
-            services=[SERVICE_UUID],
             disconnected_callback=self._ble_disconnected_callback,
         )
         await self._bleak_client.connect()
         logger.info("BLE connected.")
 
-        await self._bleak_client.start_notify(TX_CHAR_UUID, self._notification_handler)
+        notify_uuid, write_uuid = resolve_characteristics(self._bleak_client.services)
+        if not notify_uuid or not write_uuid:
+            await self._bleak_client.disconnect()
+            raise ConnectionError(
+                f"Device {device.address} exposes neither the 128-bit KVM service "
+                f"({SERVICE_UUID}) nor the legacy service ({LEGACY_SERVICE_UUID})."
+            )
+        self._notify_uuid = notify_uuid
+        self._write_uuid = write_uuid
+        logger.info(f"GATT profile: notify={notify_uuid}, write={write_uuid}")
+
+        await self._bleak_client.start_notify(self._notify_uuid, self._notification_handler)
 
         self._state = ConnectionState.CONNECTED
         self._connected_event.set()
@@ -811,7 +853,7 @@ class BleEthClient:
         self._disconnecting = True
         if self._bleak_client and self._bleak_client.is_connected:
             try:
-                await self._bleak_client.stop_notify(TX_CHAR_UUID)
+                await self._bleak_client.stop_notify(self._notify_uuid)
             except Exception:
                 pass
             await self._bleak_client.disconnect()
@@ -1512,19 +1554,19 @@ class BleEthClient:
 
         if self._write_response_supported is False:
             try:
-                await self._bleak_client.write_gatt_char(RX_CHAR_UUID, chunk, response=False)
+                await self._bleak_client.write_gatt_char(self._write_uuid, chunk, response=False)
             except Exception as exc:
                 raise ConnectionError("BLE write failed") from exc
             return
 
         try:
-            await self._bleak_client.write_gatt_char(RX_CHAR_UUID, chunk, response=True)
+            await self._bleak_client.write_gatt_char(self._write_uuid, chunk, response=True)
         except Exception as exc:
             self._write_response_supported = False
             if not self._bleak_client.is_connected:
                 raise ConnectionError("BLE disconnected") from exc
             try:
-                await self._bleak_client.write_gatt_char(RX_CHAR_UUID, chunk, response=False)
+                await self._bleak_client.write_gatt_char(self._write_uuid, chunk, response=False)
             except Exception as fallback_exc:
                 raise ConnectionError("BLE write failed") from fallback_exc
 

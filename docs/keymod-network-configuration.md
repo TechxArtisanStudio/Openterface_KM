@@ -196,8 +196,8 @@ sudo ipconfig set en20 DHCP
 Host (BLE central) ──BLE──> KeyMod ──target-side CDC ECM──> Target
 ```
 
-- BLE service: `0000fff0-0000-1000-8000-00805f9b34fb`
-- Device → host notifications: `0000fff1-...`; host → device writes: `0000fff2-...`
+- BLE service: `00000001-e3ec-4c1b-96b1-29195b8d5096` (shared 128-bit family; legacy `0000fff0-0000-1000-8000-00805f9b34fb` still exposed during the compatibility window — see `docs/ble-gatt-uuid-migration-plan.md`)
+- Device → host notifications: `00000002-e3ec-4c1b-96b1-29195b8d5096` (legacy `0000fff1-...`); host → device writes: `00000003-e3ec-4c1b-96b1-29195b8d5096` (legacy `0000fff2-...`)
 - Device name matching: `KeyMod`, `KVM-GO`, `Openterface` (case-insensitive), with service UUID fallback
 - The `CONNECT (0x10)` target IP can be any address reachable on either side of the bridge. The firmware returns success only after ARP and the TCP three-way handshake complete.
 
@@ -308,7 +308,7 @@ Disabling auto-connect:
 | BLE-ETH `CONNECT` returns `0xE1` | Target IP unreachable / target side has no IP / ARP timeout | Confirm the target ECM NIC has an address; check `--target` |
 | BLE-ETH returns `0xE7` | Tunnel slots are full | Close old sessions or wait for timeout reclamation |
 | BLE device not discovered | Not advertising / name mismatch | Pass `--device-name KeyMod` or `--ble-addr`; check power |
-| `SET_DEFAULT` times out | BLE writes not reaching the protocol parser | Confirm writes go to characteristic `0xFFF2`; retry or capture frames with `--trace-frames` |
+| `SET_DEFAULT` times out | BLE writes not reaching the protocol parser | Confirm writes go to the resolved write characteristic (128-bit 00000003-… preferred, legacy `0xFFF2` fallback); retry or capture frames with `--trace-frames` |
 
 ## 5. Minimal Acceptance Checklist
 

@@ -16,6 +16,7 @@
 
 #include "config.h"
 #include "gattprofile.h"
+#include "ble_uuids.h"
 #include "stdint.h"
 #include "ble_usb_service.h"
 
@@ -40,17 +41,28 @@
  * GLOBAL VARIABLES
  */
 
-// ble_usb GATT Profile Service UUID
-const uint8_t ble_usb_ServiceUUID[ATT_BT_UUID_SIZE] =
-    {0xf0, 0xff};
+// ble_usb GATT Profile Service UUID (shared 128-bit family, slot 0001)
+const uint8_t ble_usb_ServiceUUID[ATT_UUID_SIZE] =
+    BLE_GATT_UUID_SERVICE_128_LE;
 
-// Characteristic rx uuid
-const uint8_t ble_usb_RxCharUUID[ATT_BT_UUID_SIZE] =
-    {0xf2, 0xff};
+// Characteristic rx uuid (slot 0003, write host -> device)
+const uint8_t ble_usb_RxCharUUID[ATT_UUID_SIZE] =
+    BLE_GATT_UUID_RX_128_LE;
 
-// Characteristic tx uuid
-const uint8_t ble_usb_TxCharUUID[ATT_BT_UUID_SIZE] =
-    {0xf1, 0xff};
+// Characteristic tx uuid (slot 0002, notify device -> host)
+const uint8_t ble_usb_TxCharUUID[ATT_UUID_SIZE] =
+    BLE_GATT_UUID_TX_128_LE;
+
+#if BLE_GATT_LEGACY_UUID_COMPAT
+// Legacy rawpass UUIDs, served by a second attribute table during the
+// dual-service transition. See docs/ble-gatt-uuid-migration-plan.md.
+const uint8_t ble_usb_legacy_ServiceUUID[ATT_BT_UUID_SIZE] =
+    { LO_UINT16(BLE_GATT_LEGACY_SERVICE_UUID), HI_UINT16(BLE_GATT_LEGACY_SERVICE_UUID) };
+const uint8_t ble_usb_legacy_TxCharUUID[ATT_BT_UUID_SIZE] =
+    { LO_UINT16(BLE_GATT_LEGACY_TX_UUID), HI_UINT16(BLE_GATT_LEGACY_TX_UUID) };
+const uint8_t ble_usb_legacy_RxCharUUID[ATT_BT_UUID_SIZE] =
+    { LO_UINT16(BLE_GATT_LEGACY_RX_UUID), HI_UINT16(BLE_GATT_LEGACY_RX_UUID) };
+#endif
 
 /*********************************************************************
  * EXTERNAL VARIABLES
@@ -70,8 +82,8 @@ static ble_usb_ProfileChangeCB_t ble_usb_AppCBs = NULL;
  * Profile Attributes - variables
  */
 
-// Profile Service attribute
-static const gattAttrType_t ble_usb_Service = {ATT_BT_UUID_SIZE, ble_usb_ServiceUUID};
+// Profile Service attribute (128-bit)
+static const gattAttrType_t ble_usb_Service = {ATT_UUID_SIZE, ble_usb_ServiceUUID};
 
 // Profile Characteristic 1 Properties
 //static uint8_t ble_usb_RxCharProps = GATT_PROP_WRITE_NO_RSP| GATT_PROP_WRITE;
@@ -96,7 +108,7 @@ static gattCharCfg_t ble_usb_TxCCCD[4];
  */
 
 static gattAttribute_t ble_usb_ProfileAttrTbl[] = {
-    // Simple Profile Service
+    // Service (128-bit family, slot 0001)
     {
         {ATT_BT_UUID_SIZE, primaryServiceUUID}, /* type */
         GATT_PERMIT_READ,                       /* permissions */
@@ -111,9 +123,9 @@ static gattAttribute_t ble_usb_ProfileAttrTbl[] = {
         0,
         &ble_usb_TxCharProps},
 
-    // Characteristic Value 2
+    // Characteristic Value 2 (128-bit, slot 0002)
     {
-        {ATT_BT_UUID_SIZE, ble_usb_TxCharUUID},
+        {ATT_UUID_SIZE, ble_usb_TxCharUUID},
         0,
         0,
         (uint8_t *)&ble_usb_TxCharValue},
@@ -132,14 +144,74 @@ static gattAttribute_t ble_usb_ProfileAttrTbl[] = {
         0,
         &ble_usb_RxCharProps},
 
-    // Characteristic Value 1
+    // Characteristic Value 1 (128-bit, slot 0003)
     {
-        {ATT_BT_UUID_SIZE, ble_usb_RxCharUUID},
+        {ATT_UUID_SIZE, ble_usb_RxCharUUID},
         GATT_PERMIT_WRITE | GATT_PERMIT_ENCRYPT_WRITE,
         0,
         &ble_usb_RxCharValue[0]},
 
 };
+
+#if BLE_GATT_LEGACY_UUID_COMPAT
+/* Second table (legacy 16-bit UUIDs) served alongside the 128-bit service so
+ * existing host apps keep working through the transition. Same layout, same
+ * permissions, its own value buffers and its own CCCD array — a CCCD belongs
+ * to exactly one characteristic. */
+static const gattAttrType_t ble_usb_legacy_Service = {ATT_BT_UUID_SIZE, ble_usb_legacy_ServiceUUID};
+
+static uint8_t ble_usb_legacy_RxCharProps = GATT_PROP_WRITE_NO_RSP | GATT_PROP_WRITE;
+static uint8_t ble_usb_legacy_RxCharValue[BLE_USB_RX_BUFF_SIZE];
+static uint8_t ble_usb_legacy_TxCharProps = GATT_PROP_NOTIFY;
+static uint8_t ble_usb_legacy_TxCharValue = 0;
+static gattCharCfg_t ble_usb_legacy_TxCCCD[4];
+
+static gattAttribute_t ble_usb_LegacyAttrTbl[] = {
+    // Legacy service
+    {
+        {ATT_BT_UUID_SIZE, primaryServiceUUID},
+        GATT_PERMIT_READ,
+        0,
+        (uint8_t *)&ble_usb_legacy_Service
+    },
+
+    // Characteristic 2 Declaration (notify)
+    {
+        {ATT_BT_UUID_SIZE, characterUUID},
+        GATT_PERMIT_READ,
+        0,
+        &ble_usb_legacy_TxCharProps},
+
+    // Characteristic Value 2
+    {
+        {ATT_BT_UUID_SIZE, ble_usb_legacy_TxCharUUID},
+        0,
+        0,
+        (uint8_t *)&ble_usb_legacy_TxCharValue},
+
+    // Characteristic 2 User Description
+    {
+        {ATT_BT_UUID_SIZE, clientCharCfgUUID},
+        GATT_PERMIT_READ | GATT_PERMIT_WRITE | GATT_PERMIT_ENCRYPT_WRITE,
+        0,
+        (uint8_t *)ble_usb_legacy_TxCCCD},
+
+    // Characteristic 1 Declaration (write)
+    {
+        {ATT_BT_UUID_SIZE, characterUUID},
+        GATT_PERMIT_READ,
+        0,
+        &ble_usb_legacy_RxCharProps},
+
+    // Characteristic Value 1
+    {
+        {ATT_BT_UUID_SIZE, ble_usb_legacy_RxCharUUID},
+        GATT_PERMIT_WRITE | GATT_PERMIT_ENCRYPT_WRITE,
+        0,
+        &ble_usb_legacy_RxCharValue[0]},
+
+};
+#endif /* BLE_GATT_LEGACY_UUID_COMPAT */
 
 /*********************************************************************
  * LOCAL FUNCTIONS
@@ -181,11 +253,12 @@ bStatus_t ble_usb_add_service(ble_usb_ProfileChangeCB_t cb)
     uint8_t status = SUCCESS;
 
     GATTServApp_InitCharCfg(INVALID_CONNHANDLE, ble_usb_TxCCCD);
+#if BLE_GATT_LEGACY_UUID_COMPAT
+    GATTServApp_InitCharCfg(INVALID_CONNHANDLE, ble_usb_legacy_TxCCCD);
+#endif
     // Register with Link DB to receive link status change callback
     linkDB_Register(ble_usb_HandleConnStatusCB);
 
-    //    ble_usb_TxCCCD.connHandle = INVALID_CONNHANDLE;
-    //    ble_usb_TxCCCD.value = 0;
     // Register GATT attribute list and CBs with GATT Server App
     status = GATTServApp_RegisterService(ble_usb_ProfileAttrTbl,
                                          GATT_NUM_ATTRS(ble_usb_ProfileAttrTbl),
@@ -193,6 +266,21 @@ bStatus_t ble_usb_add_service(ble_usb_ProfileChangeCB_t cb)
                                          &ble_usb_ProfileCBs);
     if(status != SUCCESS)
         PRINT("Add ble usb service failed!\n");
+
+#if BLE_GATT_LEGACY_UUID_COMPAT
+    if(status == SUCCESS)
+    {
+        uint8_t legacy_status = GATTServApp_RegisterService(ble_usb_LegacyAttrTbl,
+                                                            GATT_NUM_ATTRS(ble_usb_LegacyAttrTbl),
+                                                            GATT_MAX_ENCRYPT_KEY_SIZE,
+                                                            &ble_usb_ProfileCBs);
+        if(legacy_status != SUCCESS)
+        {
+            PRINT("Add legacy ble usb service failed!\n");
+            status = legacy_status;
+        }
+    }
+#endif
     ble_usb_AppCBs = cb;
 
     return (status);
@@ -259,7 +347,7 @@ static bStatus_t ble_usb_WriteAttrCB(uint16_t connHandle, gattAttribute_t *pAttr
 
     if(pAttr->type.len == ATT_BT_UUID_SIZE)
     {
-        // 16-bit UUID
+        // 16-bit UUID: CCCD of either the 128-bit or the legacy service
         uint16_t uuid = BUILD_UINT16(pAttr->type.uuid[0], pAttr->type.uuid[1]);
         if(uuid == GATT_CLIENT_CHAR_CFG_UUID)
         {
@@ -274,34 +362,26 @@ static bStatus_t ble_usb_WriteAttrCB(uint16_t connHandle, gattAttribute_t *pAttr
                 ble_usb_AppCBs(connHandle, &evt);
             }
         }
+    }
 
-        //  UUID
-        if(pAttr->handle == ble_usb_ProfileAttrTbl[RAWPASS_RX_VALUE_HANDLE].handle)
+    /* RX value attributes are 128-bit on the new service and 16-bit on the
+     * legacy one, so dispatch on the handle: this must not depend on the type
+     * length or writes to the 128-bit RX characteristic are dropped. */
+    if(pAttr->handle == ble_usb_ProfileAttrTbl[RAWPASS_RX_VALUE_HANDLE].handle
+#if BLE_GATT_LEGACY_UUID_COMPAT
+       || pAttr->handle == ble_usb_LegacyAttrTbl[RAWPASS_RX_VALUE_HANDLE].handle
+#endif
+      )
+    {
+        if(ble_usb_AppCBs)
         {
-            if(ble_usb_AppCBs)
-            {
-                ble_usb_evt_t evt;
-                evt.type = BLE_USB_EVT_BLE_DATA_RECIEVED;
-                evt.data.length = (uint16_t)len;
-                evt.data.p_data = pValue;
-                ble_usb_AppCBs(connHandle, &evt);
-            }
+            ble_usb_evt_t evt;
+            evt.type = BLE_USB_EVT_BLE_DATA_RECIEVED;
+            evt.data.length = (uint16_t)len;
+            evt.data.p_data = pValue;
+            ble_usb_AppCBs(connHandle, &evt);
         }
     }
-    //    else
-    //    {
-    //        // 128-bit UUID
-    //        if(pAttr->handle == ble_usb_ProfileAttrTbl[RAWPASS_RX_VALUE_HANDLE].handle)
-    //        {
-    //            if(ble_usb_AppCBs) {
-    //                ble_usb_evt_t evt;
-    //                evt.type = BLE_usb_EVT_BLE_DATA_RECIEVED;
-    //                evt.data.length = (uint16_t)len;
-    //                evt.data.p_data = pValue;
-    //                ble_usb_AppCBs(connHandle,&evt);
-    //            }
-    //        }
-    //    }
     return (status);
 }
 
@@ -325,15 +405,27 @@ static void ble_usb_HandleConnStatusCB(uint16_t connHandle, uint8_t changeType)
            ((changeType == LINKDB_STATUS_UPDATE_STATEFLAGS) &&
             (!linkDB_Up(connHandle))))
         {
-            //ble_usb_TxCCCD[0].value = 0;
             GATTServApp_InitCharCfg(connHandle, ble_usb_TxCCCD);
+#if BLE_GATT_LEGACY_UUID_COMPAT
+            GATTServApp_InitCharCfg(connHandle, ble_usb_legacy_TxCCCD);
+#endif
         }
     }
 }
 
 uint8_t ble_usb_notify_is_ready(uint16_t connHandle)
 {
-    return (GATT_CLIENT_CFG_NOTIFY == GATTServApp_ReadCharCfg(connHandle, ble_usb_TxCCCD));
+    if(GATT_CLIENT_CFG_NOTIFY == GATTServApp_ReadCharCfg(connHandle, ble_usb_TxCCCD))
+    {
+        return 1;
+    }
+#if BLE_GATT_LEGACY_UUID_COMPAT
+    if(GATT_CLIENT_CFG_NOTIFY == GATTServApp_ReadCharCfg(connHandle, ble_usb_legacy_TxCCCD))
+    {
+        return 1;
+    }
+#endif
+    return 0;
 }
 /*********************************************************************
  * @fn          ble_usb_notify
@@ -347,9 +439,8 @@ uint8_t ble_usb_notify_is_ready(uint16_t connHandle)
  */
 bStatus_t ble_usb_notify(uint16_t connHandle, attHandleValueNoti_t *pNoti, uint8_t taskId)
 {
-    //uint16_t value = ble_usb_TxCCCD[0].value;
     uint16_t value = GATTServApp_ReadCharCfg(connHandle, ble_usb_TxCCCD);
-    // If notifications enabled
+    // If notifications enabled on the 128-bit service, one notification is due
     if(value & GATT_CLIENT_CFG_NOTIFY)
     {
         // Set the handle
@@ -358,6 +449,16 @@ bStatus_t ble_usb_notify(uint16_t connHandle, attHandleValueNoti_t *pNoti, uint8
         // Send the Indication
         return GATT_Notification(connHandle, pNoti, FALSE);
     }
+#if BLE_GATT_LEGACY_UUID_COMPAT
+    value = GATTServApp_ReadCharCfg(connHandle, ble_usb_legacy_TxCCCD);
+    if(value & GATT_CLIENT_CFG_NOTIFY)
+    {
+        // Legacy service subscriber: notify on the legacy TX characteristic
+        pNoti->handle = ble_usb_LegacyAttrTbl[RAWPASS_TX_VALUE_HANDLE].handle;
+
+        return GATT_Notification(connHandle, pNoti, FALSE);
+    }
+#endif
     return bleIncorrectMode;
 }
 

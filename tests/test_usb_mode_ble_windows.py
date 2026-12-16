@@ -25,12 +25,17 @@ except ImportError as exc:
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
+sys.path.insert(0, str(SCRIPT_DIR.parent))
 
 import test_usb_mode_hid_windows as mode_hid  # noqa: E402
+from tools.ble_uuids import (  # noqa: E402
+    LEGACY_SERVICE_UUID,
+    SERVICE_UUID,
+    WRITE_UUID,
+    resolve_characteristics,
+)
 
-
-SERVICE_UUID = "0000fff0-0000-1000-8000-00805f9b34fb"
-RX_UUID = "0000fff2-0000-1000-8000-00805f9b34fb"
+RX_UUID = WRITE_UUID
 DEFAULT_NAME_MATCHES = ["kvm-go", "keymod"]
 
 
@@ -106,7 +111,8 @@ def format_status(status: dict) -> str:
 def matches_device(device, advertisement, name_matches: list[str], service_uuid: str) -> bool:
     name = (device.name or advertisement.local_name or "").lower()
     services = [item.lower() for item in (advertisement.service_uuids or [])]
-    return any(match in name for match in name_matches) or service_uuid.lower() in services
+    wanted = {service_uuid.lower(), SERVICE_UUID.lower(), LEGACY_SERVICE_UUID.lower()}
+    return any(match in name for match in name_matches) or any(u in wanted for u in services)
 
 
 async def find_ble_device(args):
@@ -130,12 +136,19 @@ async def send_ble_mode(args, mode: int) -> None:
     print(f"BLE device: {device.address} {device.name or '<unnamed>'}")
     async with BleakClient(device, timeout=args.connect_timeout) as client:
         print(f"BLE connected: {client.is_connected}")
-        await client.write_gatt_char(args.rx_uuid, mode_frame(mode, args.flags), response=True)
+        rx_uuid = args.rx_uuid
+        if rx_uuid == RX_UUID:
+            # Default: prefer the characteristic actually exposed by this device
+            # (128-bit family first, legacy FFF2 fallback during the compat window).
+            _, resolved_write = resolve_characteristics(client.services)
+            if resolved_write:
+                rx_uuid = resolved_write
+        await client.write_gatt_char(rx_uuid, mode_frame(mode, args.flags), response=True)
         print(f"BLE wrote Mode {mode} command")
         if args.reboot:
             await asyncio.sleep(args.reboot_delay)
             try:
-                await client.write_gatt_char(args.rx_uuid, reboot_frame(), response=False)
+                await client.write_gatt_char(rx_uuid, reboot_frame(), response=False)
                 print("BLE wrote reboot command")
             except Exception as exc:
                 print(f"BLE reboot write ended with disconnect/error: {exc}")

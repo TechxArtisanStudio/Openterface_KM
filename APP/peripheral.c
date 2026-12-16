@@ -33,6 +33,7 @@ volatile uint16_t g_ble_tx_budget_hit;
 #include "devinfoservice.h"
 #include "gattprofile.h"
 #include "peripheral.h"
+#include "ble_uuids.h"
 #include "ble_usb_service.h"
 #include "include/ble_eth_protocol.h"
 #include "include/default_target_config.h"
@@ -174,9 +175,15 @@ static uint8_t g_current_tx_power = BLE_TX_POWER;
 static uint8_t g_test_mode_active = 0;
 static uint8_t scanRspDataLen = 0;
 
-// GAP - Advertisement data (max size = 31 bytes, though this is
-// best kept short to conserve power while advertising)
-static uint8_t advertData[31] = {
+// GAP - Advertisement prefix: Flags + service UUIDs. The local name is
+// appended by Peripheral_RebuildAdvertData() only when it still fits in the
+// 31-byte legacy advertisement; the scan response always carries the name.
+//
+// Dual-service transition (BLE_GATT_LEGACY_UUID_COMPAT): the legacy 16-bit
+// UUID stays in the advertisement next to the 128-bit family UUID so existing
+// host apps and tools keep discovering the unit. See
+// docs/ble-gatt-uuid-migration-plan.md.
+static const uint8_t advUuidPrefix[] = {
     // Flags; this sets the device to use limited discoverable
     // mode (advertises for 30 seconds at a time) instead of general
     // discoverable mode (advertises indefinitely)
@@ -184,14 +191,29 @@ static uint8_t advertData[31] = {
     GAP_ADTYPE_FLAGS,
     DEFAULT_DISCOVERABLE_MODE | GAP_ADTYPE_FLAGS_BREDR_NOT_SUPPORTED,
 
-    // service UUID, to notify central devices what services are included
-    // in this peripheral
+#if BLE_GATT_LEGACY_UUID_COMPAT
+    // Legacy 16-bit service UUID (more list: the 128-bit UUID follows)
     0x03,                  // length of this data
     GAP_ADTYPE_16BIT_MORE, // some of the UUID's, but not all
-    LO_UINT16(SIMPLEPROFILE_SERV_UUID),
-    HI_UINT16(SIMPLEPROFILE_SERV_UUID)
+    LO_UINT16(BLE_GATT_LEGACY_SERVICE_UUID),
+    HI_UINT16(BLE_GATT_LEGACY_SERVICE_UUID),
+#endif
+
+    // Shared 128-bit family service UUID (slot 0001)
+    0x11, // length of this data: 1 type byte + 16 UUID bytes
+    GAP_ADTYPE_128BIT_COMPLETE,
+    BLE_GATT_UUID_SERVICE_128_LE_BYTES
 };
-static uint8_t advertDataLen = 7; // Initial length without device name
+
+/* Guard the byte count: a braced UUID macro inside this list compiles but
+ * silently shrinks the advertisement to 10 bytes, which centrals cannot parse. */
+typedef char adv_uuid_prefix_size_check[
+    (sizeof(advUuidPrefix) == (3u + 2u + 16u + (BLE_GATT_LEGACY_UUID_COMPAT ? 4u : 0u))) ? 1 : -1];
+
+// GAP - Advertisement data (max size = 31 bytes, though this is
+// best kept short to conserve power while advertising)
+static uint8_t advertData[31];
+static uint8_t advertDataLen = 0; // Set by Peripheral_RebuildAdvertData()
 
 // GAP GATT Attributes
 static uint8_t attDeviceName[GAP_DEVICE_NAME_LEN] = {0};
@@ -776,9 +798,17 @@ static void Peripheral_RebuildAdvertData(uint8_t hide_name)
     tmos_memset(attDeviceName, 0, sizeof(attDeviceName));
     tmos_memcpy(attDeviceName, g_ble_name.name, deviceNameLen);
 
-    /* First 7 bytes are Flags + 16-bit service UUID (set up at init). */
-    advertDataLen = 7u;
-    if (!hide_name)
+    /* Flags + service UUIDs first, then the name only if it still fits in
+     * the 31-byte legacy advertisement (21 bytes used in single-service mode,
+     * 25 in the dual-service transition, so names longer than 8 characters
+     * travel in the scan response only). */
+    advertDataLen = 0u;
+    if (sizeof(advUuidPrefix) <= sizeof(advertData))
+    {
+        tmos_memcpy(advertData, advUuidPrefix, sizeof(advUuidPrefix));
+        advertDataLen = (uint8_t)sizeof(advUuidPrefix);
+    }
+    if (!hide_name && ((uint16_t)advertDataLen + 2u + nameLen) <= (uint16_t)sizeof(advertData))
     {
         advertData[advertDataLen++] = (uint8_t)(nameLen + 1u);
         advertData[advertDataLen++] = GAP_ADTYPE_LOCAL_NAME_COMPLETE;

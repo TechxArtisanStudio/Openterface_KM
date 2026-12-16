@@ -57,7 +57,7 @@ from benchkit import (  # noqa: E402
     wait_port,
 )
 
-TX_UUID = "0000fff2-0000-1000-8000-00805f9b34fb"
+from tools.ble_uuids import WRITE_UUID as TX_UUID  # noqa: E402
 
 
 # ---------------------------------------------------------------- configuration

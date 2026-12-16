@@ -54,8 +54,24 @@ does not have that problem and can be run first.
 
 import argparse
 import asyncio
+import os
 import sys
 from typing import Optional
+
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _REPO_ROOT not in sys.path:
+    sys.path.insert(0, _REPO_ROOT)
+
+from tools.ble_uuids import (  # noqa: E402
+    LEGACY_NOTIFY_UUID,
+    LEGACY_SERVICE_UUID,
+    LEGACY_WRITE_UUID,
+    NOTIFY_UUID,
+    SERVICE_UUID,
+    SERVICE_UUIDS,
+    WRITE_UUID,
+    resolve_characteristics,
+)
 
 try:
     from bleak import BleakClient, BleakScanner
@@ -87,9 +103,10 @@ STATUS_OK = 0x00
 STATUS_DENIED = 0xE7
 STATUS_PARAM = 0xE5
 
-SERVICE_UUID = "0000fff0-0000-1000-8000-00805f9b34fb"
-CHAR_WRITE_UUID = "0000fff2-0000-1000-8000-00805f9b34fb"
-CHAR_NOTIFY_UUID = "0000fff1-0000-1000-8000-00805f9b34fb"
+# GATT UUIDs come from tools/ble_uuids.py; the 128-bit family is preferred and
+# the legacy 0xFFF0 service is accepted while the firmware exposes both.
+CHAR_WRITE_UUID = WRITE_UUID
+CHAR_NOTIFY_UUID = NOTIFY_UUID
 
 DEFAULT_PIN = "666666"
 
@@ -312,15 +329,14 @@ async def open_session(device) -> Optional[Session]:
         return None
     print(f"  connected, MTU={client.mtu_size}")
 
-    svc = client.services.get_service(SERVICE_UUID)
-    if svc is None:
-        print(f"ERROR: service {SERVICE_UUID} not found.", file=sys.stderr)
-        await client.disconnect()
-        return None
-    char_write = svc.get_characteristic(CHAR_WRITE_UUID)
-    char_notify = svc.get_characteristic(CHAR_NOTIFY_UUID)
+    char_notify, char_write = resolve_characteristics(client.services)
     if char_write is None or char_notify is None:
-        print("ERROR: FFF1/FFF2 not found.", file=sys.stderr)
+        print(
+            f"ERROR: neither the 128-bit service {SERVICE_UUID} nor the legacy "
+            f"service {LEGACY_SERVICE_UUID} exposes both notify and write "
+            f"(found notify={char_notify!r} write={char_write!r}).",
+            file=sys.stderr,
+        )
         await client.disconnect()
         return None
 
@@ -646,23 +662,27 @@ async def probe_hidden(args, report: Report):
     Restricted visibility (policy=BONDED with at least one bond) drops the
     local name from the advertising data and sets a white-list filter, so a
     name scan — and a non-bonded phone's scan request — cannot see it. The
-    FFF0 service UUID stays in the adv payload, so a bonded central can still
-    locate it and connect.
+    service UUID stays in the adv payload (128-bit family first, legacy FFF0
+    during the compatibility window), so a bonded central can still locate it
+    and connect.
     """
-    print(f"Scanning by service {SERVICE_UUID} ...")
     device = None
-    async with BleakScanner(service_uuids=[SERVICE_UUID]) as scanner:
-        for _ in range(120):
-            found = list(scanner.discovered_devices)
-            if found:
-                # BLEDevice carries no rssi on this platform and the service
-                # filter already narrowed the field to our own unit.
-                device = found[0]
-                break
-            await asyncio.sleep(0.1)
+    for service_uuid in SERVICE_UUIDS:
+        print(f"Scanning by service {service_uuid} ...")
+        async with BleakScanner(service_uuids=[service_uuid]) as scanner:
+            for _ in range(120):
+                found = list(scanner.discovered_devices)
+                if found:
+                    # BLEDevice carries no rssi on this platform and the service
+                    # filter already narrowed the field to our own unit.
+                    device = found[0]
+                    break
+                await asyncio.sleep(0.1)
+        if device is not None:
+            break
     if device is None:
         report.add("hidden scan", False,
-                   "no FFF0 advertiser — the unit is not advertising at all")
+                   "no 128-bit/FFF0 advertiser — the unit is not advertising at all")
         return
     print(f"  found {device.address} name={device.name!r}")
     report.add("hidden scan", True, f"{device.address} name={device.name!r}")
@@ -1063,8 +1083,9 @@ def main():
     parser.add_argument("--window-sec", type=int, default=40, metavar="SEC",
                         help="duration for --window-probe (default 40)")
     parser.add_argument("--hidden", action="store_true",
-                        help="like --probe but finds the unit by its FFF0 "
-                             "service UUID, so it still works when restricted "
+                        help="like --probe but finds the unit by its service "
+                             "UUID (128-bit family, legacy FFF0 fallback), so it "
+                             "still works when restricted "
                              "visibility has removed the name from the adv")
     parser.add_argument("--usb-mode", action="store_true",
                         help="0x30 query: compiled / active / stored USB personality")
