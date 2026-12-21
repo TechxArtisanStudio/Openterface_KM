@@ -103,7 +103,7 @@ uint8_t ECM_IPConfig_SetPortal(uint8_t enabled, uint8_t mode,
 
 #else /* USB_WORK_MODE_COMPILES_BRIDGE_ECM */
 
-/* Stub functions when ECM bridge is not compiled */
+#define ECM_IP_CONFIG_OK                    0x00
 #define ECM_IPConfig_Init()                  ((void)0)
 #define ECM_IPConfig_Get(config)             ((void)0)
 #define ECM_IPConfig_GetHostIP(ip)           ((void)0)

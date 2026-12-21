@@ -96,6 +96,22 @@ extern uint8_t USBD_Endp1_Busy;
 extern uint8_t USBD_Endp2_Busy;
 extern uint8_t USBD_Endp6_Busy;
 
+/* Re-arm EP3 (CDC-ACM / ECM bulk IN) after abandoning whatever transfer was
+ * pending on it.
+ *
+ * The USBFS controller does not raise an IN-complete interrupt when firmware
+ * rewrites EP3 TX status to NAK/DIS, so EP3_IN_Callback() never runs and
+ * USBD_Endp3_Busy stays set forever.  Every later USBD_ENDPx_DataUp(ENDP3,...)
+ * then fails with USB_ERROR: the CH9329 response queue and UART upload path
+ * are wedged until the device is reset.  Clear the software busy flag and the
+ * UART upload flag together with the hardware endpoint state. */
+static void USBD_EP3_AbortTx(uint8_t tx_status)
+{
+    SetEPTxStatus(ENDP3, tx_status);
+    USBD_Endp3_Busy = 0;
+    Uart.USB_Up_IngFlag = 0x00;
+}
+
 DEVICE Device_Table =
 {
 	EP_NUM,
@@ -184,7 +200,7 @@ void USBD_SetConfiguration(void)
     if (USB_ModeConfig_ActiveModeHasHostCdcAcm())
     {
         _ClearDTOG_TX(ENDP3);
-        SetEPTxStatus(ENDP3, EP_TX_NAK);
+        USBD_EP3_AbortTx(EP_TX_NAK);
     }
   }
 }
@@ -252,11 +268,15 @@ void USBD_Status_In(void)
             }
             /* Enable ACM data IN endpoint (EP3) after line coding is set.
              * EP3 starts as EP_TX_DIS in USBD_Reset(); it must be enabled
-             * so the host COM-port driver can read data.                    */
+             * so the host COM-port driver can read data.  Re-arming it here
+             * aborts any pending IN packet (e.g. the boot GET_INFO reply)
+             * without a completion interrupt, so USBD_EP3_AbortTx() also
+             * resets USBD_Endp3_Busy; otherwise the response queue would
+             * stay blocked forever.                                        */
             if (USB_ModeConfig_ActiveModeHasHostCdcAcm())
             {
                 _ClearDTOG_TX(ENDP3);
-                SetEPTxStatus(ENDP3, EP_TX_NAK);
+                USBD_EP3_AbortTx(EP_TX_NAK);
             }
         }
     }
@@ -375,7 +395,7 @@ void USBD_SetInterface_Impl(void)
             /* Clear data toggle for fresh endpoint */
             _ClearDTOG_TX(ENDP3);
             _ClearDTOG_RX(ENDP3);
-            SetEPTxStatus(ENDP3, EP_TX_NAK);
+            USBD_EP3_AbortTx(EP_TX_NAK);
             SetEPRxAddr(ENDP5, ENDP5_BULK_RXADDR);
             SetEPRxCount(ENDP5, 64);
             _ClearDTOG_RX(ENDP5);
@@ -384,7 +404,7 @@ void USBD_SetInterface_Impl(void)
             extern volatile uint8_t g_host_ecm_data_if_active;
             g_host_ecm_data_if_active = 1;
         } else {
-            SetEPTxStatus(ENDP3, EP_TX_DIS);
+            USBD_EP3_AbortTx(EP_TX_DIS);
             SetEPRxStatus(ENDP5, EP_RX_DIS);
             extern volatile uint8_t g_host_ecm_data_if_active;
             g_host_ecm_data_if_active = 0;
@@ -553,7 +573,12 @@ void USBD_Reset(void)
   }
 #endif /* ENABLE_UAC */
 
-#ifndef USB_WORK_MODE_BRIDGE_NCM
+/* EP5 is the CDC-ACM bulk OUT endpoint (or the ECM data OUT endpoint in
+ * ECM-only modes) on every mode except NCM bridge, which reuses EP5 as its
+ * interrupt-IN endpoint.  Must use #if on the macro's value: the mode macros
+ * are always defined expressions such as (USB_WORK_MODE == 8), so an
+ * #ifndef here is always false and would leave EP5 disabled forever. */
+#if !USB_WORK_MODE_BRIDGE_NCM
   SetEPType(ENDP5, EP_BULK);
   SetEPRxAddr(ENDP5, ENDP5_BULK_RXADDR);
   SetEPRxCount(ENDP5, USB_ModeConfig_ActiveModeBridgeEcm() ? 64 : DEF_USBD_MAX_PACK_SIZE);
@@ -1095,8 +1120,14 @@ RESULT USBD_Data_Setup(uint8_t RequestNo)
     }
     else
 #endif
-    if (!USB_ModeConfig_ActiveModeHasHostCdcEcm() &&
-        !USB_ModeConfig_ActiveModeHasHostCdcNcm())
+    /* CDC-ACM line coding.  Must be served whenever this mode exposes an ACM
+     * function, including combined ACM+ECM (mode 6/7) and any ACM+NCM
+     * combination: the host ACM driver sends SET/GET_LINE_CODING on open and
+     * STALLs the control pipe if they are refused.  Only modes that have no
+     * ACM at all (pure ECM/NCM bridge) reject these requests. */
+    if (USB_ModeConfig_ActiveModeHasHostCdcAcm() ||
+        (!USB_ModeConfig_ActiveModeHasHostCdcEcm() &&
+         !USB_ModeConfig_ActiveModeHasHostCdcNcm()))
     {
     if (Request_No == CDC_GET_LINE_CODING)
     {
