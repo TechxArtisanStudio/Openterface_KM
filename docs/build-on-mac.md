@@ -119,7 +119,12 @@ One flag still matters:
 | Flag | Why |
 |---|---|
 | `--no-ble` | drops ~14 KB and leaves a lot more slack; use it when you only need to test the USB function, not the radio |
-| `--ecm` | builds the CDC-ECM composition instead of the default CDC-NCM one, and writes `<product>-ecm.bin` |
+| `--ncm` | builds the NCM-only composition (mode 8) instead of the default and writes `<product>-ncm.bin`; `keymod-mini` still defaults to this transport |
+| `--ecm` | builds the CDC-ECM composition instead of the default and writes `<product>-ecm.bin` |
+
+The default is mode 9 (`hid_acm_ncm_bridge`, CDC-NCM + CDC-ACM) for `keymod-plus` and
+`keymod-plus-beta`, and mode 8 (`hid_ncm_bridge`, NCM only) for `keymod-mini` — its bare
+image name is that default.
 
 `USB_WORK_MODE_RUNTIME_PROFILES=0` used to be a third: with `1` (the makefile default) a stale
 mode record in flash wins over the compiled mode, so the image enumerates but exposes the wrong

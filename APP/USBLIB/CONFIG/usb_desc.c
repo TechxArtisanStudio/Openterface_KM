@@ -20,8 +20,8 @@ const uint8_t  USBD_DeviceDescriptor[] = {
     USBD_SIZE_DEVICE_DESC,           // bLength
     0x01,                           // bDescriptorType
     0x10, 0x01,                     // bcdUSB 1.10
-#if USB_WORK_MODE_HAS_HOST_CDC_ECM
-    /* Composite device with IAD (CDC ACM + CDC ECM) */
+#if USB_WORK_MODE_HAS_HOST_CDC_ECM || USB_WORK_MODE_HAS_HOST_ACM_AND_NCM
+    /* Composite device with IAD (CDC ACM + CDC ECM/NCM) */
     0xEF,                           // bDeviceClass: Miscellaneous (IAD for composite)
     0x02,                           // bDeviceSubClass: Common Class
     0x01,                           // bDeviceProtocol: Interface Association Descriptor
@@ -48,7 +48,86 @@ const uint8_t  USBD_DeviceDescriptor[] = {
 };
 
 /* USB Configuration Descriptors */
-#if USB_WORK_MODE_BRIDGE_NCM
+#if USB_WORK_MODE_HAS_HOST_ACM_AND_NCM
+/* Mode 9 (hid_acm_ncm_bridge): host-facing CDC-NCM NIC + CDC-ACM serial on
+ * the USBLIB (PMA) controller.
+ *   IF0 = NCM comm (EP2 IN notification)
+ *   IF1 = NCM data (EP6 OUT / EP6 IN bulk, 64-byte packets)
+ *   IF2 = ACM comm (EP1 IN notification)
+ *   IF3 = ACM data (EP5 OUT 16 B / EP3 IN 64 B bulk)
+ * NCM iMACAddress=4 -> USBD_StringNcmMac.  The ACM serial carries CH9329
+ * control commands as in modes 1-7; the NCM link carries Ethernet. */
+const uint8_t  USBD_AcmNcmConfigDescriptor[USBD_SIZE_CONFIG_DESC] = {
+    /* Configuration Descriptor */
+    0x09,                           // bLength
+    0x02,                           // bDescriptorType
+    USBD_SIZE_CONFIG_DESC & 0xFF, USBD_SIZE_CONFIG_DESC >> 8, // wTotalLength: 160
+    0x04,                           // bNumInterfaces: NCM(2) + ACM(2)
+    0x01,                           // bConfigurationValue
+    0x00,                           // iConfiguration
+    0x80,                           // bmAttributes: Bus Powered
+    0x32,                           // MaxPower: 100mA
+
+    /* ====== CDC NCM: IF0=comm + IF1=data (85 bytes) ====== */
+    /* IAD: CDC NCM (IF0=comm + IF1=data) */
+    0x08, 0x0B, 0x00, 0x02, 0x02, 0x0D, 0x00, 0x00,
+
+    /* Interface 0: CDC NCM Communication */
+    0x09, 0x04, 0x00, 0x00, 0x01, 0x02, 0x0D, 0x00, 0x00,
+    0x05, 0x24, 0x00, 0x10, 0x01,           /* Header, CDC 1.10 */
+    0x05, 0x24, 0x06, 0x00, 0x01,           /* Union: control IF0, data IF1 */
+    0x0D, 0x24, 0x0F, 0x04,                 /* Ethernet Networking, iMACAddress=4 */
+    0x00, 0x00, 0x00, 0x00,                 /* bmEthernetStatistics */
+    0xEA, 0x05,                             /* wMaxSegmentSize: 1514 */
+    0x00, 0x00,                             /* wNumberMCFilters: none */
+    0x00,                                   /* bNumberPowerFilters */
+    /* NCM Functional Descriptor: exactly 6 bytes (NCM 1.0 section 5.2) */
+    0x06, 0x24, 0x1A,                       /* NCM Functional */
+    0x00, 0x01,                             /* bcdNCMVersion: 1.00 */
+    0x01,                                   /* bmNetworkCapabilities: NET_ADDRESS */
+
+    /* Endpoint Descriptor: NCM notification EP2 IN (interrupt) */
+    0x07, 0x05, 0x82, 0x03, 0x10, 0x00, 0x10,
+
+    /* Interface 1: CDC NCM Data (alt 0, idle).
+     * bInterfaceProtocol must be 0x01 (NCM): macOS binds AppleUSBNCMData
+     * only to class 0x0A / subclass 0x00 / protocol 0x01. */
+    0x09, 0x04, 0x01, 0x00, 0x00, 0x0A, 0x00, 0x01, 0x00,
+    /* Interface 1: CDC NCM Data (alt 1, active) */
+    0x09, 0x04, 0x01, 0x01, 0x02, 0x0A, 0x00, 0x01, 0x00,
+
+    /* Endpoint Descriptor: NCM data OUT EP6 (bulk, 64 B) */
+    0x07, 0x05, 0x06, 0x02, 0x40, 0x00, 0x00,
+    /* Endpoint Descriptor: NCM data IN EP6 (bulk, 64 B) */
+    0x07, 0x05, 0x86, 0x02, 0x40, 0x00, 0x00,
+
+    /* ====== CDC ACM: IF2=comm + IF3=data (66 bytes) ====== */
+    /* IAD: CDC ACM (IF2=comm + IF3=data) */
+    0x08, 0x0B, 0x02, 0x02, 0x02, 0x02, 0x01, 0x00,
+
+    /* Interface 2: CDC ACM Communication */
+    0x09, 0x04, 0x02, 0x00, 0x01, 0x02, 0x02, 0x01, 0x00,
+    /* Functional Descriptors */
+    0x05, 0x24, 0x00, 0x10, 0x01,           /* Header, CDC 1.10 */
+    0x05, 0x24, 0x01, 0x00, 0x01,           /* Call Management: no call mgmt, data IF3 */
+    0x04, 0x24, 0x02, 0x02,                 /* ACM: line coding/state, no break */
+    0x05, 0x24, 0x06, 0x02, 0x03,           /* Union: control IF2, data IF3 */
+
+    /* Endpoint Descriptor: ACM notification EP1 IN (interrupt, 16 B) */
+    0x07, 0x05, 0x81, 0x03, 0x10, 0x00, 0x01,
+
+    /* Interface 3: CDC ACM Data */
+    0x09, 0x04, 0x03, 0x00, 0x02, 0x0A, 0x00, 0x00, 0x00,
+
+    /* Endpoint Descriptor: ACM data OUT EP5 (bulk, 16 B) */
+    0x07, 0x05, 0x05, 0x02, 0x10, 0x00, 0x00,
+    /* Endpoint Descriptor: ACM data IN EP3 (bulk, 64 B for CH9329 responses) */
+    0x07, 0x05, 0x83, 0x02, 0x40, 0x00, 0x00,
+};
+typedef char USBD_AcmNcmConfigDescriptor_SizeCheck[
+    (sizeof(USBD_AcmNcmConfigDescriptor) == USBD_SIZE_CONFIG_DESC) ? 1 : -1
+];
+#elif USB_WORK_MODE_BRIDGE_NCM
 /* Mode 8 (hid_ncm_bridge): host-facing CDC-NCM NIC on the USBLIB (PMA)
  * controller.  IF0 = NCM comm (EP5 IN notification), IF1 = NCM data
  * (EP3 OUT / EP4 IN bulk).  iMACAddress=4 -> USBD_StringNcmMac.
@@ -779,7 +858,7 @@ const uint8_t  USBD_ConfigDescriptor[] = {
 typedef char USBD_ConfigDescriptor_SizeCheck[
     (sizeof(USBD_ConfigDescriptor) == USBD_SIZE_CONFIG_DESC) ? 1 : -1
 ];
-#endif /* !USB_WORK_MODE_BRIDGE_NCM */
+#endif /* !USB_WORK_MODE_BRIDGE_NCM && !USB_WORK_MODE_HAS_HOST_ACM_AND_NCM */
 
 #if USB_WORK_MODE_RUNTIME_PROFILES
 #define USBD_RUNTIME_ACM_CONFIG_DESC_SIZE 75u
@@ -1004,7 +1083,13 @@ const uint8_t *USBD_GetActiveConfigDescriptorData(uint16_t *len)
     }
     return USBD_RuntimeAcmConfigDescriptor;
 #else
-#if USB_WORK_MODE_BRIDGE_NCM
+#if USB_WORK_MODE_HAS_HOST_ACM_AND_NCM
+    /* Mode 9: serve the host-facing CDC-NCM + CDC-ACM configuration descriptor. */
+    if (len != 0) {
+        *len = USBD_SIZE_CONFIG_DESC;
+    }
+    return USBD_AcmNcmConfigDescriptor;
+#elif USB_WORK_MODE_BRIDGE_NCM
     /* Mode 8: serve the host-facing CDC-NCM configuration descriptor. */
     if (len != 0) {
         *len = USBD_SIZE_CONFIG_DESC;

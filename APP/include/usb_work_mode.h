@@ -9,6 +9,7 @@
 #define USB_WORK_MODE_HID_ACM_ECM     6   /* Host CDC-ACM + Host CDC-ECM combined */
 #define USB_WORK_MODE_HID_ACM_ECM_BRIDGE 7 /* Host CDC-ACM + Host CDC-ECM + Target CDC-ECM */
 #define USB_WORK_MODE_HID_NCM_BRIDGE    8  /* Host CDC-NCM bridge (Windows native) */
+#define USB_WORK_MODE_HID_ACM_NCM_BRIDGE 9 /* Host CDC-ACM + Host CDC-NCM + Target CDC-NCM */
 
 #ifndef USB_WORK_MODE
 #define USB_WORK_MODE USB_WORK_MODE_HID_ECM_BRIDGE
@@ -21,7 +22,8 @@
     (USB_WORK_MODE != USB_WORK_MODE_HID_UAC_ECM) && \
     (USB_WORK_MODE != USB_WORK_MODE_HID_ACM_ECM) && \
     (USB_WORK_MODE != USB_WORK_MODE_HID_ACM_ECM_BRIDGE) && \
-    (USB_WORK_MODE != USB_WORK_MODE_HID_NCM_BRIDGE)
+    (USB_WORK_MODE != USB_WORK_MODE_HID_NCM_BRIDGE) && \
+    (USB_WORK_MODE != USB_WORK_MODE_HID_ACM_NCM_BRIDGE)
 #error Unsupported USB_WORK_MODE.
 #endif
 
@@ -39,7 +41,8 @@
                                             (USB_WORK_MODE == USB_WORK_MODE_HID_UAC_ACM) || \
                                             (USB_WORK_MODE == USB_WORK_MODE_HID_ACM_BRIDGE) || \
                                             (USB_WORK_MODE == USB_WORK_MODE_HID_ACM_ECM) || \
-                                            (USB_WORK_MODE == USB_WORK_MODE_HID_ACM_ECM_BRIDGE))
+                                            (USB_WORK_MODE == USB_WORK_MODE_HID_ACM_ECM_BRIDGE) || \
+                                            (USB_WORK_MODE == USB_WORK_MODE_HID_ACM_NCM_BRIDGE))
 #define USB_WORK_MODE_HAS_TARGET_CDC_ECM   ((USB_WORK_MODE == USB_WORK_MODE_HID_ECM_BRIDGE) || \
                                             (USB_WORK_MODE == USB_WORK_MODE_HID_UAC_ECM) || \
                                             (USB_WORK_MODE == USB_WORK_MODE_HID_ACM_ECM) || \
@@ -48,7 +51,8 @@
                                             (USB_WORK_MODE == USB_WORK_MODE_HID_UAC_ECM) || \
                                             (USB_WORK_MODE == USB_WORK_MODE_HID_ACM_ECM) || \
                                             (USB_WORK_MODE == USB_WORK_MODE_HID_ACM_ECM_BRIDGE))
-#define USB_WORK_MODE_HAS_HOST_CDC_NCM     (USB_WORK_MODE == USB_WORK_MODE_HID_NCM_BRIDGE)
+#define USB_WORK_MODE_HAS_HOST_CDC_NCM     ((USB_WORK_MODE == USB_WORK_MODE_HID_NCM_BRIDGE) || \
+                                            (USB_WORK_MODE == USB_WORK_MODE_HID_ACM_NCM_BRIDGE))
 
 #define USB_WORK_MODE_BRIDGE_NONE          (USB_WORK_MODE == USB_WORK_MODE_HID_ACM)
 #define USB_WORK_MODE_BRIDGE_UAC           (USB_WORK_MODE == USB_WORK_MODE_HID_UAC_ACM)
@@ -57,7 +61,12 @@
                                             (USB_WORK_MODE == USB_WORK_MODE_HID_UAC_ECM) || \
                                             (USB_WORK_MODE == USB_WORK_MODE_HID_ACM_ECM) || \
                                             (USB_WORK_MODE == USB_WORK_MODE_HID_ACM_ECM_BRIDGE))
-#define USB_WORK_MODE_BRIDGE_NCM           (USB_WORK_MODE == USB_WORK_MODE_HID_NCM_BRIDGE)
+#define USB_WORK_MODE_BRIDGE_NCM           ((USB_WORK_MODE == USB_WORK_MODE_HID_NCM_BRIDGE) || \
+                                            (USB_WORK_MODE == USB_WORK_MODE_HID_ACM_NCM_BRIDGE))
+/* Mode 8 only: NCM bridge with no host CDC-ACM alongside it.  It is the one
+ * mode whose USBLIB endpoint layout is EP5 interrupt / EP3 OUT / EP4 IN;
+ * mode 9 shares mode 7's ACM endpoint numbers and puts NCM on EP2/EP6. */
+#define USB_WORK_MODE_NCM_ONLY             (USB_WORK_MODE_BRIDGE_NCM && !USB_WORK_MODE_HAS_HOST_ACM_AND_NCM)
 /* BLE-Eth tunneling needs an Ethernet-capable bridge on the target link; both
  * the ECM and NCM target paths provide one. */
 #define USB_WORK_MODE_BRIDGE_TUNNEL        (USB_WORK_MODE_BRIDGE_ECM || USB_WORK_MODE_BRIDGE_NCM)
@@ -76,5 +85,7 @@
 
 /* Convenience: host-side has both CDC ACM and CDC ECM simultaneously */
 #define USB_WORK_MODE_HAS_HOST_ACM_AND_ECM     (USB_WORK_MODE_HAS_HOST_CDC_ACM && USB_WORK_MODE_HAS_HOST_CDC_ECM)
+/* Convenience: host-side has both CDC ACM and CDC NCM simultaneously (mode 9) */
+#define USB_WORK_MODE_HAS_HOST_ACM_AND_NCM     (USB_WORK_MODE_HAS_HOST_CDC_ACM && USB_WORK_MODE_HAS_HOST_CDC_NCM)
 
 #endif /* USB_WORK_MODE_H */

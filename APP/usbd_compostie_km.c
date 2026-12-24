@@ -1142,7 +1142,7 @@ void USB_DataRx_To_KMHandle(void) {
     }
 
     /* Re-enable EP5 OUT if it was stopped due to buffer full */
-#if USB_WORK_MODE_HAS_HOST_ACM_AND_ECM
+#if USB_WORK_MODE_HAS_HOST_ACM_AND_ECM || USB_WORK_MODE_HAS_HOST_ACM_AND_NCM
     if ((Uart.USB_Down_StopFlag == 0x01) && (Uart.Tx_RemainNum < 2)) {
         SetEPRxValid(ENDP5);
         Uart.USB_Down_StopFlag = 0x00;

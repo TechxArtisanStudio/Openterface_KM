@@ -124,9 +124,14 @@ volatile uint16_t g_ncm_tx_count = 0;
 volatile uint8_t g_ncm_garp_sent = 0;
 volatile uint8_t g_ncm_ntb_sequence = 0;
 
-/* USB endpoint busy flags (external) */
+/* USB endpoint busy flags (external): mode 8 uses EP4/EP5, mode 9 EP6/EP2 */
+#if USB_WORK_MODE_HAS_HOST_ACM_AND_NCM
+extern uint8_t USBD_Endp2_Busy;
+extern uint8_t USBD_Endp6_Busy;
+#else
 extern uint8_t USBD_Endp4_Busy;
 extern uint8_t USBD_Endp5_Busy;
+#endif
 
 /*******************************************************************************
  * Host-Side Diagnostics (memory instrumentation, no printf).
@@ -1938,8 +1943,8 @@ void NCM_Bridge_SetBleTxCallback(void (*cb)(void))
  ******************************************************************************/
 void NCM_Bridge_HostLinkReset(void)
 {
-    USBD_Endp4_Busy = 0;
-    USBD_Endp5_Busy = 0;
+    NCM_USBD_BULK_IN_BUSY = 0;
+    NCM_USBD_INT_BUSY = 0;
     s_host_ntb_tx_len = 0;
     s_host_ntb_tx_off = 0;
     s_host_ntb_zlp_pending = 0;
@@ -1993,9 +1998,9 @@ uint16_t NCM_Bridge_GetHostDiagnostics(uint8_t *out, uint16_t max_len)
 
     DIAG_PUT8(0x01);                                  /* version        */
     DIAG_PUT8(g_host_ncm_data_if_active);
-    DIAG_PUT8(_GetENDPOINT(ENDP3) & 0xFF);            /* EP3 OUT status */
-    DIAG_PUT8(_GetENDPOINT(ENDP4) & 0xFF);            /* EP4 IN  status */
-    DIAG_PUT8(_GetENDPOINT(ENDP5) & 0xFF);            /* EP5 IN  status */
+    DIAG_PUT8(_GetENDPOINT(NCM_USBD_BULK_OUT_ENDP) & 0xFF); /* bulk OUT status (EP3 mode 8 / EP6 mode 9) */
+    DIAG_PUT8(_GetENDPOINT(NCM_USBD_BULK_IN_ENDP) & 0xFF);  /* bulk IN  status (EP4 mode 8 / EP6 mode 9) */
+    DIAG_PUT8(_GetENDPOINT(NCM_USBD_INT_ENDP) & 0xFF);      /* notify   status (EP5 mode 8 / EP2 mode 9) */
     DIAG_PUT8(g_ncm_ntb_sequence);
     DIAG_PUT8(g_host_tx_queue.count);
     DIAG_PUT8(g_host_tx_queue.rd);
@@ -2142,8 +2147,9 @@ uint16_t NCM_Bridge_GetBridgeDiagnostics(uint8_t *out, uint16_t max_len)
 }
 
 /* One bulk packet per CTR: feed the next 64-byte chunk of the pending NTB
- * into the EP4 IN PMA buffer.  An NTB whose length is an exact multiple of
- * the packet size is terminated with a ZLP.
+ * into the host-side bulk IN endpoint (EP4 in mode 8, EP6 in mode 9).  An
+ * NTB whose length is an exact multiple of the packet size is terminated
+ * with a ZLP.
  *
  * The offset is advanced *before* the endpoint is armed and rolled back if the
  * controller refuses, so the byte range in flight is never still "next" for a
@@ -2158,7 +2164,7 @@ static void host_tx_feed(void)
     extern uint8_t USBD_ENDPx_DataUp(uint8_t endp, uint8_t *pbuf, uint16_t len);
     uint16_t off;
 
-    if (USBD_Endp4_Busy || s_host_ntb_tx_len == 0) {
+    if (NCM_USBD_BULK_IN_BUSY || s_host_ntb_tx_len == 0) {
         return;
     }
 
@@ -2179,7 +2185,7 @@ static void host_tx_feed(void)
         s_host_ntb_zlp_pending = (s_host_ntb_tx_off >= s_host_ntb_tx_len &&
                                   (s_host_ntb_tx_len % NCM_BRIDGE_HOST_PACKET_SIZE) == 0);
 
-        if (USBD_ENDPx_DataUp(ENDP4, &s_host_ntb_tx[off], chunk) != USB_SUCCESS) {
+        if (USBD_ENDPx_DataUp(NCM_USBD_BULK_IN_ENDP, &s_host_ntb_tx[off], chunk) != USB_SUCCESS) {
             s_host_ntb_tx_off = off;
             s_host_ntb_zlp_pending = 0;
             return;
@@ -2196,7 +2202,7 @@ static void host_tx_feed(void)
      * exact multiple of the packet size, otherwise the transfer is done. */
     if (s_host_ntb_zlp_pending) {
         s_host_ntb_zlp_pending = 0;
-        if (USBD_ENDPx_DataUp(ENDP4, s_host_ntb_tx, 0) != USB_SUCCESS) {
+        if (USBD_ENDPx_DataUp(NCM_USBD_BULK_IN_ENDP, s_host_ntb_tx, 0) != USB_SUCCESS) {
             s_host_ntb_zlp_pending = 1;
             return;
         }
@@ -2530,7 +2536,7 @@ static void ncm_bridge_poll_body(void)
     if (s_host_ntb_tx_len != 0) {
         host_tx_feed();
     }
-    else if (!USBD_Endp4_Busy) {
+    else if (!NCM_USBD_BULK_IN_BUSY) {
         /* Build NTB from one frame (single-frame NTBs for Phase 1) */
         uint8_t from_small = 0;
         NCM_Frame_t *frame = queue_peek(&g_host_tx_queue, &from_small);

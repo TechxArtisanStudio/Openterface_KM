@@ -26,9 +26,14 @@ RM := rm -rf
 # ---------------------------------------------------------------------------
 # ---------------------------------------------------------------------------
 # USB transport for the KeyMod family (BOARD_VERSION=3 only).
-#   ncm (default) — mode 8: the host sees a CDC-NCM NIC, which Windows binds
-#                   with its in-box UsbNcm.sys. Mode 8 compiles no CDC-ACM
-#                   interface, so there is no host COM port.
+#   acm-ncm (default for keymod-plus/-beta) — mode 9: the host sees the
+#                   CDC-NCM NIC and the CDC-ACM COM port at the same time;
+#                   Windows needs no driver for either. The endpoint layout
+#                   matches mode 7's ACM+ECM.
+#   ncm (default for keymod-mini) — mode 8: the host sees a CDC-NCM NIC,
+#                   which Windows binds with its in-box UsbNcm.sys. Mode 8
+#                   compiles no CDC-ACM interface, so there is no host COM
+#                   port. keymod-mini has no COM port, so it stays on mode 8.
 #   ecm           — mode 7/4: the host sees a CDC-ECM NIC and keeps the
 #                   CDC-ACM port (mode 7). Windows needs a driver for it.
 # kvmgo and minikvm are deliberately not affected: their ECM compositions are
@@ -36,12 +41,11 @@ RM := rm -rf
 # a local build look like the bench image is how entry points drift apart.
 # A command-line override still wins: make USB_TRANSPORT=ecm PRODUCT=keymod-plus
 # ---------------------------------------------------------------------------
-USB_TRANSPORT ?= ncm
-ifneq ($(filter $(USB_TRANSPORT),ncm ecm),$(USB_TRANSPORT))
-$(error USB_TRANSPORT must be ncm or ecm, got '$(USB_TRANSPORT)')
-endif
-
 PRODUCT ?=
+USB_TRANSPORT ?= $(if $(filter keymod-plus keymod-plus-beta,$(PRODUCT)),acm-ncm,ncm)
+ifneq ($(filter $(USB_TRANSPORT),ncm ecm acm-ncm),$(USB_TRANSPORT))
+$(error USB_TRANSPORT must be ncm, ecm or acm-ncm, got '$(USB_TRANSPORT)')
+endif
 
 ifeq ($(PRODUCT),kvmgo)
 BOARD_VERSION ?= 1
@@ -58,19 +62,22 @@ BOARD_VERSION ?= 3
 ENABLE_BLE ?= 1
 USE_LTO ?= 1
 ENABLE_OSCILLATOR ?= 1
-USB_WORK_MODE ?= $(if $(filter ecm,$(USB_TRANSPORT)),hid_acm_ecm_bridge,hid_ncm_bridge)
+USB_WORK_MODE ?= $(if $(filter ecm,$(USB_TRANSPORT)),hid_acm_ecm_bridge,$(if $(filter acm-ncm,$(USB_TRANSPORT)),hid_acm_ncm_bridge,hid_ncm_bridge))
 else ifeq ($(PRODUCT),keymod-mini)
 BOARD_VERSION ?= 3
 ENABLE_BLE ?= 1
 USE_LTO ?= 1
 ENABLE_OSCILLATOR ?= 0
 USB_WORK_MODE ?= $(if $(filter ecm,$(USB_TRANSPORT)),hid_ecm_bridge,hid_ncm_bridge)
+ifneq ($(filter acm-ncm,$(USB_TRANSPORT)),)
+$(error USB_TRANSPORT=acm-ncm does not apply to keymod-mini (it has no host CDC-ACM interface))
+endif
 else ifeq ($(PRODUCT),keymod-plus-beta)
 BOARD_VERSION ?= 3
 ENABLE_BLE ?= 1
 USE_LTO ?= 1
 ENABLE_OSCILLATOR ?= 0
-USB_WORK_MODE ?= $(if $(filter ecm,$(USB_TRANSPORT)),hid_acm_ecm_bridge,hid_ncm_bridge)
+USB_WORK_MODE ?= $(if $(filter ecm,$(USB_TRANSPORT)),hid_acm_ecm_bridge,$(if $(filter acm-ncm,$(USB_TRANSPORT)),hid_acm_ncm_bridge,hid_ncm_bridge))
 else ifneq ($(PRODUCT),)
 $(error Unknown PRODUCT '$(PRODUCT)' — use kvmgo, minikvm, keymod-plus, keymod-plus-beta or keymod-mini)
 else
@@ -115,6 +122,7 @@ endif
 #   hid_acm_ecm         = CDC ACM + CDC ECM                                   (minikvm)
 #   hid_acm_ecm_bridge  = CDC ACM + CDC ECM + target-side ECM bridge         (kvmgo, keymod-plus ECM)
 #   hid_ncm_bridge      = CDC NCM toward host, target-side NCM bridge        (KeyMod default)
+#   hid_acm_ncm_bridge  = CDC ACM + CDC NCM toward host, target-side NCM bridge (keymod-plus/-beta ACM+NCM)
 USB_WORK_MODE ?= $(if $(filter 0,$(ENABLE_UAC)),hid_acm,hid_uac_acm)
 
 ifeq ($(USB_WORK_MODE),hid_acm)
@@ -137,6 +145,9 @@ USB_WORK_MODE_ID := 7
 USB_WORK_MODE_ENABLE_UAC := 0
 else ifeq ($(USB_WORK_MODE),hid_ncm_bridge)
 USB_WORK_MODE_ID := 8
+USB_WORK_MODE_ENABLE_UAC := 0
+else ifeq ($(USB_WORK_MODE),hid_acm_ncm_bridge)
+USB_WORK_MODE_ID := 9
 USB_WORK_MODE_ENABLE_UAC := 0
 else
 $(error Unsupported USB_WORK_MODE '$(USB_WORK_MODE)')

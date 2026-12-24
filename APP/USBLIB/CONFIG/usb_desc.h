@@ -37,6 +37,10 @@
 #elif USB_WORK_MODE_HAS_HOST_CDC_ACM && USB_WORK_MODE_HAS_HOST_CDC_ECM
 /* Combined ACM+ECM: 9(cfg) + 66(ACM) + 79(ECM) = 154 */
 #define USBD_SIZE_CONFIG_DESC        154
+#elif USB_WORK_MODE_HAS_HOST_ACM_AND_NCM
+/* Mode 9 host-facing CDC-NCM NIC + CDC-ACM serial:
+ * 9(cfg) + 85(NCM: IAD + comm + data) + 66(ACM: IAD + comm + data) = 160 */
+#define USBD_SIZE_CONFIG_DESC        160
 #elif USB_WORK_MODE_HAS_HOST_CDC_ECM && USB_WORK_MODE_HAS_HOST_UAC
 /* 9(cfg) + 79(CDC-ECM) + 173(UAC) = 261 */
 #define USBD_SIZE_CONFIG_DESC        261
@@ -66,7 +70,9 @@
 #define USBD_SIZE_STRING_NCM_MAC     26
 
 extern const uint8_t USBD_DeviceDescriptor[USBD_SIZE_DEVICE_DESC];
-#if !USB_WORK_MODE_BRIDGE_NCM
+#if USB_WORK_MODE_HAS_HOST_ACM_AND_NCM
+extern const uint8_t USBD_AcmNcmConfigDescriptor[USBD_SIZE_CONFIG_DESC];
+#elif !USB_WORK_MODE_BRIDGE_NCM
 extern const uint8_t USBD_ConfigDescriptor[USBD_SIZE_CONFIG_DESC];
 #else
 extern const uint8_t USBD_NcmConfigDescriptor[USBD_SIZE_CONFIG_DESC];

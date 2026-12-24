@@ -185,6 +185,9 @@ case "$USB_WORK_MODE" in
   hid_ecm_bridge) USB_WORK_MODE_ID=4 ;;
   hid_uac_ecm)    USB_WORK_MODE_ID=5 ;;
   hid_acm_ecm)    USB_WORK_MODE_ID=6 ;;
+  hid_acm_ecm_bridge) USB_WORK_MODE_ID=7 ;;
+  hid_ncm_bridge) USB_WORK_MODE_ID=8 ;;
+  hid_acm_ncm_bridge) USB_WORK_MODE_ID=9 ;;
   *) echo "ERROR: unsupported USB_WORK_MODE '$USB_WORK_MODE'" >&2; exit 1 ;;
 esac
 

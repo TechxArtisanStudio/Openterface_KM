@@ -89,11 +89,14 @@ void EP1_IN_Callback (void)
  *
  * @return  none
  */
-#if USB_WORK_MODE_HAS_HOST_ACM_AND_ECM
+#if USB_WORK_MODE_HAS_HOST_ACM_AND_ECM || USB_WORK_MODE_HAS_HOST_ACM_AND_NCM
 void EP2_IN_Callback (void)
 {
-    if (USB_ModeConfig_ActiveModeHasHostCdcAcm() &&
-        USB_ModeConfig_ActiveModeHasHostCdcEcm()) {
+    /* Mode 6/7: ECM notification EP2; mode 9: NCM notification EP2. */
+    if ((USB_ModeConfig_ActiveModeHasHostCdcAcm() &&
+         USB_ModeConfig_ActiveModeHasHostCdcEcm()) ||
+        (USB_ModeConfig_ActiveModeHasHostCdcAcm() &&
+         USB_ModeConfig_ActiveModeHasHostCdcNcm())) {
         USBD_Endp2_Busy = 0;
     }
 }
@@ -151,11 +154,11 @@ void EP3_IN_Callback (void)
 	Uart.USB_Up_IngFlag = 0x00;
 }
 
-#if USB_WORK_MODE_COMPILES_BRIDGE_NCM
+#if USB_WORK_MODE_COMPILES_BRIDGE_NCM && USB_WORK_MODE_NCM_ONLY
 /*********************************************************************
  * @fn      EP3_OUT_Callback
  *
- * @brief  Endpoint 3 OUT — CDC NCM bulk data (host → device).
+ * @brief  Endpoint 3 OUT — CDC NCM bulk data (host → device), mode 8 only.
  *         Bulk OUT delivers one 64-byte packet per CTR interrupt while an
  *         NTB is up to NCM_NTB_MAX_SIZE, so packets are accumulated by
  *         NCM_Bridge_HostRxPacket and the completed NTB is parsed there
@@ -165,7 +168,8 @@ void EP3_IN_Callback (void)
  */
 void EP3_OUT_Callback(void)
 {
-    if (USB_ModeConfig_ActiveModeBridgeNcm()) {
+    if (USB_ModeConfig_ActiveModeBridgeNcm() &&
+        !USB_ModeConfig_ActiveModeHasHostCdcAcm()) {
         uint8_t buf[64];            /* one bulk packet */
         uint32_t len;
         len = GetEPRxCount(ENDP3);
@@ -196,8 +200,9 @@ void EP4_IN_Callback(void)
 #ifdef ENABLE_UAC
     UAC_USBD_EP3_TxDone();   /* loads next H→T frame into EP4 PMA buffer */
 #endif
-#if USB_WORK_MODE_COMPILES_BRIDGE_NCM
-    if (USB_ModeConfig_ActiveModeBridgeNcm()) {
+#if USB_WORK_MODE_COMPILES_BRIDGE_NCM && USB_WORK_MODE_NCM_ONLY
+    if (USB_ModeConfig_ActiveModeBridgeNcm() &&
+        !USB_ModeConfig_ActiveModeHasHostCdcAcm()) {
         USBD_Endp4_Busy = 0;
         /* Trigger next NTB transmission if pending */
         NCM_Bridge_Poll();
@@ -247,30 +252,32 @@ void EP5_OUT_Callback(void)
     }
 }
 
-#if USB_WORK_MODE_COMPILES_BRIDGE_NCM
+#if USB_WORK_MODE_COMPILES_BRIDGE_NCM && USB_WORK_MODE_NCM_ONLY
 /*********************************************************************
  * @fn      EP5_IN_Callback
  *
- * @brief  Endpoint 5 IN — CDC NCM interrupt notification completion.
+ * @brief  Endpoint 5 IN — CDC NCM interrupt notification completion
+ *         (mode 8 only; mode 9 routes NCM notification through EP2).
  *         Called when the host consumed a link status notification.
  *
  * @return  none
  */
 void EP5_IN_Callback(void)
 {
-    if (USB_ModeConfig_ActiveModeBridgeNcm()) {
+    if (USB_ModeConfig_ActiveModeBridgeNcm() &&
+        !USB_ModeConfig_ActiveModeHasHostCdcAcm()) {
         USBD_Endp5_Busy = 0;
     }
 }
 #endif
 
-#if USB_WORK_MODE_HAS_HOST_ACM_AND_ECM
+#if USB_WORK_MODE_HAS_HOST_ACM_AND_ECM || USB_WORK_MODE_HAS_HOST_ACM_AND_NCM
 /*********************************************************************
  * @fn      EP6_IN_Callback
  *
- * @brief  Endpoint 6 IN — Host ECM bulk data (device → host).
- *         EP6 is bidirectional in combined ACM+ECM mode: the same
- *         endpoint number carries bulk OUT and bulk IN.
+ * @brief  Endpoint 6 IN — Host ECM bulk data (mode 6/7) or Host NCM bulk
+ *         data (mode 9).  EP6 is bidirectional in both combined modes: the
+ *         same endpoint number carries bulk OUT and bulk IN.
  *
  * @return  none
  */
@@ -280,13 +287,21 @@ void EP6_IN_Callback(void)
         USB_ModeConfig_ActiveModeHasHostCdcEcm()) {
         USBD_Endp6_Busy = 0;
     }
+#if USB_WORK_MODE_HAS_HOST_ACM_AND_NCM
+    else if (USB_ModeConfig_ActiveModeHasHostCdcAcm() &&
+             USB_ModeConfig_ActiveModeHasHostCdcNcm()) {
+        USBD_Endp6_Busy = 0;
+        /* Feed the next 64-byte NTB chunk as soon as the host takes one. */
+        NCM_Bridge_Poll();
+    }
+#endif
 }
 
 /*********************************************************************
  * @fn      EP6_OUT_Callback
  *
- * @brief  Endpoint 6 OUT — Host ECM bulk data (host → device).
- *         Only used in combined ACM+ECM mode.
+ * @brief  Endpoint 6 OUT — Host ECM bulk data (mode 6/7, 32 B packets) or
+ *         Host NCM bulk data (mode 9, 64 B NTB packets).
  *
  * @return  none
  */
@@ -305,6 +320,21 @@ void EP6_OUT_Callback(void)
         SetEPRxCount( ENDP6, 32 );
         SetEPRxValid( ENDP6 );
     }
+#if USB_WORK_MODE_HAS_HOST_ACM_AND_NCM
+    else if (USB_ModeConfig_ActiveModeHasHostCdcAcm() &&
+             USB_ModeConfig_ActiveModeHasHostCdcNcm()) {
+        uint8_t buf[64];
+        uint32_t len;
+        len = GetEPRxCount( ENDP6 );
+        if (len > sizeof(buf)) {
+            len = sizeof(buf);
+        }
+        PMAToUserBufferCopy( buf, GetEPRxAddr( ENDP6 ), len );
+        NCM_Bridge_HostRxPacket( buf, (uint16_t)len );
+        SetEPRxCount( ENDP6, 64 );
+        SetEPRxValid( ENDP6 );
+    }
+#endif
 }
 #endif
 
@@ -337,8 +367,9 @@ uint8_t USBD_ENDPx_DataUp( uint8_t endp, uint8_t *pbuf, uint16_t len )
     }
     else if( endp == ENDP3 )
 	{
-        /* ECM bridge sends full Ethernet frames; use 64-byte bulk packets. */
-        uint16_t max_pack = USB_ModeConfig_ActiveModeBridgeEcm() ? 64 : DEF_USBD_MAX_PACK_SIZE;
+        /* ECM/NCM bridges and ACM CH9329 responses use 64-byte bulk packets. */
+        uint16_t max_pack = (USB_ModeConfig_ActiveModeBridgeEcm() ||
+                             USB_ModeConfig_ActiveModeBridgeNcm()) ? 64 : DEF_USBD_MAX_PACK_SIZE;
         if( len > max_pack )
         {
             return USB_ERROR;
@@ -351,10 +382,10 @@ uint8_t USBD_ENDPx_DataUp( uint8_t endp, uint8_t *pbuf, uint16_t len )
 		USBD_Endp3_Busy = 1;
 		SetEPTxStatus( ENDP3, EP_TX_VALID );
 	}
-#if USB_WORK_MODE_HAS_HOST_ACM_AND_ECM
+#if USB_WORK_MODE_HAS_HOST_ACM_AND_ECM || USB_WORK_MODE_HAS_HOST_ACM_AND_NCM
     else if( endp == ENDP2 )
     {
-        /* ECM interrupt notification (combined ACM+ECM mode) */
+        /* ECM (mode 6/7) or NCM (mode 9) interrupt notification on EP2 */
         if (len > DEF_USBD_MAX_PACK_SIZE)
         {
             return USB_ERROR;
@@ -369,9 +400,11 @@ uint8_t USBD_ENDPx_DataUp( uint8_t endp, uint8_t *pbuf, uint16_t len )
     }
     else if( endp == ENDP6 )
     {
-        /* ECM bulk IN — same bidirectional endpoint as the bulk OUT above,
-         * 32-byte PMA slot shared with the Host ECM packet size. */
-        if (len > 32)
+        /* ECM (mode 6/7) or NCM (mode 9) bulk IN — same bidirectional
+         * endpoint as the bulk OUT above.  ECM uses 32-byte PMA slots;
+         * NCM uses 64-byte slots and streams NTB chunks of that size. */
+        uint16_t max_pack = USB_ModeConfig_ActiveModeHasHostCdcNcm() ? 64 : 32;
+        if (len > max_pack)
         {
             return USB_ERROR;
         }
@@ -384,10 +417,10 @@ uint8_t USBD_ENDPx_DataUp( uint8_t endp, uint8_t *pbuf, uint16_t len )
         SetEPTxStatus( ENDP6, EP_TX_VALID );
     }
 #endif
-#if USB_WORK_MODE_COMPILES_BRIDGE_NCM
+#if USB_WORK_MODE_COMPILES_BRIDGE_NCM && USB_WORK_MODE_NCM_ONLY
     else if( endp == ENDP5 )
     {
-        /* NCM interrupt notification endpoint */
+        /* NCM interrupt notification endpoint (mode 8) */
         if (len > DEF_USBD_MAX_PACK_SIZE)
         {
             return USB_ERROR;
@@ -402,7 +435,7 @@ uint8_t USBD_ENDPx_DataUp( uint8_t endp, uint8_t *pbuf, uint16_t len )
     }
     else if( endp == ENDP4 )
     {
-        /* NCM bulk IN endpoint */
+        /* NCM bulk IN endpoint (mode 8) */
         if (len > NCM_NTB_MAX_SIZE)
         {
             return USB_ERROR;

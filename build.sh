@@ -45,13 +45,16 @@ show_help() {
     echo "  keymod-mini        KeyMod Mini (BOARD_VERSION=3, internal RC oscillator, BLE, no serial)"
     echo "  all                Build all versions"
     echo ""
-    echo "KeyMod USB transport (keymod-plus, keymod-plus-beta, keymod-mini):"
-    echo "  (default)          CDC-NCM, mode 8: Windows binds UsbNcm.sys in-box,"
-    echo "                     ~1.22 MB/s bus ceiling. No CDC-ACM port is compiled,"
-    echo "                     so keymod-plus loses its host COM port."
+    echo "KeyMod USB transport:"
+    echo "  keymod-plus / keymod-plus-beta default to CDC-NCM + CDC-ACM (mode 9):"
+    echo "  the host sees the NCM NIC (Windows binds UsbNcm.sys in-box, ~1.22 MB/s"
+    echo "  bus ceiling) and the COM port at the same time."
+    echo "  keymod-mini defaults to CDC-NCM only (mode 8): no host COM port is"
+    echo "  compiled."
+    echo "  --acm-ncm          CDC-NCM + CDC-ACM, mode 9 (default for keymod-plus/-beta)."
+    echo "  --ncm              CDC-NCM only, mode 8 (default for keymod-mini)."
     echo "  --ecm              CDC-ECM, mode 7/4: keeps the COM port, but Windows"
     echo "                     needs a driver; ~0.61 MB/s bus ceiling."
-    echo "  --ncm              CDC-NCM, stated explicitly (same as the default)."
     echo ""
     echo "Options:"
     echo "  --no-ble           Disable Bluetooth (saves ~14KB RAM)"
@@ -63,14 +66,17 @@ show_help() {
     echo ""
     echo "Examples:"
     echo "  ./build.sh kvmgo                    # Build KVMGo firmware"
-    echo "  ./build.sh keymod-plus              # KeyMod Plus, CDC-NCM (default)"
-    echo "  ./build.sh --ecm keymod-plus        # KeyMod Plus, CDC-ECM"
+    echo "  ./build.sh keymod-plus              # KeyMod Plus, CDC-NCM + CDC-ACM (mode 9)"
+    echo "  ./build.sh --ncm keymod-plus        # KeyMod Plus, CDC-NCM only (mode 8)"
+    echo "  ./build.sh --ecm keymod-plus        # KeyMod Plus, CDC-ECM (mode 7)"
     echo "  ./build.sh --no-ble kvmgo           # Build KVMGo firmware without Bluetooth"
     echo "  ./build.sh all                      # Build all versions"
     echo "  ./build.sh --compiler /opt/risc-none-embed-gcc-8.2.0-3.1.1/bin kvmgo"
     echo ""
-    echo "Output files: <product> keeps the bare name (the default transport); the"
-    echo "ECM KeyMod image is written as <product>-ecm so both can coexist."
+    echo "Output files: <product> keeps the bare name (the product's default"
+    echo "transport: mode 9 for keymod-plus/-beta, mode 8 for keymod-mini); a"
+    echo "non-default transport is written as <product>-ncm, <product>-ecm or"
+    echo "<product>-acm-ncm so all of them can coexist."
     echo ""
     echo "Output directory: ${OUTPUT_DIR}/"
 }
@@ -168,7 +174,7 @@ build_firmware() {
     # discovered after flashing.
     case "${target}:${effective_mode}" in
         keymod-plus:hid_ncm_bridge|keymod-plus-beta:hid_ncm_bridge)
-            echo -e "${YELLOW}ℹ NCM: no CDC-ACM in mode 8 — the host COM port is absent; use --ecm to keep it${NC}"
+            echo -e "${YELLOW}ℹ NCM: no CDC-ACM in mode 8 — the host COM port is absent; use --acm-ncm (default) to keep it${NC}"
             ;;
     esac
 
@@ -185,15 +191,19 @@ build_firmware() {
     # Get firmware size
     local size_info=$(riscv-none-embed-size --format=berkeley openterface-km-firmware.elf)
 
-    # Copy to output directory. The KeyMod bridge has two transports on this
+    # Copy to output directory. The KeyMod bridge has three transports on this
     # branch, and one file name would make the second build overwrite the
-    # first — yet tools/flash.sh resolves "<product>.bin", so the default
-    # transport has to keep the bare name. ECM is the non-default one, so it
-    # carries a -ecm suffix and both images can sit side by side.
+    # first — yet tools/flash.sh resolves "<product>.bin", so each product's
+    # default transport has to keep the bare name: mode 9 for keymod-plus/-beta,
+    # mode 8 for keymod-mini. Every non-default transport carries a suffix
+    # (-ncm / -ecm / -acm-ncm) so all images can sit side by side.
     local suffix=""
     if is_keymod "${target}"; then
-        case "${effective_mode}" in
-            hid_acm_ecm_bridge|hid_ecm_bridge) suffix="-ecm" ;;
+        case "${target}:${effective_mode}" in
+            keymod-plus:hid_ncm_bridge|keymod-plus-beta:hid_ncm_bridge) suffix="-ncm" ;;
+            keymod-plus:hid_acm_ecm_bridge|keymod-plus-beta:hid_acm_ecm_bridge|keymod-plus:hid_ecm_bridge|keymod-plus-beta:hid_ecm_bridge) suffix="-ecm" ;;
+            keymod-mini:hid_acm_ecm_bridge|keymod-mini:hid_ecm_bridge) suffix="-ecm" ;;
+            keymod-mini:hid_acm_ncm_bridge) suffix="-acm-ncm" ;;
         esac
     fi
     local output_name="openterface-km-firmware-${target}${suffix}"
@@ -221,7 +231,7 @@ while [[ $# -gt 0 ]]; do
             show_help
             exit 0
             ;;
-        --ecm|--ncm)
+        --ecm|--ncm|--acm-ncm)
             TRANSPORT="${1#--}"
             shift
             ;;
@@ -271,6 +281,13 @@ if [ -n "${TRANSPORT}" ]; then
             echo "  mode-8 image build it explicitly:"
             echo "    ./build.sh --make-arg USB_WORK_MODE=hid_ncm_bridge ${TARGET}"
             exit 1
+            ;;
+        keymod-mini)
+            if [ "${TRANSPORT}" = "acm-ncm" ]; then
+                echo -e "${RED}Error: --acm-ncm does not apply to keymod-mini${NC}"
+                echo "  keymod-mini has no host CDC-ACM interface; use --ncm or --ecm."
+                exit 1
+            fi
             ;;
     esac
     EXTRA_MAKE_ARGS="${EXTRA_MAKE_ARGS} USB_TRANSPORT=${TRANSPORT}"

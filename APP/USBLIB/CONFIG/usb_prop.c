@@ -155,7 +155,9 @@ ONE_DESCRIPTOR Device_Descriptor =
 
 ONE_DESCRIPTOR Config_Descriptor =
 {
-#if USB_WORK_MODE_BRIDGE_NCM
+#if USB_WORK_MODE_HAS_HOST_ACM_AND_NCM
+	(uint8_t*)USBD_AcmNcmConfigDescriptor,
+#elif USB_WORK_MODE_BRIDGE_NCM
 	(uint8_t*)USBD_NcmConfigDescriptor,
 #else
 	(uint8_t*)USBD_ConfigDescriptor,
@@ -173,7 +175,7 @@ ONE_DESCRIPTOR String_Descriptor[] =
   {(uint8_t*)USBD_StringEcmMac,  USBD_SIZE_STRING_ECM_MAC},
 #endif
 #if USB_WORK_MODE_BRIDGE_NCM
-  /* Mode 8: index 4 = NCM MAC, referenced by iMACAddress=4 in the
+  /* Mode 8 / mode 9: index 4 = NCM MAC, referenced by iMACAddress=4 in the
    * USBLIB NCM configuration descriptor. */
   {(uint8_t*)USBD_StringNcmMac,  USBD_SIZE_STRING_NCM_MAC},
 #endif
@@ -413,25 +415,42 @@ void USBD_SetInterface_Impl(void)
 #endif
 
 #if USB_WORK_MODE_COMPILES_BRIDGE_NCM
-    /* Mode 8: IF1 = CDC-NCM Data interface.  alt=1: enable EP3 bulk RX
-     * (NTB packets from host) and EP4 bulk TX (NTBs to host). */
+    /* NCM bridge data interface (mode 8 / mode 9): IF1.
+     *   Mode 8: EP3 bulk OUT (host->device NTBs), EP4 bulk IN (NTBs to host).
+     *   Mode 9: EP6 bidirectional bulk (64-byte PMA slots), matching the
+     *           ECM endpoint numbers mode 7 uses. */
     if (USB_ModeConfig_ActiveModeBridgeNcm() && iface == 1) {
         extern volatile uint8_t g_host_ncm_data_if_active;
         if (alt == 1) {
+#if USB_WORK_MODE_HAS_HOST_ACM_AND_NCM
+            _ClearDTOG_RX(ENDP6);
+            _ClearDTOG_TX(ENDP6);
+            SetEPRxAddr(ENDP6, ENDP6_NCM_RXADDR);
+            SetEPRxCount(ENDP6, 64);
+            SetEPRxStatus(ENDP6, EP_RX_VALID);
+            SetEPTxAddr(ENDP6, ENDP6_NCM_TXADDR);
+            SetEPTxStatus(ENDP6, EP_TX_NAK);
+#else
             _ClearDTOG_RX(ENDP3);
             _ClearDTOG_TX(ENDP4);
             SetEPRxAddr(ENDP3, ENDP3_NCM_RXADDR);
             SetEPRxCount(ENDP3, 64);
             SetEPRxStatus(ENDP3, EP_RX_VALID);
             SetEPTxStatus(ENDP4, EP_TX_NAK);
+#endif
             g_host_ncm_data_if_active = 1;
         } else {
+#if USB_WORK_MODE_HAS_HOST_ACM_AND_NCM
+            SetEPRxStatus(ENDP6, EP_RX_DIS);
+            SetEPTxStatus(ENDP6, EP_TX_DIS);
+#else
             SetEPRxStatus(ENDP3, EP_RX_DIS);
             SetEPTxStatus(ENDP4, EP_TX_DIS);
+#endif
             g_host_ncm_data_if_active = 0;
         }
-        /* The register writes above cancel any armed EP4/EP5 packet without
-         * a CTR, so the software busy flags would stay set forever and
+        /* The register writes above cancel any armed packet without a CTR,
+         * so the software busy flags would stay set forever and
          * host_tx_feed()/the notify poll would never arm again. */
         NCM_Bridge_HostLinkReset();
     }
@@ -512,7 +531,7 @@ void USBD_Reset(void)
   }
 #endif
 
-#if USB_WORK_MODE_BRIDGE_NCM
+#if USB_WORK_MODE_BRIDGE_NCM && USB_WORK_MODE_NCM_ONLY
   /* Mode 8: EP3 OUT = NCM bulk RX (host -> device NTBs).  Packets are
    * accumulated by NCM_Bridge_HostRxPacket; the endpoint is armed here and
    * formally enabled when the host selects data interface alt setting 1. */
@@ -544,8 +563,9 @@ void USBD_Reset(void)
    * and resync the software busy flags (see NCM_Bridge_HostLinkReset). */
   NCM_Bridge_HostLinkReset();
 #else
-  /* EP3: ECM bulk IN (host PC side). Start disabled per CDC-ECM spec;
-   * enabled when the host selects data interface alt setting 1. */
+  /* EP3: CDC-ACM / ECM bulk IN (host PC side). Start disabled per CDC-ECM
+   * spec; enabled when the host selects data interface alt setting 1 or
+   * sends SET_LINE_CODING.  Mode 9 uses it as the ACM bulk IN. */
   SetEPType(ENDP3, EP_BULK);
   SetEPTxStatus(ENDP3, EP_TX_DIS);
   SetEPTxAddr(ENDP3, ENDP3_TXADDR);
@@ -574,21 +594,51 @@ void USBD_Reset(void)
 #endif /* ENABLE_UAC */
 
 /* EP5 is the CDC-ACM bulk OUT endpoint (or the ECM data OUT endpoint in
- * ECM-only modes) on every mode except NCM bridge, which reuses EP5 as its
- * interrupt-IN endpoint.  Must use #if on the macro's value: the mode macros
+ * ECM-only modes) on every mode except mode 8, which reuses EP5 as its
+ * interrupt-IN endpoint.  Mode 9 has host CDC-ACM, so EP5 stays the ACM
+ * bulk OUT there.  Must use #if on the macro's value: the mode macros
  * are always defined expressions such as (USB_WORK_MODE == 8), so an
  * #ifndef here is always false and would leave EP5 disabled forever. */
-#if !USB_WORK_MODE_BRIDGE_NCM
+#if !USB_WORK_MODE_BRIDGE_NCM || USB_WORK_MODE_HAS_HOST_ACM_AND_NCM
   SetEPType(ENDP5, EP_BULK);
   SetEPRxAddr(ENDP5, ENDP5_BULK_RXADDR);
   SetEPRxCount(ENDP5, USB_ModeConfig_ActiveModeBridgeEcm() ? 64 : DEF_USBD_MAX_PACK_SIZE);
   _ClearDTOG_RX(ENDP5);
   _ClearDTOG_TX(ENDP5);
   /* In ECM-only bridge mode (no ACM), EP5 is the ECM data endpoint — start
-   * disabled; enabled by SET_INTERFACE.  In combined ACM+ECM mode (mode 6),
-   * EP5 is the ACM bulk-OUT endpoint — must be enabled immediately.        */
+   * disabled; enabled by SET_INTERFACE.  In combined ACM+ECM (mode 6/7) and
+   * ACM+NCM (mode 9), EP5 is the ACM bulk-OUT endpoint — must be enabled
+   * immediately. */
   SetEPRxStatus(ENDP5, (USB_ModeConfig_ActiveModeBridgeEcm() && !USB_ModeConfig_ActiveModeHasHostCdcAcm()) ? EP_RX_DIS : EP_RX_VALID);
   SetEPTxStatus(ENDP5, EP_TX_DIS);
+#endif
+
+#if USB_WORK_MODE_HAS_HOST_ACM_AND_NCM
+  /* Mode 9: initialize the NCM endpoints (EP2 notify, EP6 bidirectional
+   * bulk with 64-byte PMA slots).  Neither direction is enabled until the
+   * host selects the NCM data interface alt setting 1. */
+  if (USB_ModeConfig_ActiveModeHasHostCdcAcm() && USB_ModeConfig_ActiveModeHasHostCdcNcm()) {
+      /* EP2: NCM interrupt IN (notification) */
+      SetEPType(ENDP2, EP_INTERRUPT);
+      SetEPTxStatus(ENDP2, EP_TX_NAK);
+      SetEPTxAddr(ENDP2, ENDP2_NCM_TXADDR);
+      SetEPRxStatus(ENDP2, EP_RX_DIS);
+      _ClearDTOG_TX(ENDP2);
+      _ClearDTOG_RX(ENDP2);
+
+      /* EP6: NCM bulk, bidirectional (device <-> host) */
+      SetEPType(ENDP6, EP_BULK);
+      SetEPRxAddr(ENDP6, ENDP6_NCM_RXADDR);
+      SetEPRxCount(ENDP6, 64);
+      SetEPTxAddr(ENDP6, ENDP6_NCM_TXADDR);
+      _ClearDTOG_RX(ENDP6);
+      _ClearDTOG_TX(ENDP6);
+      SetEPRxStatus(ENDP6, EP_RX_DIS);
+      SetEPTxStatus(ENDP6, EP_TX_DIS);
+
+      /* Cancel any armed-but-never-completed packet and resync busy flags. */
+      NCM_Bridge_HostLinkReset();
+  }
 #endif
 
 #if USB_WORK_MODE_HAS_HOST_ACM_AND_ECM
@@ -624,11 +674,11 @@ void USBD_Reset(void)
 
   USBD_Endp3_Busy = 0;
   USBD_Endp1_Busy = 0;
-#if USB_WORK_MODE_HAS_HOST_ACM_AND_ECM
+#if USB_WORK_MODE_HAS_HOST_ACM_AND_ECM || USB_WORK_MODE_HAS_HOST_ACM_AND_NCM
   USBD_Endp2_Busy = 0;
   USBD_Endp6_Busy = 0;
 #endif
-#if USB_WORK_MODE_BRIDGE_NCM
+#if USB_WORK_MODE_BRIDGE_NCM && USB_WORK_MODE_NCM_ONLY
   extern uint8_t USBD_Endp4_Busy;   /* defined in usb_endp.c */
   extern uint8_t USBD_Endp5_Busy;   /* defined in usb_endp.c */
   USBD_Endp4_Busy = 0;
@@ -815,6 +865,22 @@ RESULT USBD_Get_Interface_Setting(uint8_t Interface, uint8_t AlternateSetting)
   }
 #elif USB_WORK_MODE_HAS_HOST_CDC_ECM
   if (Interface == 0)
+  {
+    if (AlternateSetting > 0)
+      return USB_UNSUPPORT;
+  }
+  else if (Interface == 1)
+  {
+    if (AlternateSetting > 1)
+      return USB_UNSUPPORT;
+  }
+  else
+  {
+    return USB_UNSUPPORT;
+  }
+#elif USB_WORK_MODE_HAS_HOST_ACM_AND_NCM
+  /* Mode 9: IF0/IF1 = NCM (comm alt0, data alt0/1), IF2/IF3 = ACM (alt0) */
+  if (Interface == 0 || Interface == 2 || Interface == 3)
   {
     if (AlternateSetting > 0)
       return USB_UNSUPPORT;
