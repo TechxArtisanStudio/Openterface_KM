@@ -3,8 +3,9 @@
 Local builds (`build.sh`), CI (`build.yml`) and the docs all read it. On this
 branch the three had already drifted once — `build.sh` produced the ECM
 composition while CI produced the NCM one — so the resolution is pinned here:
-the KeyMod family defaults to CDC-NCM, `USB_TRANSPORT=ecm` is the opt-out, and
-the two shipping products are not affected by either.
+keymod-plus and keymod-plus-beta default to the ACM+NCM composite (mode 9),
+keymod-mini defaults to CDC-NCM (mode 8), `USB_TRANSPORT=ecm` is the opt-out,
+and the two shipping products are not affected by either.
 
 Every check is static. It resolves flags through `make show-config`, which
 prints the table without invoking a compiler, so these run on any machine with
@@ -28,7 +29,16 @@ BUILD_DIR = ROOT / "build"
 BUILD_SH = ROOT / "build.sh"
 
 NCM_MODE = 8
+ACM_NCM_MODE = 9
 KEYMOD_PRODUCTS = ["keymod-plus", "keymod-plus-beta", "keymod-mini"]
+
+# mode 9 is the ACM+ECM layout with the NIC switched to NCM, so keymod-plus and
+# its beta keep the COM port; keymod-mini has no host CDC-ACM and stays mode 8.
+DEFAULT_MODES = {
+    "keymod-plus": ("hid_acm_ncm_bridge", ACM_NCM_MODE),
+    "keymod-plus-beta": ("hid_acm_ncm_bridge", ACM_NCM_MODE),
+    "keymod-mini": ("hid_ncm_bridge", NCM_MODE),
+}
 
 # mode 7 keeps the CDC-ACM port; keymod-mini never had one (mode 4).
 ECM_MODES = {
@@ -57,10 +67,36 @@ def show_config(product: str, **overrides: str) -> tuple[str, int]:
 
 @needs_make
 @pytest.mark.parametrize("product", KEYMOD_PRODUCTS)
-def test_keymod_defaults_to_cdc_ncm(product: str) -> None:
-    # The user-visible promise: `./build.sh <keymod product>` is the NCM image,
-    # because mode 8 is the only zero-install configuration on Windows.
-    assert show_config(product) == ("hid_ncm_bridge", NCM_MODE)
+def test_keymod_defaults_to_its_shipped_mode(product: str) -> None:
+    # The user-visible promise: `./build.sh <keymod product>` is the image that
+    # product ships with — ACM+NCM (mode 9) where there is a COM port to keep,
+    # CDC-NCM (mode 8) on keymod-mini.
+    assert show_config(product) == DEFAULT_MODES[product]
+
+
+@needs_make
+@pytest.mark.parametrize("product", ["keymod-plus", "keymod-plus-beta"])
+def test_keymod_plus_can_pick_either_ncm_layout(product: str) -> None:
+    # Both NCM layouts stay reachable from the same table: plain CDC-NCM for a
+    # NIC-only image, acm-ncm for the shipping composite.
+    assert show_config(product, USB_TRANSPORT="ncm") == ("hid_ncm_bridge", NCM_MODE)
+    assert show_config(product, USB_TRANSPORT="acm-ncm") == (
+        "hid_acm_ncm_bridge",
+        ACM_NCM_MODE,
+    )
+
+
+@needs_make
+def test_keymod_mini_refuses_acm_ncm() -> None:
+    # keymod-mini compiles no CDC-ACM interface, so mode 9 would describe a COM
+    # port that does not exist; the table has to reject it rather than fall back.
+    proc = subprocess.run(
+        ["make", "--no-print-directory", "PRODUCT=keymod-mini",
+         "USB_TRANSPORT=acm-ncm", "show-config"],
+        cwd=BUILD_DIR, capture_output=True, text=True, timeout=120,
+    )
+    assert proc.returncode != 0
+    assert "does not apply to keymod-mini" in (proc.stdout + proc.stderr)
 
 
 @needs_make
@@ -92,7 +128,7 @@ def test_unknown_transport_is_a_hard_error() -> None:
         cwd=BUILD_DIR, capture_output=True, text=True, timeout=120,
     )
     assert proc.returncode != 0
-    assert "ncm or ecm" in (proc.stdout + proc.stderr)
+    assert "ncm, ecm or acm-ncm" in (proc.stdout + proc.stderr)
 
 
 def run_build_sh(*args: str) -> subprocess.CompletedProcess[str]:
@@ -111,10 +147,18 @@ def test_build_script_rejects_the_switch_for_shipping_products() -> None:
     assert "USB_WORK_MODE=hid_ncm_bridge" in proc.stdout
 
 
+def test_build_script_rejects_acm_ncm_on_keymod_mini() -> None:
+    # The same refusal at the script entry point, before any compiler runs.
+    proc = run_build_sh("--acm-ncm", "keymod-mini")
+    assert proc.returncode == 1
+    assert "--acm-ncm does not apply to keymod-mini" in proc.stdout
+
+
 def test_help_states_the_default_transport() -> None:
     proc = run_build_sh("--help")
     assert proc.returncode == 0
     assert "--ecm" in proc.stdout
     assert "--ncm" in proc.stdout
+    assert "--acm-ncm" in proc.stdout
     assert "CDC-NCM" in proc.stdout
     assert "CDC-ECM" in proc.stdout
