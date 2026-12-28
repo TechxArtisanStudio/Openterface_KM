@@ -9,7 +9,7 @@ A firmware project running on a CH32V20x microcontroller that enables the Opente
 ### Key Features
 
 - **Keyboard Emulation**: Emulates a USB HID keyboard with full support for standard key presses and special function keys
-- **Mouse Emulation**: Supports both absolute and relative mouse positioning modes for versatile cursor control
+- **Mouse Emulation**: Supports both absolute and relative mouse positioning modes for versatile cursor control, including 5-button mice (Button 4 Back / Button 5 Forward) and horizontal scrolling (AC Pan) via the backward-compatible CH9329 mouse extension
 - **CH9329 Protocol Support**: Implements the CH9329 communication protocol for reliable command reception and device communication
 - **Dual Connectivity**:
   - **USB Connection**: Direct USB composite device with keyboard and mouse HID interfaces
@@ -40,6 +40,9 @@ Most useful entry points:
   portal, file manager and SMB access from the target PC.
 - [`docs/ch9329-communication-protocol.md`](docs/ch9329-communication-protocol.md) -
   CH9329-compatible command protocol.
+- [`docs/ch9329-mouse-extension.md`](docs/ch9329-mouse-extension.md) -
+  mouse Button 4/5 and horizontal pan (AC Pan) extension, capability bit and
+  compatibility matrix for host apps.
 
 ## Source Folder Structure
 
@@ -101,6 +104,7 @@ The firmware supports multiple input modes for mouse emulation:
 
 - **Absolute Mouse Mode**: Reports absolute cursor position within a coordinate space (0-32767 for X and Y axes). Ideal for drawing and precision tasks.
 - **Relative Mouse Mode**: Reports relative cursor movements (delta X and Y). Standard for typical mouse usage.
+- **Extended Mouse Input**: Both modes carry Button 4 (Back), Button 5 (Forward) and horizontal pan (AC Pan) when the host app enables the extension (see `GET_INFO` capability bit and [docs/ch9329-mouse-extension.md](docs/ch9329-mouse-extension.md)); the stylus build (`ENABLE_STYLUS=1`) keeps the EP3 pen report unchanged.
 - **Keyboard Mode**: Full USB keyboard emulation with support for modifier keys and special functions.
 
 ## Communication Protocol

@@ -19,7 +19,7 @@ Start with the document that matches your job, not with the folder listing.
 | work on the NCM side channel (DHCP, DNS, portal) | [ncm-bridge.md](ncm-bridge.md) |
 | reach files from the target PC | [portal-and-file-access.md](portal-and-file-access.md) |
 | check whether the dongle works on another OS, or whether a value is OS-bound | [cross-os-portability.md](cross-os-portability.md) |
-| touch the CH9329 / HID path | [ch9329-communication-protocol.md](ch9329-communication-protocol.md) |
+| touch the CH9329 / HID path | [ch9329-communication-protocol.md](ch9329-communication-protocol.md), [ch9329-mouse-extension.md](ch9329-mouse-extension.md) |
 | work on BLE (tunnel, pairing, OTA) | [ble-eth-protocol.md](ble-eth-protocol.md), [ble-pairing-design.md](ble-pairing-design.md) |
 | understand or debug the TCP receive window (throughput, `0x16 push_fail`, `0x19`) | [ble-eth-receive-window.md](ble-eth-receive-window.md), then [ble-tx-timing-stats.md](ble-tx-timing-stats.md) |
 | know whether a fix is already in the tree | §4, *Fix records* |
@@ -77,6 +77,8 @@ for the WCH MounRiver Studio flow.
 | [cross-os-portability.md](cross-os-portability.md) | Reference | driver matching keys per OS, what was OS-biased and fixed, what is still hardcoded, verified host/target matrix |
 | [usb-endpoint-map-mode7.md](usb-endpoint-map-mode7.md) | Reference | Mode 7 endpoint map: HID + host ACM + host ECM + target ECM |
 | [usb-endpoint-map-mode8.md](usb-endpoint-map-mode8.md) | Reference | Mode 8 endpoint map: HID + CDC-NCM on both ports (endpoints, descriptors, buffers) |
+| [usb-endpoint-map-mode9.md](usb-endpoint-map-mode9.md) | Reference | Mode 9 endpoint map: HID + host CDC-ACM + CDC-NCM bridge |
+| [acm-ncm-combo-plan.md](acm-ncm-combo-plan.md) | Plan | Mode 9 ACM+NCM combination plan (M1 implemented; kvmgo/keymod-plus default) |
 | [usb-firmware-industrial-grade-optimization.md](usb-firmware-industrial-grade-optimization.md) | Plan | robustness backlog for the USB stack |
 | [internal-memory-usage.md](internal-memory-usage.md) | Reference | RAM/flash budget per build configuration |
 
@@ -101,7 +103,8 @@ for the WCH MounRiver Studio flow.
 
 | Document | Status | Covers |
 |---|---|---|
-| [ch9329-communication-protocol.md](ch9329-communication-protocol.md) | Reference | frame format, command map, status codes, project extensions |
+| [ch9329-communication-protocol.md](ch9329-communication-protocol.md) | Reference | frame format, command map, status codes, project extensions, `0x81` status push |
+| [ch9329-mouse-extension.md](ch9329-mouse-extension.md) | Reference | Button 4/5 and horizontal pan (AC Pan) inside `0x04`/`0x05` frames: capability bit, HID descriptors, compatibility matrix |
 | [CH9329_EP3_FIX_SUMMARY.md](CH9329_EP3_FIX_SUMMARY.md) | Record | EP3 enable fix |
 | [bugfix-ch9329-command-response-failure.md](bugfix-ch9329-command-response-failure.md) | Record | missing command responses |
 | [SET_COMMAND_TIMING_FIX.md](SET_COMMAND_TIMING_FIX.md) | Record | `SET` command timing |

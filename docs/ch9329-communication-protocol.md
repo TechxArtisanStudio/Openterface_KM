@@ -74,7 +74,7 @@ The response payload is usually a 1-byte status for write-like commands, or a st
 
 | Cmd | Name | Payload | Response | Notes |
 | --- | --- | --- | --- | --- |
-| `0x01` | Get info | none | 8-byte status block | CH9329 compatibility readback |
+| `0x01` | Get info | none | 8-byte status block | CH9329 compatibility readback; also pushed unsolicited as `0x81` on target presence change |
 | `0x02` | Keyboard report | 8 bytes | 1-byte status | Standard keyboard input |
 | `0x03` | Media / ACPI report | 2 or 4 bytes | 1-byte status | Media keys and ACPI power keys |
 | `0x04` | Absolute mouse | at least 7 bytes | 1-byte status | Absolute HID mouse or stylus mapping |
@@ -103,12 +103,31 @@ Returns a fixed 8-byte payload:
 | 1 | Target USB enumeration state: `0x01` connected, `0x00` not connected |
 | 2 | Keyboard LED bits (`CapsLock`, `NumLock`, `ScrollLock`) |
 | 3 | Firmware version number (e.g., `0x06` = version 6) |
-| 4 | Capability bitmap: bit0 (`0x01`) = mouse extension supported (Button 4/5 via payload buttons bit3/4, AC Pan via payload `data[0]`); `0x00` on legacy firmware / stock CH9329 |
+| 4 | Capability bitmap: bit0 (`CH9329_CAP_MOUSE_EXT`, `0x01`) = mouse extension supported (Button 4/5 via payload buttons bit3/4, AC Pan via payload `data[0]`); same value in the pushed `0x81` frame below; `0x00` on legacy firmware / stock CH9329 |
 | 5..7 | Reserved / placeholder bytes |
 
 This is used as a compact device-status query, not just a static version read.
 
 **USB Connection Detection:** Byte 1 reports target presence: `0x01` once the target has configured the device (`SET_CONFIGURATION`) and the bus is alive, `0x00` on bus reset, or when the bus has stayed suspended for more than about 300 ms (target unplugged, powered off, or asleep). The 300 ms debounce suppresses the transient seen while the target is re-enumerating, so a replug produces a single `0` → `1` transition instead of a flicker. The previous transfer-activity timeout (false disconnects on an idle HID target) is compiled out by default (`USBFS_TARGET_SOF_LIVENESS = 0`).
+
+**Unsolicited connection-status push (`0x81`):** Whenever the debounced target
+presence changes, the main loop emits a positive `0x01` response frame without
+waiting for a request:
+
+```text
+57 AB 00 81 08 <byte0> <byte1> <byte2> <byte3> <byte4> <byte5> <byte6> <byte7> CS
+```
+
+The 8-byte status block uses the same layout as the `GET_INFO` reply above,
+including the `data[4]` capability bitmap. Pushes happen on both transitions
+(`0x00 -> 0x01` and `0x01 -> 0x00`) after the debounce settles; see
+`USBFS_PushConnectionStatusUpdate()` in `APP/ch32v20x_usbfs_device.c`. Host
+software must accept `0x81` frames interleaved with replies to its own
+requests.
+
+The protocol-level behaviour of the mouse extension (Button 4/5 + AC Pan) is
+specified separately in
+[ch9329-mouse-extension.md](ch9329-mouse-extension.md).
 
 ### `0x02` Keyboard Report
 
@@ -168,6 +187,9 @@ Behavior:
   - default absolute mouse report: 7 bytes `[buttons | X_L | X_H | Y_L | Y_H | wheel | hpan]`
   - stylus build with `EP3_USE_STYLUS`: 5 bytes (the pen collection cannot carry buttons 4/5, wheel or pan)
 
+See [ch9329-mouse-extension.md](ch9329-mouse-extension.md) for the capability
+bit, HID report descriptors and compatibility matrix.
+
 ### `0x05` Relative Mouse
 
 Expected payload is at least 5 bytes:
@@ -181,6 +203,9 @@ Behavior:
 - `data[0]` is the horizontal pan (AC Pan) as a signed int8: `0x00` = no pan (legacy senders always send `0x00`). Positive pans right.
 - `buttons`: bit0 = Left, bit1 = Right, bit2 = Middle, bit3 = Button 4 (Back), bit4 = Button 5 (Forward); bits 5-7 ignored.
 - The firmware forwards a 5-byte relative HID mouse report `[buttons | dx | dy | wheel | hpan]`. Frames from legacy senders (`data[0] = 0x00`, button bits 3/4 clear) behave exactly as before.
+
+See [ch9329-mouse-extension.md](ch9329-mouse-extension.md) for the capability
+bit, HID report descriptors and compatibility matrix.
 
 ### `0x08` Get Parameter Configuration
 
@@ -492,6 +517,8 @@ The `0x30` command uses numeric mode values defined by the firmware build:
 | `5` | `USB_WORK_MODE_HID_UAC_ECM` | HID plus UAC audio plus CDC ECM |
 | `6` | `USB_WORK_MODE_HID_ACM_ECM` | Host CDC-ACM + Host CDC-ECM combined (keymod-plus) |
 | `7` | `USB_WORK_MODE_HID_ACM_ECM_BRIDGE` | Host CDC-ACM + Host CDC-ECM + Target CDC-ECM |
+| `8` | `USB_WORK_MODE_HID_NCM_BRIDGE` | HID plus host CDC-NCM and target CDC-NCM bridge (no host CDC-ACM COM port) |
+| `9` | `USB_WORK_MODE_HID_ACM_NCM_BRIDGE` | HID plus host CDC-ACM + host CDC-NCM, bridged to target CDC-NCM (default for `kvmgo`, `keymod-plus`, `keymod-plus-beta`) |
 
 Practical interpretation of each mode:
 
@@ -535,6 +562,25 @@ This is the Ethernet bridge profile and also the runtime-capable build profile.
 - In the current firmware design, the Mode `4` binary is the one that can also boot into stored Mode `1`, `2`, `3`, or `4` at startup.
 
 Use this when the firmware should expose ECM networking and when you want runtime-switchable USB profiles.
+
+#### Mode `8` - HID + Host CDC-NCM + Target CDC-NCM Bridge
+
+This is the native Windows NCM profile without a host COM port.
+
+- Target-facing USB exposes HID plus CDC-NCM.
+- Host-facing USB exposes CDC-NCM only (no CDC-ACM interface).
+- The bridge path is Ethernet over NCM.
+- Endpoint map: [usb-endpoint-map-mode8.md](usb-endpoint-map-mode8.md).
+
+#### Mode `9` - HID + Host CDC-ACM + Host CDC-NCM + Target CDC-NCM Bridge
+
+This is the combined ACM+NCM profile.
+
+- Target-facing USB exposes HID plus CDC-NCM (same as mode 8).
+- Host-facing USB exposes a CDC-NCM NIC and a CDC-ACM COM port at the same time.
+- The bridge path is Ethernet over NCM; the host ACM port is available alongside it.
+- Default build mode for `kvmgo`, `keymod-plus` and `keymod-plus-beta`.
+- Endpoint map: [usb-endpoint-map-mode9.md](usb-endpoint-map-mode9.md); plan: [acm-ncm-combo-plan.md](acm-ncm-combo-plan.md).
 
 Accepted subcommands:
 
@@ -850,6 +896,7 @@ This means the protocol is not a raw HID tunnel. It is a small command protocol 
 - The current keyboard path assumes explicit key-release reports from the sender.
 - BLE-related commands (`0x22`, `0x23`) require `ENABLE_BLE` compile-time option. If BLE is disabled, these commands return `0xE3` (unsupported command).
 - After changing BLE device name with `0x23`, the device automatically reboots to fully apply the change. The response is sent before reboot, so the host will receive confirmation before the device disconnects.
+- The mouse extension (Button 4/5 + AC Pan) requires the host to check the `GET_INFO`/`0x81` capability bit. It is available on the relative mouse path on all builds; in stylus builds (`ENABLE_STYLUS=1`) the absolute EP3 pen collection cannot carry it. See [ch9329-mouse-extension.md](ch9329-mouse-extension.md).
 
 ## Code Anchors
 
@@ -859,6 +906,9 @@ The authoritative implementation is in these files:
 - `APP/usbd_compostie_km.c`
 - `APP/keyboard_handler.c`
 - `APP/mouse_handler.c`
+- `APP/include/mouse_handler.h`
+- `APP/usbd_desc.c`
+- `APP/ch32v20x_usbfs_device.c` (`USBFS_PushConnectionStatusUpdate`)
 - `APP/include/ecm_ip_config.h`
 - `APP/ecm_ip_config.c`
 - `APP/ecm_bridge.c`
