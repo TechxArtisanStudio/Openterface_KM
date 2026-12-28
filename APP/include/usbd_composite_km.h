@@ -44,8 +44,8 @@
 #define CMD_GET_INFO               0x01  // Get device info: board version, USB state, keyboard LEDs, FW version
 #define CMD_SEND_KB_GENERAL_DATA   0x02  // Send standard HID keyboard report (modifier + 6 keycodes)
 #define CMD_SEND_KB_MEDIA_DATA     0x03  // Send media/consumer keys (play, volume) or ACPI power keys
-#define CMD_SEND_MS_ABS_DATA       0x04  // Send absolute mouse/stylus report (X, Y, buttons, wheel)
-#define CMD_SEND_MS_REL_DATA       0x05  // Send relative mouse report (delta X, delta Y, buttons, wheel)
+#define CMD_SEND_MS_ABS_DATA       0x04  // Send absolute mouse/stylus report: data[0]=hpan, buttons, X, Y, wheel
+#define CMD_SEND_MS_REL_DATA       0x05  // Send relative mouse report: data[0]=hpan, buttons, dx, dy, wheel
 #define CMD_GET_PARA_CFG           0x08  // Read CH9329 parameter configuration (fixed 44-byte reply)
 #define CMD_SD_SWITCH              0x17  // Switch/query SD card routing path (Openterface extension)
 #define CMD_DS18B20_GET_TEMP       0x18  // Read temperature from DS18B20 onewire sensor (Openterface extension)
@@ -59,6 +59,9 @@
 #define CMD_GET_ECM_IP_CONFIG      0x27  // Get ECM network config (from RAM cache, no Flash access)
 #define CMD_ISP_DEBUG              0x33  // ISP bootloader entry investigation (Phase 1 diagnostics)
                                          // Payload: 0x00=run diagnostics, 0x01=enter bootloader (DANGEROUS)
+/* CMD_GET_INFO reply data[4] capability bitmap (0x00 on legacy firmware / stock CH9329) */
+#define CH9329_CAP_MOUSE_EXT       0x01  // Mouse extension: payload buttons bit3=Button4(Back), bit4=Button5(Forward),
+                                         // and payload data[0]=AC Pan (horizontal wheel) in 0x04/0x05 frames
 // ACK Status Codes
 #define STATUS_SUCCESS             0x00  // Operation completed successfully
 #define STATUS_ERR_TIMEOUT         0xE1  // Operation timed out (no response within expected window)

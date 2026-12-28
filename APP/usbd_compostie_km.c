@@ -166,7 +166,7 @@ void CH9329_Cmd_GetInfo_Reply(uint8_t addr)
     }
     data[2] = Keyboard_GetLEDStatus() & 0x07; // bit2-bit0: LED status
     data[3] = FIRMWARE_VERSION; // Firmware version
-    data[4] = 0x00; // Reserved
+    data[4] = CH9329_CAP_MOUSE_EXT; // Capability bitmap: bit0 = mouse Button4/5 + AC Pan extension
     data[5] = 0x00; // Reserved
     data[6] = 0x00; // Reserved
     data[7] = 0x00; // Reserved

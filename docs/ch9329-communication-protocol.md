@@ -103,7 +103,8 @@ Returns a fixed 8-byte payload:
 | 1 | Target USB enumeration state: `0x01` connected, `0x00` not connected |
 | 2 | Keyboard LED bits (`CapsLock`, `NumLock`, `ScrollLock`) |
 | 3 | Firmware version number (e.g., `0x06` = version 6) |
-| 4..7 | Reserved / placeholder bytes |
+| 4 | Capability bitmap: bit0 (`0x01`) = mouse extension supported (Button 4/5 via payload buttons bit3/4, AC Pan via payload `data[0]`); `0x00` on legacy firmware / stock CH9329 |
+| 5..7 | Reserved / placeholder bytes |
 
 This is used as a compact device-status query, not just a static version read.
 
@@ -155,26 +156,31 @@ Duplicate media frames are suppressed if they match the last report.
 Expected payload is at least 7 bytes:
 
 ```text
-[reserved][buttons][x_lo][x_hi][y_lo][y_hi][wheel]
+[data[0]=hpan][buttons][x_lo][x_hi][y_lo][y_hi][wheel]
 ```
 
 Behavior:
 
-- Coordinates are read as little-endian 16-bit values.
-- Coordinates are remapped into the HID absolute range used by the firmware.
+- `data[0]` is the horizontal pan (AC Pan) as a signed int8: `0x00` = no pan (legacy senders always send `0x00`). Positive pans right. Stock CH9329 keeps this byte reserved at `0x00`.
+- `buttons`: bit0 = Left, bit1 = Right, bit2 = Middle, bit3 = Button 4 (Back), bit4 = Button 5 (Forward); bits 5-7 ignored.
+- Coordinates are read as little-endian 16-bit values and remapped into the HID absolute range used by the firmware.
 - Output format depends on the build:
-  - default absolute mouse report: 6 bytes
-  - stylus build with `EP3_USE_STYLUS`: 5 bytes
+  - default absolute mouse report: 7 bytes `[buttons | X_L | X_H | Y_L | Y_H | wheel | hpan]`
+  - stylus build with `EP3_USE_STYLUS`: 5 bytes (the pen collection cannot carry buttons 4/5, wheel or pan)
 
 ### `0x05` Relative Mouse
 
 Expected payload is at least 5 bytes:
 
 ```text
-[reserved][buttons][dx][dy][wheel]
+[data[0]=hpan][buttons][dx][dy][wheel]
 ```
 
-The firmware forwards this as a standard 4-byte relative HID mouse report.
+Behavior:
+
+- `data[0]` is the horizontal pan (AC Pan) as a signed int8: `0x00` = no pan (legacy senders always send `0x00`). Positive pans right.
+- `buttons`: bit0 = Left, bit1 = Right, bit2 = Middle, bit3 = Button 4 (Back), bit4 = Button 5 (Forward); bits 5-7 ignored.
+- The firmware forwards a 5-byte relative HID mouse report `[buttons | dx | dy | wheel | hpan]`. Frames from legacy senders (`data[0] = 0x00`, button bits 3/4 clear) behave exactly as before.
 
 ### `0x08` Get Parameter Configuration
 

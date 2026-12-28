@@ -125,7 +125,7 @@ const uint8_t MyCfgDescr[ ] =
     0x00,                                                   // bCountryCode
     0x01,                                                   // bNumDescriptors
     0x22,                                                   // bDescriptorType
-    0x34, 0x00,                                             // wDescriptorLength
+    DEF_USBD_REPORT_DESC_LEN_REL_MS, 0x00,                 // wDescriptorLength (rel mouse: 5 buttons + AC Pan)
 
     /* Endpoint Descriptor (Mouse) */
     0x07,                                                   // bLength
@@ -878,7 +878,7 @@ static const uint8_t USBFS_RuntimeHidConfigBase[USBFS_RUNTIME_HID_CONFIG_DESC_SI
     0x07, 0x05, 0x81, 0x03, 0x08, 0x00, 0x0A,
 
     0x09, 0x04, 0x01, 0x00, 0x01, 0x03, 0x01, 0x00, 0x00,
-    0x09, 0x21, 0x10, 0x01, 0x00, 0x01, 0x22, 0x34, 0x00,
+    0x09, 0x21, 0x10, 0x01, 0x00, 0x01, 0x22, DEF_USBD_REPORT_DESC_LEN_REL_MS, 0x00,
     0x07, 0x05, 0x82, 0x03, 0x08, 0x00, 0x01,
 
     0x09, 0x04, 0x02, 0x00, 0x01, 0x03, 0x00, 0x00, 0x00,
@@ -1234,7 +1234,11 @@ const uint8_t KeyRepDesc[ ] =
     0xC0                                                    // End Collection
 };
 
-/* Mouse Report Descriptor */
+/* Mouse Report Descriptor
+ * Report (5 bytes): [buttons | dx | dy | wheel | hpan]
+ *   buttons: bit0=L, bit1=R, bit2=M, bit3=Button4 (Back), bit4=Button5 (Forward)
+ *   hpan:    AC Pan (Consumer 0x0238), horizontal wheel, int8
+ */
 const uint8_t MouseRepDesc[ ] =
 {
     0x05, 0x01,                                             // Usage Page (Generic Desktop)
@@ -1244,13 +1248,13 @@ const uint8_t MouseRepDesc[ ] =
     0xA1, 0x00,                                             // Collection (Physical)
     0x05, 0x09,                                             // Usage Page (Button)
     0x19, 0x01,                                             // Usage Minimum (Button 1)
-    0x29, 0x03,                                             // Usage Maximum (Button 3)
+    0x29, 0x05,                                             // Usage Maximum (Button 5)
     0x15, 0x00,                                             // Logical Minimum (0)
     0x25, 0x01,                                             // Logical Maximum (1)
     0x75, 0x01,                                             // Report Size (1)
-    0x95, 0x03,                                             // Report Count (3)
+    0x95, 0x05,                                             // Report Count (5)
     0x81, 0x02,                                             // Input (Data,Variable,Absolute)
-    0x75, 0x05,                                             // Report Size (5)
+    0x75, 0x03,                                             // Report Size (3) — padding
     0x95, 0x01,                                             // Report Count (1)
     0x81, 0x01,                                             // Input (Constant,Array,Absolute)
     0x05, 0x01,                                             // Usage Page (Generic Desktop)
@@ -1262,18 +1266,27 @@ const uint8_t MouseRepDesc[ ] =
     0x75, 0x08,                                             // Report Size (8)
     0x95, 0x03,                                             // Report Count (3)
     0x81, 0x06,                                             // Input (Data,Variable,Relative)
+    0x05, 0x0C,                                             // Usage Page (Consumer)
+    0x0A, 0x38, 0x02,                                       // Usage (AC Pan)
+    0x75, 0x08,                                             // Report Size (8)
+    0x95, 0x01,                                             // Report Count (1)
+    0x81, 0x06,                                             // Input (Data,Variable,Relative)
     0xC0,                                                   // End Collection
     0xC0                                                    // End Collection
 };
+typedef char MouseRepDesc_SizeCheck[(sizeof(MouseRepDesc) == DEF_USBD_REPORT_DESC_LEN_REL_MS) ? 1 : -1];
 
 /* EP3 Report Descriptor — selected at compile time by EP3_USE_STYLUS
  *
  * EP3_USE_STYLUS not defined  →  AbsMouseRepDesc = Generic Desktop Mouse + Absolute
- *                                  6-byte report: [buttons | X_L|X_H | Y_L|Y_H | wheel]
+ *                                  7-byte report: [buttons | X_L|X_H | Y_L|Y_H | wheel | hpan]
+ *                                  buttons: bit0=L, bit1=R, bit2=M, bit3=Button4 (Back),
+ *                                           bit4=Button5 (Forward); hpan = AC Pan int8
  *                                  Works on: Windows, iOS
  *
  * EP3_USE_STYLUS defined      →  AbsMouseRepDesc = Digitizer Pen / Stylus
  *                                  5-byte report: [InRange+Tip | X_L|X_H | Y_L|Y_H]
+ *                                  (no buttons 4/5, no wheel/pan)
  *                                  Works on: Windows, iOS, Android
  *
  * To switch: edit Version_selection.h — comment/uncomment #define EP3_USE_STYLUS
@@ -1311,7 +1324,7 @@ const uint8_t AbsMouseRepDesc[ ] =
     /* Total: 54 bytes = 0x36 */
 };
 #else
-/* --- Generic Desktop Mouse + Absolute (63 bytes = 0x3F) --- */
+/* --- Generic Desktop Mouse + Absolute (74 bytes = 0x4A) --- */
 const uint8_t AbsMouseRepDesc[ ] =
 {
     0x05, 0x01,                                             // Usage Page (Generic Desktop)
@@ -1321,14 +1334,14 @@ const uint8_t AbsMouseRepDesc[ ] =
     0xA1, 0x00,                                             // Collection (Physical)
     0x05, 0x09,                                             // Usage Page (Button)
     0x19, 0x01,                                             // Usage Minimum (Button 1)
-    0x29, 0x03,                                             // Usage Maximum (Button 3)
+    0x29, 0x05,                                             // Usage Maximum (Button 5)
     0x15, 0x00,                                             // Logical Minimum (0)
     0x25, 0x01,                                             // Logical Maximum (1)
-    0x95, 0x03,                                             // Report Count (3)
+    0x95, 0x05,                                             // Report Count (5)
     0x75, 0x01,                                             // Report Size (1)
     0x81, 0x02,                                             // Input (Data,Variable,Absolute)
     0x95, 0x01,                                             // Report Count (1)
-    0x75, 0x05,                                             // Report Size (5)
+    0x75, 0x03,                                             // Report Size (3) — padding
     0x81, 0x01,                                             // Input (Constant,Array,Absolute)
     0x05, 0x01,                                             // Usage Page (Generic Desktop)
     0x09, 0x30,                                             // Usage (X)
@@ -1344,10 +1357,16 @@ const uint8_t AbsMouseRepDesc[ ] =
     0x75, 0x08,                                             // Report Size (8)
     0x95, 0x01,                                             // Report Count (1)
     0x81, 0x06,                                             // Input (Data,Variable,Relative)
+    0x05, 0x0C,                                             // Usage Page (Consumer)
+    0x0A, 0x38, 0x02,                                       // Usage (AC Pan)
+    0x75, 0x08,                                             // Report Size (8)
+    0x95, 0x01,                                             // Report Count (1)
+    0x81, 0x06,                                             // Input (Data,Variable,Relative)
     0xC0,                                                   // End Collection
     0xC0                                                    // End Collection
 };
 #endif /* EP3_USE_STYLUS */
+typedef char AbsMouseRepDesc_SizeCheck[(sizeof(AbsMouseRepDesc) == DEF_USBD_REPORT_DESC_LEN_ABS_MS) ? 1 : -1];
 
 /* Media Key (Consumer Control + ACPI) Report Descriptor
  * Matches CH9329 CMD=0x03 protocol exactly:

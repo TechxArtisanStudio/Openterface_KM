@@ -17,20 +17,24 @@ typedef struct {
     uint8_t data[8];
 } KB_Report_t;
 
-/* Mouse relative movement report */
+/* Mouse relative movement report
+ * [buttons, dx, dy, wheel, hpan]
+ * buttons: bit0=L, bit1=R, bit2=M, bit3=Button4 (Back), bit4=Button5 (Forward)
+ * hpan:    AC Pan (horizontal wheel), int8, 0 = none
+ */
 typedef struct {
-    uint8_t data[4];
+    uint8_t data[5];
 } MS_Rel_Report_t;
 
 /* Mouse absolute movement report
  * Size is determined at compile time by EP3_USE_STYLUS:
- *   EP3_USE_STYLUS not defined  →  6 bytes  (abs mouse)
- *   EP3_USE_STYLUS defined      →  5 bytes  (stylus)
+ *   EP3_USE_STYLUS not defined  →  7 bytes  (abs mouse: buttons, X, Y, wheel, hpan)
+ *   EP3_USE_STYLUS defined      →  5 bytes  (stylus: InRange+Tip, X, Y)
  */
 #ifdef EP3_USE_STYLUS
   #define MS_ABS_DATA_LEN  5
 #else
-  #define MS_ABS_DATA_LEN  6
+  #define MS_ABS_DATA_LEN  7
 #endif
 
 typedef struct {

@@ -68,14 +68,14 @@
 #define DEF_USBD_DEVICE_DESC_LEN      ( (uint16_t)MyDevDescr[ 0 ] )
 #define DEF_USBD_CONFIG_DESC_LEN   ( (uint16_t)MyCfgDescr[ 2 ] + ( (uint16_t)MyCfgDescr[ 3 ] << 8 ) )
 #define DEF_USBD_REPORT_DESC_LEN_KB       0x3E
-#define DEF_USBD_REPORT_DESC_LEN_REL_MS   0x34
+#define DEF_USBD_REPORT_DESC_LEN_REL_MS   0x3F  /* 63 bytes: Buttons 1-5 + X/Y/Wheel + AC Pan (5-byte report) */
 #define DEF_USBD_REPORT_DESC_LEN_MEDIA    0xAE  /* ACPI + Consumer Control + Apple function row + vendor Feature ReportID=0x30 */
 
 /* EP3 report descriptor length — automatically follows EP3_USE_STYLUS */
 #ifdef EP3_USE_STYLUS
   #define DEF_USBD_REPORT_DESC_LEN_ABS_MS   0x36  /* 54 bytes: Digitizer Pen/Stylus  */
 #else
-  #define DEF_USBD_REPORT_DESC_LEN_ABS_MS   0x3F  /* 63 bytes: Generic Desktop Mouse + Absolute */
+  #define DEF_USBD_REPORT_DESC_LEN_ABS_MS   0x4A  /* 74 bytes: Mouse abs, Buttons 1-5 + X/Y/Wheel + AC Pan (7-byte report) */
 #endif
 
 /* Combined HID report descriptor length (Keyboard + RelMouse + AbsMouse + Media + Vendor)
