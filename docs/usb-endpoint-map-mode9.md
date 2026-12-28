@@ -1,8 +1,8 @@
 # Mode 9 endpoint map — HID + CDC-ACM + CDC-NCM
 
 Status: **Reference** (M1 implemented, hardware validation pending)
-Applies to: `USB_WORK_MODE=hid_acm_ncm_bridge` (mode 9), `PRODUCT=keymod-plus` / `keymod-plus-beta`
-Built with: `./build.sh keymod-plus` (mode 9 is the default for keymod-plus/-beta) → `output/openterface-km-firmware-keymod-plus.bin`; explicit `./build.sh --acm-ncm keymod-plus` writes
+Applies to: `USB_WORK_MODE=hid_acm_ncm_bridge` (mode 9), `PRODUCT=kvmgo` (BOARD_VERSION=1) / `PRODUCT=keymod-plus` / `keymod-plus-beta`
+Built with: `./build.sh kvmgo` or `./build.sh keymod-plus` (mode 9 is the default for kvmgo and keymod-plus/-beta) → `output/openterface-km-firmware-kvmgo.bin` / `output/openterface-km-firmware-keymod-plus.bin`; explicit `./build.sh --acm-ncm keymod-plus` writes
 `output/openterface-km-firmware-keymod-plus-acm-ncm.bin`
 
 This is the endpoint-level map of mode 9: host CDC-NCM NIC **and** host

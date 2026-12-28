@@ -2598,7 +2598,7 @@ void USBFS_PushConnectionStatusUpdate(void)
     data[1] = online;   /* Target online (enumerated and bus alive) */
     data[2] = Keyboard_GetLEDStatus() & 0x07;  /* LED status */
     data[3] = FIRMWARE_VERSION;  /* Firmware version */
-    data[4] = 0x00;  /* Reserved */
+    data[4] = CH9329_CAP_MOUSE_EXT;  /* Capability bitmap (same as GET_INFO reply) */
     data[5] = 0x00;  /* Reserved */
     data[6] = 0x00;  /* Reserved */
     data[7] = 0x00;  /* Reserved */

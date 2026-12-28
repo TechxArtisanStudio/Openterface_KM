@@ -26,7 +26,9 @@ BOARD_VERSION="${BOARD_VERSION:-1}"
 ENABLE_BLE="${ENABLE_BLE:-1}"
 ENABLE_UAC="${ENABLE_UAC:-0}"
 ENABLE_OSCILLATOR="${ENABLE_OSCILLATOR:-0}"
-USB_WORK_MODE="${USB_WORK_MODE:-hid_acm_ecm}"
+# Empty by default: resolved after argument parsing by BOARD_VERSION
+# (1 = KVM-GO mode 9 hid_acm_ncm_bridge, 2 = Mini-KVM mode 1 hid_acm).
+USB_WORK_MODE="${USB_WORK_MODE:-}"
 # BLE_NAME is resolved after argument parsing (see finalize_ble_name)
 # so that --board-version is honoured.
 BLE_NAME="${BLE_NAME:-}"
@@ -55,7 +57,8 @@ Options:
   --enable-ble <0|1>           Default: 1
   --enable-uac <0|1>           Default: 0
   --enable-oscillator <0|1>    Default: 0 (0=internal RC, 1=external 32K crystal)
-  --usb-work-mode <mode>       Default: hid_acm_ecm (1=hid_acm 4=hid_ecm_bridge 6=hid_acm_ecm ...)
+  --usb-work-mode <mode>       Default: auto by board-version (1 = hid_acm_ncm_bridge mode 9,
+                               2 = hid_acm mode 1; explicit: 1=hid_acm 4=hid_ecm_bridge 8=hid_ncm_bridge 9=hid_acm_ncm_bridge ...)
   --no-build                   Skip zip/upload/remote build/download
   --no-flash                   Skip flash/power-cycle steps
   --no-verify                  Skip post-flash ioreg verification
@@ -198,13 +201,20 @@ parse_args() {
 
     REMOTE_SSH="${REMOTE_USER}@${REMOTE_HOST}"
 
-    # Resolve BLE_NAME after parsing so --board-version takes effect.
+    # Resolve BLE_NAME and USB_WORK_MODE after parsing so --board-version takes effect.
     if [[ -z "$BLE_NAME" ]]; then
       case "$BOARD_VERSION" in
         1) BLE_NAME="KVM-GO" ;;
         2) BLE_NAME="Mini-KVM" ;;
         3) BLE_NAME="KeyMod" ;;
         *) BLE_NAME="KeyMod" ;;
+      esac
+    fi
+    if [[ -z "$USB_WORK_MODE" ]]; then
+      case "$BOARD_VERSION" in
+        1) USB_WORK_MODE="hid_acm_ncm_bridge" ;;
+        2) USB_WORK_MODE="hid_acm" ;;
+        *) USB_WORK_MODE="hid_acm_ecm" ;;
       esac
     fi
     log "Build config: BOARD_VERSION=${BOARD_VERSION} BLE_NAME=${BLE_NAME} ENABLE_BLE=${ENABLE_BLE} ENABLE_UAC=${ENABLE_UAC} ENABLE_OSCILLATOR=${ENABLE_OSCILLATOR} USB_WORK_MODE=${USB_WORK_MODE}"

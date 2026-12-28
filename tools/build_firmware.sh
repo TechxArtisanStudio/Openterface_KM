@@ -161,12 +161,19 @@ fi
 
 # Enable BLE, board version and BLE name from env (override at call time).
 # Defaults: BOARD_VERSION=1 (KVMGo), ENABLE_BLE=1, ENABLE_UAC=0,
-#           USB_WORK_MODE=hid_acm_ecm (CDC COM + CDC ECM for all boards).
+#           USB_WORK_MODE auto by board: 1 = KVM-GO mode 9 (hid_acm_ncm_bridge,
+#           HID + CDC-ACM + CDC-NCM, BLE), 2 = Mini-KVM mode 1 (hid_acm).
 # BLE_NAME auto-detected from BOARD_VERSION unless explicitly set.
 BOARD_VERSION="${BOARD_VERSION:-1}"
 ENABLE_BLE="${ENABLE_BLE:-1}"
 ENABLE_UAC="${ENABLE_UAC:-0}"
-USB_WORK_MODE="${USB_WORK_MODE:-hid_acm_ecm}"
+if [[ -z "${USB_WORK_MODE:-}" ]]; then
+  case "$BOARD_VERSION" in
+    1) USB_WORK_MODE="hid_acm_ncm_bridge" ;;
+    2) USB_WORK_MODE="hid_acm" ;;
+    *) USB_WORK_MODE="hid_acm_ecm" ;;
+  esac
+fi
 
 if [[ -z "${BLE_NAME:-}" ]]; then
   case "$BOARD_VERSION" in

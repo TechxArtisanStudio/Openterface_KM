@@ -90,8 +90,8 @@ Official WCH command-line ISP tool. Download from [WCH official site](http://www
 
 | Target | Description | BOARD_VERSION | BLE | USB transport |
 |--------|-------------|---------------|-----|---------------|
-| `kvmgo` | KVMGo | 1 | Enabled | CDC-ECM (fixed) |
-| `minikvm` | Mini-KVM v1.2 | 2 | Disabled | CDC-ECM (fixed) |
+| `kvmgo` | KVMGo | 1 | Enabled | CDC-ACM + CDC-NCM (HID + ACM + NCM, mode 9; fixed) |
+| `minikvm` | Mini-KVM v1.2 | 2 | Disabled | CDC-ACM (HID + ACM only) |
 | `keymod-plus` | KeyMod Plus | 3 | Enabled | CDC-NCM (default), `--ecm` |
 | `keymod-mini` | KeyMod Mini | 3 | Enabled | CDC-NCM (default), `--ecm` |
 | `keymod-plus-beta` | KeyMod Plus Beta | 3 | Enabled | CDC-NCM (default), `--ecm` |
@@ -111,8 +111,10 @@ toward the host. `build.sh` defaults to NCM:
   packet (≈1.22 MB/s bus ceiling). Mode 8 has no CDC-ACM interface, so a KeyMod Plus or Plus Beta
   image built for NCM has **no host COM port**.
 - **ECM** keeps that COM port and 32 B packets (≈0.61 MB/s ceiling), but Windows needs a driver.
-- `kvmgo` and `minikvm` have a single shipping composition and reject `--ecm/--ncm`; build the KVMGo
-  bench mode-8 image explicitly with `--make-arg USB_WORK_MODE=hid_ncm_bridge kvmgo`.
+- `kvmgo` (mode 9, HID + CDC-ACM + CDC-NCM) and `minikvm` (mode 1, HID + CDC-ACM) have a
+  single shipping composition each and reject `--ecm/--ncm`; build the KVMGo bench mode-8
+  image explicitly with `--make-arg USB_WORK_MODE=hid_ncm_bridge kvmgo`, or the serial-only
+  mode-1 image with `--make-arg USB_WORK_MODE=hid_acm kvmgo`.
 
 The default transport keeps the bare `<product>.bin` name so the flash scripts
 (`tools/flash.sh <product>`) keep resolving; the ECM image gets a `-ecm` suffix, so both can sit in

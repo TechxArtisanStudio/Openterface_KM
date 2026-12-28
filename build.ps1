@@ -45,7 +45,7 @@ function Show-Help {
     Write-Host "Usage: .\build.ps1 [options] <product version>" -ForegroundColor $Colors.White
     Write-Host ""
     Write-Host "Product versions:" -ForegroundColor $Colors.White
-    Write-Host "  kvmgo          Build KVMGo (BOARD_VERSION=1)" -ForegroundColor $Colors.White
+    Write-Host "  kvmgo          Build KVMGo (BOARD_VERSION=1, mode 9 HID+ACM+NCM)" -ForegroundColor $Colors.White
     Write-Host "  minikvm        Build Mini-KVM v1.2 (BOARD_VERSION=2)" -ForegroundColor $Colors.White
     Write-Host "  keymod-plus    Build KeyMod Plus (external 32KHz oscillator)" -ForegroundColor $Colors.White
     Write-Host "  keymod-mini    Build KeyMod Mini (internal RC oscillator)" -ForegroundColor $Colors.White
@@ -295,7 +295,7 @@ switch ($Target) {
     'kvmgo' {
         $ENABLE_BLE = 1
         $USE_LTO = 1
-        Build-One "kvmgo" "1" "" "KVM-GO" "hid_acm_ecm"
+        Build-One "kvmgo" "1" "" "KVM-GO" "hid_acm_ncm_bridge"
     }
     'minikvm' {
         $ENABLE_BLE = 0
@@ -315,7 +315,7 @@ switch ($Target) {
     'all' {
         $ENABLE_BLE = 1
         $USE_LTO = 1
-        Build-One "kvmgo" "1" "" "KVM-GO" "hid_acm_ecm"
+        Build-One "kvmgo" "1" "" "KVM-GO" "hid_acm_ncm_bridge"
 
         $ENABLE_BLE = 0
         Build-One "minikvm" "2" "" "Mini-KVM"

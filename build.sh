@@ -38,8 +38,8 @@ show_help() {
     echo "Usage: ./build.sh [options] <product version>"
     echo ""
     echo "Product versions (flags come from the PRODUCT table in build/makefile):"
-    echo "  kvmgo              KVMGo (BOARD_VERSION=1, HID+ACM+ECM bridge, no BLE)"
-    echo "  minikvm            Mini-KVM v1.2 (BOARD_VERSION=2, CDC COM+ECM, no BLE)"
+    echo "  kvmgo              KVMGo (BOARD_VERSION=1, mode 9: HID + CDC-ACM + CDC-NCM, BLE)"
+    echo "  minikvm            Mini-KVM v1.2 (BOARD_VERSION=2, CDC ACM only, no BLE)"
     echo "  keymod-plus        KeyMod Plus (BOARD_VERSION=3, external 32KHz oscillator, BLE)"
     echo "  keymod-plus-beta   KeyMod Plus beta (BOARD_VERSION=3, internal RC oscillator, BLE)"
     echo "  keymod-mini        KeyMod Mini (BOARD_VERSION=3, internal RC oscillator, BLE, no serial)"
@@ -241,7 +241,7 @@ while [[ $# -gt 0 ]]; do
             ;;
         --make-arg)
             # Pass a make variable straight through, overriding the PRODUCT
-            # table, e.g. --make-arg USB_WORK_MODE=hid_acm_ecm_bridge
+            # table, e.g. --make-arg USB_WORK_MODE=hid_acm
             EXTRA_MAKE_ARGS="${EXTRA_MAKE_ARGS} $2"
             shift 2
             ;;
@@ -270,15 +270,17 @@ if [ -z "${TARGET}" ]; then
 fi
 
 # The transport switch only reaches the KeyMod PRODUCT entries. kvmgo and
-# minikvm have a single ECM composition — honouring --ncm for them would drop
-# the COM port of a released product from a build flag, so refuse instead of
+# minikvm have one fixed composition each (KVMGo mode 9 ACM+NCM, Mini-KVM
+# mode 1 HID + CDC-ACM) — honouring --ncm/--ecm for them would change a
+# released product's composition from a build flag, so refuse instead of
 # pretending it worked.
 if [ -n "${TRANSPORT}" ]; then
     case ${TARGET} in
         kvmgo|minikvm)
             echo -e "${RED}Error: --${TRANSPORT} does not apply to ${TARGET}${NC}"
-            echo "  ${TARGET} has one shipping composition (CDC-ECM). For the bench"
-            echo "  mode-8 image build it explicitly:"
+            echo "  ${TARGET} has one fixed shipping composition (kvmgo: mode 9"
+            echo "  HID + CDC-ACM + CDC-NCM; minikvm: mode 1 HID + CDC-ACM). For"
+            echo "  the bench mode-8 image build it explicitly:"
             echo "    ./build.sh --make-arg USB_WORK_MODE=hid_ncm_bridge ${TARGET}"
             exit 1
             ;;

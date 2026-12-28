@@ -44,7 +44,7 @@ show_help() {
     echo "Usage: ./build-win.sh [options] <product version>"
     echo ""
     echo "Product versions:"
-    echo "  kvmgo          Build KVMGo (BOARD_VERSION=1)"
+    echo "  kvmgo          Build KVMGo (BOARD_VERSION=1, mode 9 HID+ACM+NCM)"
     echo "  minikvm        Build Mini-KVM v1.2 (BOARD_VERSION=2)"
     echo "  keymod-plus    Build KeyMod Plus (external 32KHz oscillator)"
     echo "  keymod-mini    Build KeyMod Mini (internal RC oscillator)"
@@ -148,8 +148,10 @@ build_firmware() {
     # Clean
     make clean > /dev/null 2>&1 || true
 
-    # Build make arguments
-    local make_args="BOARD_VERSION=${board_version} ENABLE_BLE=${ENABLE_BLE} BLE_NAME=${ble_name} USE_LTO=${USE_LTO}"
+    # Build make arguments. PRODUCT puts the mode on the build/makefile product
+    # table (kvmgo = mode 9 HID+ACM+NCM, minikvm = mode 1, ...); the explicit
+    # variables below still win because the table uses ?=.
+    local make_args="PRODUCT=${target} BOARD_VERSION=${board_version} ENABLE_BLE=${ENABLE_BLE} BLE_NAME=${ble_name} USE_LTO=${USE_LTO}"
     if [ -n "${enable_oscillator}" ]; then
         make_args="${make_args} ENABLE_OSCILLATOR=${enable_oscillator}"
     fi

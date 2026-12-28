@@ -49,11 +49,25 @@ env:
   # beside the ACM port). keymod-mini stays on USB_TRANSPORT=ncm (mode 8,
   # NCM only) from the table. Pinning mode 9 here keeps the CI artifact the
   # shipped image even if the build/makefile default ever changes.
-  # The shipping KVMGo image is mode 7 (hid_acm_ecm_bridge), but the BLE-Eth
-  # tunnel is validated on hardware running mode 8 on board version 1. That
-  # combination is compiled only by this extra step — without it, mode 8 board-1
-  # descriptor/endpoint changes reach the bench untested by CI.
+  # The shipping KVMGo image is mode 9 (hid_acm_ncm_bridge: target HID + host
+  # CDC-ACM + host CDC-NCM, BLE enabled). The ACM port carries CH9329 control
+  # and the NCM NIC carries the target-side Ethernet bridge. Mode 7
+  # (hid_acm_ecm_bridge) built a target descriptor that contradicted the USBFS
+  # HID endpoints, so the target never enumerated the keyboard/mouse; the CI
+  # step below asserts the resolved mode so a drift in the PRODUCT table fails
+  # the build instead of shipping.
+  # The BLE-Eth tunnel is validated on hardware running mode 8 on board
+  # version 1; that combination is compiled only by the extra mode-8 step
+  # below — without it, mode 8 board-1 descriptor/endpoint changes reach the
+  # bench untested by CI.
+  KVMGO_MODE: 'USB_WORK_MODE=hid_acm_ncm_bridge \(mode 9\)'
   KVMGO_MODE8: ' USB_WORK_MODE=hid_ncm_bridge'
+  # Mini-KVM v1.2 ships the HID + CDC-ACM only image (mode 1, from the
+  # build/makefile PRODUCT table). Its former mode 6 (hid_acm_ecm) composite
+  # exposed an unenumerable descriptor set to the host, so the CI step below
+  # asserts the resolved mode instead of pinning a second copy of it: the
+  # table stays the single source of truth and a drift fails the build job.
+  MINIKVM_MODE: 'USB_WORK_MODE=hid_acm \(mode 1\)'
 
 jobs:
   build:
@@ -116,7 +130,12 @@ jobs:
         $env:PATH = "C:\tools\risc-none-embed-gcc\bin;" + $env:PATH
         $env:RISC_COMPILER_PATH = "C:\tools\risc-none-embed-gcc"
         make clean
-        make --no-print-directory PRODUCT=kvmgo show-config
+        $kvmgo_config = make --no-print-directory PRODUCT=kvmgo show-config
+        $kvmgo_config
+        if ($LASTEXITCODE -ne 0 -or ($kvmgo_config -join "`n") -notmatch '${{ env.KVMGO_MODE }}') {
+          Write-Host "✗ KVMGo must resolve to USB_WORK_MODE=hid_acm_ncm_bridge (mode 9, HID + CDC-ACM + CDC-NCM)" -ForegroundColor Red
+          exit 1
+        }
         make -j4 PRODUCT=kvmgo${{ env.BLE_OVERRIDE }}${{ env.PROFILES_OVERRIDE }} all
         if ($LASTEXITCODE -ne 0) {
           Write-Host "✗ KVMGo build failed with exit code $LASTEXITCODE" -ForegroundColor Red
@@ -159,16 +178,21 @@ jobs:
         Copy-Item "${{ env.BUILD_DIR }}\openterface-km-firmware.map" "${{ env.OUTPUT_DIR }}\openterface-km-firmware-kvmgo-mode8.map"
         Copy-Item "${{ env.BUILD_DIR }}\openterface-km-firmware.siz" "${{ env.OUTPUT_DIR }}\openterface-km-firmware-kvmgo-mode8.siz"
 
-    - name: Build Mini-KVM v1.2 (version 2)
+    - name: Build Mini-KVM v1.2 (version 2, HID + CDC-ACM only)
       run: |
-        echo "Building Mini-KVM v1.2..."
+        echo "Building Mini-KVM v1.2 (HID + CDC-ACM only, mode 1)..."
 
         # Build
         cd build
         $env:PATH = "C:\tools\risc-none-embed-gcc\bin;" + $env:PATH
         $env:RISC_COMPILER_PATH = "C:\tools\risc-none-embed-gcc"
         make clean
-        make --no-print-directory PRODUCT=minikvm show-config
+        $minikvm_config = make --no-print-directory PRODUCT=minikvm show-config
+        $minikvm_config
+        if ($LASTEXITCODE -ne 0 -or ($minikvm_config -join "`n") -notmatch '${{ env.MINIKVM_MODE }}') {
+          Write-Host "✗ Mini-KVM v1.2 must resolve to USB_WORK_MODE=hid_acm (mode 1, HID + CDC-ACM only)" -ForegroundColor Red
+          exit 1
+        }
         make -j4 PRODUCT=minikvm${{ env.BLE_OVERRIDE }}${{ env.PROFILES_OVERRIDE }} all
         if ($LASTEXITCODE -ne 0) {
           Write-Host "✗ Mini-KVM v1.2 build failed with exit code $LASTEXITCODE" -ForegroundColor Red

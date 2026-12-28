@@ -1,6 +1,6 @@
 # CDC-ACM + CDC-NCM 组合工作模式（mode 9）计划
 
-状态：**M1 已实施并设为默认**（固件代码、构建脚本、KeyCmd App 模式名；`keymod-plus` / `keymod-plus-beta` 默认 mode 9，`keymod-mini` 保持 mode 8；mode 9/8/7 均编译通过，待烧录做 M2–M4 实机验证）。端点级参考见 [usb-endpoint-map-mode9.md](usb-endpoint-map-mode9.md)。
+状态：**M1 已实施并设为默认**（固件代码、构建脚本、KeyCmd App 模式名；`kvmgo`、`keymod-plus` / `keymod-plus-beta` 默认 mode 9，`keymod-mini` 保持 mode 8；mode 9/8/7 均编译通过，待烧录做 M2–M4 实机验证）。端点级参考见 [usb-endpoint-map-mode9.md](usb-endpoint-map-mode9.md)。
 适用：Openterface_KM 固件（CH32V208，host 侧 USBLIB 控制器 + target 侧 USBFS 控制器）与 KeyCmd macOS。
 
 ## 0. 结论

@@ -47,6 +47,14 @@ ECM_MODES = {
     "keymod-mini": ("hid_ecm_bridge", 4),
 }
 
+# Mini-KVM ships the HID + CDC-ACM serial composite only (mode 1); KVMGo ships
+# HID + CDC-ACM + CDC-NCM (mode 9, BLE enabled) so the host gets the CH9329
+# COM port and the NCM NIC together. KVMGo's former mode 7
+# (hid_acm_ecm_bridge) descriptor contradicted the USBFS HID endpoint layout,
+# so the target never enumerated its keyboard/mouse.
+MINIKVM_MODE = ("hid_acm", 1)
+KVMGO_MODE = ("hid_acm_ncm_bridge", 9)
+
 needs_make = pytest.mark.skipif(shutil.which("make") is None, reason="GNU make not installed")
 
 
@@ -105,6 +113,22 @@ def test_keymod_ecm_selects_the_ecm_bridge(product: str) -> None:
     # The other half of the promise: ECM stays buildable from the same entry
     # point, with the composition that product ships today.
     assert show_config(product, USB_TRANSPORT="ecm") == ECM_MODES[product]
+
+
+@needs_make
+def test_minikvm_uses_acm_serial_only() -> None:
+    # Mini-KVM v1.2 exposes the host CDC-ACM serial port (plus target HID) and
+    # nothing else; no ECM/NCM interface may slip into its image.
+    assert show_config("minikvm") == MINIKVM_MODE
+
+
+@needs_make
+def test_kvmgo_uses_the_usable_acm_ncm_mode() -> None:
+    # KVM-GO ships mode 9 (HID + CDC-ACM + CDC-NCM with BLE): the ACM port
+    # keeps CH9329 control, the NCM NIC carries the Ethernet bridge. Mode 7 has
+    # a target descriptor that contradicts the endpoint layout and leaves the
+    # target without keyboard/mouse, so it must not come back as the default.
+    assert show_config("kvmgo") == KVMGO_MODE
 
 
 @needs_make

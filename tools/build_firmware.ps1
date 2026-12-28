@@ -1,7 +1,8 @@
 param(
     [switch]$Clean,
-    [ValidateSet('hid_acm', 'hid_uac_acm', 'hid_acm_bridge', 'hid_ecm_bridge')]
-    [string]$UsbWorkMode = 'hid_uac_acm'
+    [ValidateSet('hid_acm', 'hid_uac_acm', 'hid_acm_bridge', 'hid_ecm_bridge', 'hid_uac_ecm',
+                 'hid_acm_ecm', 'hid_acm_ecm_bridge', 'hid_ncm_bridge', 'hid_acm_ncm_bridge')]
+    [string]$UsbWorkMode = 'hid_acm_ncm_bridge'
 )
 
 $ErrorActionPreference = 'Stop'
@@ -38,5 +39,6 @@ if ($Clean) {
     }
 }
 
+$env:USB_WORK_MODE = $UsbWorkMode
 & bash $buildScript
 exit $LASTEXITCODE

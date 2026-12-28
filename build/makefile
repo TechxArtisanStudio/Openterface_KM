@@ -36,9 +36,10 @@ RM := rm -rf
 #                   port. keymod-mini has no COM port, so it stays on mode 8.
 #   ecm           — mode 7/4: the host sees a CDC-ECM NIC and keeps the
 #                   CDC-ACM port (mode 7). Windows needs a driver for it.
-# kvmgo and minikvm are deliberately not affected: their ECM compositions are
-# what ships, and silently dropping the COM port of a released product to make
-# a local build look like the bench image is how entry points drift apart.
+# kvmgo and minikvm are deliberately not affected: they keep their fixed
+# compositions (KVMGo mode 9 ACM+NCM, Mini-KVM mode 1 HID + CDC-ACM), and
+# silently changing a released product's composition to make a local build look
+# like the bench image is how entry points drift apart.
 # A command-line override still wins: make USB_TRANSPORT=ecm PRODUCT=keymod-plus
 # ---------------------------------------------------------------------------
 PRODUCT ?=
@@ -51,12 +52,25 @@ ifeq ($(PRODUCT),kvmgo)
 BOARD_VERSION ?= 1
 ENABLE_BLE ?= 1
 USE_LTO ?= 1
-USB_WORK_MODE ?= hid_acm_ecm_bridge
+# KVM-GO ships mode 9 (target HID + host CDC-ACM + host CDC-NCM, BLE enabled):
+# the ACM port keeps the CH9329 serial control path, the NCM NIC gives the
+# host a driver-free Ethernet link to the target side, and the target side is
+# the same 4xHID + NCM bridge as mode 8. Mode 1 (hid_acm, no NIC) stays
+# reachable with `--make-arg USB_WORK_MODE=hid_acm`.
+# Mode 7 (hid_acm_ecm_bridge) must not be used: it compiles the static
+# 269-byte/8-interface MyCfgDescr whose target-side descriptor contradicts the
+# USBFS HID endpoint layout (EP1-EP4 HID vs. EP3/EP4 declared as ECM), so the
+# target never enumerates the HID keyboard/mouse and target_connected stays 0.
+# See docs/platform-notes.md §3.13 in the host app repo.
+USB_WORK_MODE ?= hid_acm_ncm_bridge
 else ifeq ($(PRODUCT),minikvm)
+# Mini-KVM uses the CDC-ACM serial port only (mode 1): target HID + host ACM.
+# Mode 6 (hid_acm_ecm) compiled the static ACM+ECM+Target-ECM descriptor that
+# the host could not bind; the ECM compositions are for the *_bridge products.
 BOARD_VERSION ?= 2
 ENABLE_BLE ?= 0
 USE_LTO ?= 1
-USB_WORK_MODE ?= hid_acm_ecm
+USB_WORK_MODE ?= hid_acm
 else ifeq ($(PRODUCT),keymod-plus)
 BOARD_VERSION ?= 3
 ENABLE_BLE ?= 1
@@ -81,7 +95,7 @@ USB_WORK_MODE ?= $(if $(filter ecm,$(USB_TRANSPORT)),hid_acm_ecm_bridge,$(if $(f
 else ifneq ($(PRODUCT),)
 $(error Unknown PRODUCT '$(PRODUCT)' — use kvmgo, minikvm, keymod-plus, keymod-plus-beta or keymod-mini)
 else
-$(warning PRODUCT is not set — falling back to the defaults below, which is a KVM-GO-era hid_acm composite and not any shipping image. Build with PRODUCT=kvmgo|minikvm|keymod-plus|keymod-plus-beta|keymod-mini.)
+$(warning PRODUCT is not set — falling back to defaults by BOARD_VERSION (1 = KVM-GO mode 9 ACM+NCM, 2 = Mini-KVM mode 1). Build with PRODUCT=kvmgo|minikvm|keymod-plus|keymod-plus-beta|keymod-mini.)
 endif
 
 # Feature flags — define BEFORE includes so subdir.mk files can use them
@@ -101,11 +115,15 @@ ENABLE_STYLUS ?= 0
 BOARD_VERSION ?= 1
 
 # Fallback work mode for a bare `make` with no PRODUCT (legacy MounRiver IDE
-# builds). Every shipping image selects a product above; this block is what a
-# PRODUCT-less build gets, and it is NOT a shipping configuration.
+# and the build-win.sh/build.ps1 entry points). Every shipping image selects a
+# product above; this block is what a PRODUCT-less build gets, kept equal to
+# the product table so BOARD_VERSION=1 still gets KVM-GO's mode 9 and
+# BOARD_VERSION=2 Mini-KVM's mode 1.
 override ENABLE_UAC := 0
 ifndef USB_WORK_MODE
-ifneq ($(filter 1 2,$(BOARD_VERSION)),)
+ifneq ($(filter 1,$(BOARD_VERSION)),)
+USB_WORK_MODE := hid_acm_ncm_bridge
+else ifneq ($(filter 2,$(BOARD_VERSION)),)
 USB_WORK_MODE := hid_acm
 else
 USB_WORK_MODE := hid_acm_ecm
@@ -114,15 +132,15 @@ endif
 
 # USB work modes (see APP/include/usb_work_mode.h for the per-mode capability
 # flags):
-#   hid_acm             = target HID, host CDC ACM
+#   hid_acm             = target HID, host CDC ACM                          (kvmgo, minikvm)
 #   hid_uac_acm         = + UAC
 #   hid_acm_bridge      = target CDC ACM scaffold + host CDC ACM
 #   hid_ecm_bridge      = CDC ECM toward host and target, no CDC ACM  (keymod-mini, ECM)
 #   hid_uac_ecm         = ECM + UAC; no shipping product uses it
-#   hid_acm_ecm         = CDC ACM + CDC ECM                                   (minikvm)
-#   hid_acm_ecm_bridge  = CDC ACM + CDC ECM + target-side ECM bridge         (kvmgo, keymod-plus ECM)
+#   hid_acm_ecm         = CDC ACM + CDC ECM
+#   hid_acm_ecm_bridge  = CDC ACM + CDC ECM + target-side ECM bridge         (keymod-plus/-beta ECM)
 #   hid_ncm_bridge      = CDC NCM toward host, target-side NCM bridge        (KeyMod default)
-#   hid_acm_ncm_bridge  = CDC ACM + CDC NCM toward host, target-side NCM bridge (keymod-plus/-beta ACM+NCM)
+#   hid_acm_ncm_bridge  = CDC ACM + CDC NCM toward host, target-side NCM bridge (kvmgo, keymod-plus/-beta ACM+NCM)
 USB_WORK_MODE ?= $(if $(filter 0,$(ENABLE_UAC)),hid_acm,hid_uac_acm)
 
 ifeq ($(USB_WORK_MODE),hid_acm)
@@ -251,16 +269,16 @@ kvmgo:
 	@cp openterface-km-firmware.elf openterface-km-firmware-kvmgo.elf
 	@cp openterface-km-firmware.bin openterface-km-firmware-kvmgo.bin
 	@cp openterface-km-firmware.hex openterface-km-firmware-kvmgo.hex
-	@echo "Built: openterface-km-firmware-kvmgo (HID+ACM+ECM bridge, no BLE)"
+	@echo "Built: openterface-km-firmware-kvmgo (HID + CDC-ACM + CDC-NCM, mode 9)"
 
-# Mini-KVM build configuration (BOARD_VERSION=2, CDC COM + ECM)
+# Mini-KVM build configuration (BOARD_VERSION=2, CDC ACM only)
 minikvm:
 	$(MAKE) --no-print-directory PRODUCT=minikvm
 	@riscv-none-embed-objcopy -O binary "openterface-km-firmware.elf" "openterface-km-firmware.bin"
 	@cp openterface-km-firmware.elf openterface-km-firmware-minikvm.elf
 	@cp openterface-km-firmware.bin openterface-km-firmware-minikvm.bin
 	@cp openterface-km-firmware.hex openterface-km-firmware-minikvm.hex
-	@echo "Built: openterface-km-firmware-minikvm (CDC COM+ECM)"
+	@echo "Built: openterface-km-firmware-minikvm (CDC ACM only)"
 
 # KeyMod Plus build configuration (BOARD_VERSION=3, same personality as KVMGo)
 keymod-plus:
