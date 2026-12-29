@@ -38,7 +38,7 @@ jobs:
       prev: ${{ steps.bump.outputs.prev }}
     steps:
       - name: Checkout (full history for tags)
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           fetch-depth: 0
 
@@ -92,31 +92,31 @@ jobs:
       PREV: ${{ needs.version.outputs.prev }}
     steps:
       - name: Download KVMGo firmware
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           name: openterface-km-firmware-kvmgo
           path: artifacts/kvmgo
 
       - name: Download Mini-KVM v1.2 firmware
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           name: openterface-km-firmware-mini-kvm-v1.2
           path: artifacts/mini-kvm
 
       - name: Download KeyMod Plus firmware
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           name: openterface-km-firmware-keymod-plus
           path: artifacts/keymod-plus
 
       - name: Download KeyMod Mini firmware
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           name: openterface-km-firmware-keymod-mini
           path: artifacts/keymod-mini
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ env.TAG }}
           name: ${{ env.TAG }}

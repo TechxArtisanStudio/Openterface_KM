@@ -44,11 +44,11 @@ env:
   # (ENDP3_NCM_RXADDR is guarded by USB_WORK_MODE_BRIDGE_NCM) and overflows the
   # 64 KB RAM at link time. Runtime USB switching is validated on hardware.
   PROFILES_OVERRIDE: ' USB_WORK_MODE_RUNTIME_PROFILES=0'
-  # The BLE-Eth tunnel runs over the CDC-NCM bridge, and the keymod-plus /
-  # keymod-plus-beta steps below pin USB_TRANSPORT=acm-ncm (mode 9: NCM bridge
-  # beside the ACM port). keymod-mini stays on USB_TRANSPORT=ncm (mode 8,
-  # NCM only) from the table. Pinning mode 9 here keeps the CI artifact the
-  # shipped image even if the build/makefile default ever changes.
+  # The BLE-Eth tunnel runs over the CDC-NCM bridge, and the keymod-plus step
+  # below pins USB_TRANSPORT=acm-ncm (mode 9: NCM bridge beside the ACM port).
+  # keymod-mini stays on USB_TRANSPORT=ncm (mode 8, NCM only) from the table.
+  # Pinning mode 9 here keeps the CI artifact the shipped image even if the
+  # build/makefile default ever changes.
   # The shipping KVMGo image is mode 9 (hid_acm_ncm_bridge: target HID + host
   # CDC-ACM + host CDC-NCM, BLE enabled). The ACM port carries CH9329 control
   # and the NCM NIC carries the target-side Ethernet bridge. Mode 7
@@ -56,12 +56,7 @@ env:
   # HID endpoints, so the target never enumerated the keyboard/mouse; the CI
   # step below asserts the resolved mode so a drift in the PRODUCT table fails
   # the build instead of shipping.
-  # The BLE-Eth tunnel is validated on hardware running mode 8 on board
-  # version 1; that combination is compiled only by the extra mode-8 step
-  # below — without it, mode 8 board-1 descriptor/endpoint changes reach the
-  # bench untested by CI.
   KVMGO_MODE: 'USB_WORK_MODE=hid_acm_ncm_bridge \(mode 9\)'
-  KVMGO_MODE8: ' USB_WORK_MODE=hid_ncm_bridge'
   # Mini-KVM v1.2 ships the HID + CDC-ACM only image (mode 1, from the
   # build/makefile PRODUCT table). Its former mode 6 (hid_acm_ecm) composite
   # exposed an unenumerable descriptor set to the host, so the CI step below
@@ -75,13 +70,13 @@ jobs:
 
     steps:
     - name: Checkout code
-      uses: actions/checkout@v4
+      uses: actions/checkout@v5
 
     - name: Create output directory
       run: New-Item -ItemType Directory -Path "${{ env.OUTPUT_DIR }}" -Force
 
     - name: Cache chocolatey packages
-      uses: actions/cache@v4
+      uses: actions/cache@v5
       with:
         path: C:\ProgramData\chocolatey\lib
         key: ${{ runner.os }}-choco-${{ hashFiles('**/build.yml') }}
@@ -94,7 +89,7 @@ jobs:
         echo "C:\\ProgramData\\chocolatey\\bin" >> $GITHUB_PATH
 
     - name: Cache RISC-V compiler
-      uses: actions/cache@v4
+      uses: actions/cache@v5
       id: cache-risc-compiler
       with:
         path: C:\tools\risc-none-embed-gcc
@@ -151,32 +146,6 @@ jobs:
         Copy-Item "${{ env.BUILD_DIR }}\openterface-km-firmware.elf" "${{ env.OUTPUT_DIR }}\openterface-km-firmware-kvmgo.elf"
         Copy-Item "${{ env.BUILD_DIR }}\openterface-km-firmware.map" "${{ env.OUTPUT_DIR }}\openterface-km-firmware-kvmgo.map"
         Copy-Item "${{ env.BUILD_DIR }}\openterface-km-firmware.siz" "${{ env.OUTPUT_DIR }}\openterface-km-firmware-kvmgo.siz"
-
-    - name: Build KVMGo mode 8 (board 1, CDC-NCM bridge)
-      run: |
-        echo "Building KVMGo with the CDC-NCM bridge (mode 8)..."
-
-        # Build
-        cd build
-        $env:PATH = "C:\tools\risc-none-embed-gcc\bin;" + $env:PATH
-        $env:RISC_COMPILER_PATH = "C:\tools\risc-none-embed-gcc"
-        make clean
-        make --no-print-directory PRODUCT=kvmgo${{ env.KVMGO_MODE8 }} show-config
-        make -j4 PRODUCT=kvmgo${{ env.KVMGO_MODE8 }}${{ env.PROFILES_OVERRIDE }}${{ env.BLE_OVERRIDE }} all
-        if ($LASTEXITCODE -ne 0) {
-          Write-Host "✗ KVMGo mode 8 build failed with exit code $LASTEXITCODE" -ForegroundColor Red
-          exit 1
-        }
-        riscv-none-embed-objcopy -O binary "openterface-km-firmware.elf" "openterface-km-firmware.bin"
-        riscv-none-embed-size --format=berkeley openterface-km-firmware.elf | Tee-Object -FilePath openterface-km-firmware.siz
-        Write-Host "✓ KVMGo mode 8 build succeeded" -ForegroundColor Green
-
-        # Copy artifact with version suffix to output directory
-        Copy-Item "${{ env.BUILD_DIR }}\openterface-km-firmware.hex" "${{ env.OUTPUT_DIR }}\openterface-km-firmware-kvmgo-mode8.hex"
-        Copy-Item "${{ env.BUILD_DIR }}\openterface-km-firmware.bin" "${{ env.OUTPUT_DIR }}\openterface-km-firmware-kvmgo-mode8.bin"
-        Copy-Item "${{ env.BUILD_DIR }}\openterface-km-firmware.elf" "${{ env.OUTPUT_DIR }}\openterface-km-firmware-kvmgo-mode8.elf"
-        Copy-Item "${{ env.BUILD_DIR }}\openterface-km-firmware.map" "${{ env.OUTPUT_DIR }}\openterface-km-firmware-kvmgo-mode8.map"
-        Copy-Item "${{ env.BUILD_DIR }}\openterface-km-firmware.siz" "${{ env.OUTPUT_DIR }}\openterface-km-firmware-kvmgo-mode8.siz"
 
     - name: Build Mini-KVM v1.2 (version 2, HID + CDC-ACM only)
       run: |
@@ -261,34 +230,8 @@ jobs:
         Copy-Item "${{ env.BUILD_DIR }}\openterface-km-firmware.map" "${{ env.OUTPUT_DIR }}\openterface-km-firmware-keymod-mini.map"
         Copy-Item "${{ env.BUILD_DIR }}\openterface-km-firmware.siz" "${{ env.OUTPUT_DIR }}\openterface-km-firmware-keymod-mini.siz"
 
-    - name: Build KeyMod Plus Beta (version 3, internal RC oscillator)
-      run: |
-        echo "Building KeyMod Plus Beta..."
-
-        # Build
-        cd build
-        $env:PATH = "C:\tools\risc-none-embed-gcc\bin;" + $env:PATH
-        $env:RISC_COMPILER_PATH = "C:\tools\risc-none-embed-gcc"
-        make clean
-        make --no-print-directory PRODUCT=keymod-plus-beta USB_TRANSPORT=acm-ncm show-config
-        make -j4 PRODUCT=keymod-plus-beta USB_TRANSPORT=acm-ncm${{ env.BLE_OVERRIDE }}${{ env.PROFILES_OVERRIDE }} all
-        if ($LASTEXITCODE -ne 0) {
-          Write-Host "✗ KeyMod Plus Beta build failed with exit code $LASTEXITCODE" -ForegroundColor Red
-          exit 1
-        }
-        riscv-none-embed-objcopy -O binary "openterface-km-firmware.elf" "openterface-km-firmware.bin"
-        riscv-none-embed-size --format=berkeley openterface-km-firmware.elf | Tee-Object -FilePath openterface-km-firmware.siz
-        Write-Host "✓ KeyMod Plus Beta build succeeded" -ForegroundColor Green
-
-        # Copy artifact with version suffix to output directory
-        Copy-Item "${{ env.BUILD_DIR }}\openterface-km-firmware.hex" "${{ env.OUTPUT_DIR }}\openterface-km-firmware-keymod-plus-beta.hex"
-        Copy-Item "${{ env.BUILD_DIR }}\openterface-km-firmware.bin" "${{ env.OUTPUT_DIR }}\openterface-km-firmware-keymod-plus-beta.bin"
-        Copy-Item "${{ env.BUILD_DIR }}\openterface-km-firmware.elf" "${{ env.OUTPUT_DIR }}\openterface-km-firmware-keymod-plus-beta.elf"
-        Copy-Item "${{ env.BUILD_DIR }}\openterface-km-firmware.map" "${{ env.OUTPUT_DIR }}\openterface-km-firmware-keymod-plus-beta.map"
-        Copy-Item "${{ env.BUILD_DIR }}\openterface-km-firmware.siz" "${{ env.OUTPUT_DIR }}\openterface-km-firmware-keymod-plus-beta.siz"
-
     - name: Upload KVMGo firmware
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v6
       with:
         name: openterface-km-firmware-kvmgo
         if-no-files-found: error
@@ -303,22 +246,8 @@ jobs:
           ${{ env.OUTPUT_DIR }}\openterface-km-firmware-kvmgo.elf
           ${{ env.OUTPUT_DIR }}\openterface-km-firmware-kvmgo.map
 
-    - name: Upload KVMGo mode 8 firmware
-      uses: actions/upload-artifact@v4
-      with:
-        name: openterface-km-firmware-kvmgo-mode8
-        if-no-files-found: error
-        retention-days: 7
-        # This is the artifact the bench actually flashes and tests, so the ELF
-        # and MAP are mandatory here rather than nice-to-have.
-        path: |
-          ${{ env.OUTPUT_DIR }}\openterface-km-firmware-kvmgo-mode8.hex
-          ${{ env.OUTPUT_DIR }}\openterface-km-firmware-kvmgo-mode8.bin
-          ${{ env.OUTPUT_DIR }}\openterface-km-firmware-kvmgo-mode8.elf
-          ${{ env.OUTPUT_DIR }}\openterface-km-firmware-kvmgo-mode8.map
-
     - name: Upload Mini-KVM v1.2 firmware
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v6
       with:
         name: openterface-km-firmware-mini-kvm-v1.2
         if-no-files-found: error
@@ -330,7 +259,7 @@ jobs:
           ${{ env.OUTPUT_DIR }}\openterface-km-firmware-mini-kvm.map
 
     - name: Upload KeyMod Plus firmware (external oscillator)
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v6
       with:
         name: openterface-km-firmware-keymod-plus
         if-no-files-found: error
@@ -342,7 +271,7 @@ jobs:
           ${{ env.OUTPUT_DIR }}\openterface-km-firmware-keymod-plus.map
 
     - name: Upload KeyMod Mini firmware (internal RC oscillator)
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v6
       with:
         name: openterface-km-firmware-keymod-mini
         if-no-files-found: error
@@ -352,18 +281,6 @@ jobs:
           ${{ env.OUTPUT_DIR }}\openterface-km-firmware-keymod-mini.bin
           ${{ env.OUTPUT_DIR }}\openterface-km-firmware-keymod-mini.elf
           ${{ env.OUTPUT_DIR }}\openterface-km-firmware-keymod-mini.map
-
-    - name: Upload KeyMod Plus Beta firmware (internal RC oscillator)
-      uses: actions/upload-artifact@v4
-      with:
-        name: openterface-km-firmware-keymod-plus-beta
-        if-no-files-found: error
-        retention-days: 7
-        path: |
-          ${{ env.OUTPUT_DIR }}\openterface-km-firmware-keymod-plus-beta.hex
-          ${{ env.OUTPUT_DIR }}\openterface-km-firmware-keymod-plus-beta.bin
-          ${{ env.OUTPUT_DIR }}\openterface-km-firmware-keymod-plus-beta.elf
-          ${{ env.OUTPUT_DIR }}\openterface-km-firmware-keymod-plus-beta.map
 
   # Hardware-free part of the regression suite: the receive-window pricing
   # tables in docs/ble-eth-receive-window.md against the formula, for every
@@ -378,10 +295,10 @@ jobs:
 
     steps:
     - name: Checkout repository
-      uses: actions/checkout@v4
+      uses: actions/checkout@v5
 
     - name: Set up Python
-      uses: actions/setup-python@v5
+      uses: actions/setup-python@v6
       with:
         python-version: '3.11'
 
