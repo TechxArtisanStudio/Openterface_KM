@@ -209,6 +209,12 @@ build_firmware() {
         python3 "${SCRIPT_DIR}/tools/patch_ll_dupmic.py" "${BUILD_DIR}/openterface-km-firmware.elf"
     fi
 
+    # The .hex target ran when the ELF was linked, i.e. before the two patches
+    # above rewrote it. Regenerate it from the patched ELF so every artifact
+    # (.bin, .hex, .elf) carries the same workarounds; flashing the stale hex
+    # would silently ship an unpatched image.
+    riscv-none-embed-objcopy -O ihex "openterface-km-firmware.elf" "openterface-km-firmware.hex"
+
     # Generate binary file
     riscv-none-embed-objcopy -O binary "openterface-km-firmware.elf" "openterface-km-firmware.bin"
 

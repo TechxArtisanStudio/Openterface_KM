@@ -27,8 +27,9 @@ rest of the image, so it is looked up from the symbol table.
 
 build.sh runs this automatically on every BLE image after linking (before
 the ELF is turned into the output .bin/.elf); a manual run is only needed
-after relinking without going through build.sh:
-    python3 tools/patch_ll_instant.py [path/to/openterface-km-firmware.elf]
+after relinking without going through build.sh. CI runs it too (build.yml).
+Pass --verify to check that an image is already patched without modifying it:
+    python3 tools/patch_ll_instant.py --verify path/to/openterface-km-firmware.elf
 The image is patched in place and the unpatched ELF is kept as
 <elf>.pre_instant_fix.
 """
@@ -96,7 +97,9 @@ class Elf32:
 
 
 def main():
-    elf_path = sys.argv[1] if len(sys.argv) > 1 else \
+    args = [a for a in sys.argv[1:] if not a.startswith("--")]
+    verify = "--verify" in sys.argv[1:]
+    elf_path = args[0] if args else \
         os.path.join(ROOT, "build", "openterface-km-firmware.elf")
     syms = nm_syms(elf_path)
     if "ll_connect_action_in_connintervaltimeout" not in syms:
@@ -111,6 +114,9 @@ def main():
     if cur_chm == CHMAP_FIXED and cur_phy == PHY_FIXED:
         print("already patched (ll_connect_action %08x)" % fn)
         return
+    if verify:
+        raise SystemExit("FAIL: ll_connect_action_in_connintervaltimeout @ %08x is not "
+                         "patched (chmap=%08x phy=%08x)" % (fn, cur_chm, cur_phy))
     if cur_chm != CHMAP_ORIG:
         raise SystemExit("chmap check @ %08x unexpected: %08x (want %08x)" %
                          (chm, cur_chm, CHMAP_ORIG))
@@ -131,6 +137,9 @@ def main():
     e.wr32(chm, CHMAP_FIXED)
     e.wr32(phy, PHY_FIXED)
     open(elf_path, "wb").write(e.data)
+    e2 = Elf32(elf_path)
+    if e2.rd32(chm) != CHMAP_FIXED or e2.rd32(phy) != PHY_FIXED:
+        raise SystemExit("FAIL: patch verification failed on " + elf_path)
 
     print("patched ll_connect_action_in_connintervaltimeout @ %08x" % fn)
     print("  chmap bltz @ %08x: %08x -> %08x (apply instead of 0x28)" %

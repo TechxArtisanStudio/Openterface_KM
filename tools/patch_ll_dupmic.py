@@ -41,8 +41,9 @@ pattern (2-byte steps: the call site is 2-mod-4 aligned in RVC code).
 
 build.sh runs this automatically on every BLE image after linking (after
 patch_ll_instant.py); a manual run is only needed after relinking without
-going through build.sh:
-    python3 tools/patch_ll_dupmic.py [path/to/openterface-km-firmware.elf]
+going through build.sh. CI runs it too (build.yml). Pass --verify to check
+that an image is already patched without modifying it:
+    python3 tools/patch_ll_dupmic.py --verify path/to/openterface-km-firmware.elf
 The image is patched in place and the unpatched ELF is kept as
 <elf>.pre_dupmic_fix.
 """
@@ -199,7 +200,9 @@ def find_aes_patched(e, syms):
 
 
 def main():
-    elf_path = sys.argv[1] if len(sys.argv) > 1 else \
+    args = [a for a in sys.argv[1:] if not a.startswith("--")]
+    verify = "--verify" in sys.argv[1:]
+    elf_path = args[0] if args else \
         os.path.join(ROOT, "build", "openterface-km-firmware.elf")
     syms = nm_syms(elf_path)
     for name in ("ble_ll_chkcrc", "gBleIPPara", "ll_slave_process",
@@ -213,9 +216,6 @@ def main():
     resume_sym = syms["ble_ll_rx_dupmic_resume"]
 
     bak = elf_path + ".pre_dupmic_fix"
-    if not os.path.exists(bak):
-        shutil.copyfile(elf_path, bak)
-
     changed = False
     site = find_original_site(e, syms)
     if site is None:
@@ -224,6 +224,8 @@ def main():
             print("already patched (chkcrc call @ %08x -> hook %08x)" % (p, hook))
         else:
             raise SystemExit("ble_ll_chkcrc call site in ll_slave_process not found")
+    elif verify:
+        raise SystemExit("FAIL: ble_ll_chkcrc call site @ %08x is not patched" % site)
     else:
         resume = site + 12
         if e.rd32(resume_sym) not in (0, resume):
@@ -245,6 +247,8 @@ def main():
             print("already patched (AES_DevPktEnc call @ %08x -> hook %08x)" % (p, txh))
         else:
             raise SystemExit("AES_DevPktEnc call site in ll_slave_process not found")
+    elif verify:
+        raise SystemExit("FAIL: AES_DevPktEnc call site @ %08x is not patched" % asite)
     elif os.environ.get("KM_SKIP_ENC_HOOK"):
         print("AES hook patch skipped by KM_SKIP_ENC_HOOK")
     else:
@@ -259,7 +263,12 @@ def main():
               (asite, txh, eresume))
 
     if changed:
+        if not os.path.exists(bak):
+            shutil.copyfile(elf_path, bak)
         open(elf_path, "wb").write(e.data)
+        e2 = Elf32(elf_path)
+        if find_original_site(e2, syms) is not None or find_aes_original(e2, syms) is not None:
+            raise SystemExit("FAIL: patch verification failed on " + elf_path)
 
 
 if __name__ == "__main__":

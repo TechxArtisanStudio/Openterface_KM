@@ -82,24 +82,6 @@ const uint8_t MacAddr[6] = {0x84, 0xC2, 0xE4, 0x03, 0x02, 0x02};
  */
 __attribute__((section(".highcode")))
 __attribute__((noinline))
-volatile uint32_t g_dbg_loop_cnt = 0;
-volatile uint32_t g_dbg_tmos_in = 0;
-volatile uint32_t g_dbg_tmos_out = 0;
-
-/* Paint the unused part of the 2 KiB stack region (0x2000f800..0x20010000)
- * with a known pattern so the high-water mark can be read back over HID. */
-extern char _heap_end;
-__attribute__((noinline))
-static void dbg_stack_paint(void)
-{
-    uint32_t sp;
-    __asm volatile ("mv %0, sp" : "=r"(sp));
-    uint32_t *p = (uint32_t *)&_heap_end;
-    uint32_t *top = (uint32_t *)((sp - 160u) & ~3u);
-    if (top > (uint32_t *)0x20010000u) top = (uint32_t *)0x20010000u;
-    while (p < top) *p++ = 0xA5A5A5A5u;
-}
-
 void Main_Circulation(void)
 {
     uint8_t selector_prev_state;
@@ -118,18 +100,9 @@ void Main_Circulation(void)
     uint32_t last_ep6_count = 0; /* track EP6 counter changes */
     uint32_t last_dhcp_reset = 0; /* periodically reset DHCP LED mode */
     CH9329_Cmd_GetInfo_Reply(00);
-    dbg_stack_paint();
 
+    while(1)
     {
-        uint32_t prio_t0 = systick_ms;
-        uint8_t  prio_done = 0;
-        while(1)
-        {
-        if (!prio_done && (uint32_t)(systick_ms - prio_t0) > 10000u) {
-            NVIC_SetPriority( USBFS_IRQn, 0x80 );
-            prio_done = 1;
-        }
-        g_dbg_loop_cnt++;
         /* USB Endpoint Busy Timeout Recovery
          * Check if any USB endpoint is stuck in busy state and recover.
          * This prevents permanent endpoint lockup if transfer completion
@@ -262,9 +235,7 @@ void Main_Circulation(void)
         //Enable Bluetooth broadcasting
 #ifdef ENABLE_BLE
         if (version == 1 || version == 3) {
-            g_dbg_tmos_in++;
             TMOS_SystemProcess();
-            g_dbg_tmos_out++;
         }
 #endif
 
@@ -333,7 +304,6 @@ void Main_Circulation(void)
         {SD_Switch_StateMachine();}
         //watchdog
         IWDG_Auto_Handler();
-        }
     }
 }
 

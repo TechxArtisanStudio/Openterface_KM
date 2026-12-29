@@ -72,6 +72,11 @@ jobs:
     - name: Checkout code
       uses: actions/checkout@v5
 
+    - name: Set up Python
+      uses: actions/setup-python@v6
+      with:
+        python-version: '3.11'
+
     - name: Create output directory
       run: New-Item -ItemType Directory -Path "${{ env.OUTPUT_DIR }}" -Force
 
@@ -136,6 +141,27 @@ jobs:
           Write-Host "✗ KVMGo build failed with exit code $LASTEXITCODE" -ForegroundColor Red
           exit 1
         }
+        # Apply the post-link LL workarounds that build.sh also runs. WCH's
+        # libwchble.a terminates an encrypted link with 0x28 (Instant Passed)
+        # or 0x3d (MIC Failure) without them; the symbols only exist in BLE
+        # images. The scripts fail the step if the expected code moved or the
+        # patch does not verify.
+        $syms = riscv-none-embed-nm "openterface-km-firmware.elf"
+        if ($syms -match ' [Tt] ll_connect_action_in_connintervaltimeout\s*$') {
+          python ..\tools\patch_ll_instant.py "openterface-km-firmware.elf"
+          if ($LASTEXITCODE -ne 0) { Write-Host "✗ patch_ll_instant failed" -ForegroundColor Red; exit 1 }
+          python ..\tools\patch_ll_instant.py --verify "openterface-km-firmware.elf"
+          if ($LASTEXITCODE -ne 0) { Write-Host "✗ patch_ll_instant verify failed" -ForegroundColor Red; exit 1 }
+        }
+        if ($syms -match ' [Tt] ble_ll_rx_dupmic_hook\s*$') {
+          python ..\tools\patch_ll_dupmic.py "openterface-km-firmware.elf"
+          if ($LASTEXITCODE -ne 0) { Write-Host "✗ patch_ll_dupmic failed" -ForegroundColor Red; exit 1 }
+          python ..\tools\patch_ll_dupmic.py --verify "openterface-km-firmware.elf"
+          if ($LASTEXITCODE -ne 0) { Write-Host "✗ patch_ll_dupmic verify failed" -ForegroundColor Red; exit 1 }
+        }
+        # The .hex target ran at link time, before the patches: regenerate it
+        # from the patched ELF so .bin, .hex and .elf all carry the fixes.
+        riscv-none-embed-objcopy -O ihex "openterface-km-firmware.elf" "openterface-km-firmware.hex"
         riscv-none-embed-objcopy -O binary "openterface-km-firmware.elf" "openterface-km-firmware.bin"
         riscv-none-embed-size --format=berkeley openterface-km-firmware.elf | Tee-Object -FilePath openterface-km-firmware.siz
         Write-Host "✓ KVMGo build succeeded" -ForegroundColor Green
@@ -167,6 +193,20 @@ jobs:
           Write-Host "✗ Mini-KVM v1.2 build failed with exit code $LASTEXITCODE" -ForegroundColor Red
           exit 1
         }
+        $syms = riscv-none-embed-nm "openterface-km-firmware.elf"
+        if ($syms -match ' [Tt] ll_connect_action_in_connintervaltimeout\s*$') {
+          python ..\tools\patch_ll_instant.py "openterface-km-firmware.elf"
+          if ($LASTEXITCODE -ne 0) { Write-Host "✗ patch_ll_instant failed" -ForegroundColor Red; exit 1 }
+          python ..\tools\patch_ll_instant.py --verify "openterface-km-firmware.elf"
+          if ($LASTEXITCODE -ne 0) { Write-Host "✗ patch_ll_instant verify failed" -ForegroundColor Red; exit 1 }
+        }
+        if ($syms -match ' [Tt] ble_ll_rx_dupmic_hook\s*$') {
+          python ..\tools\patch_ll_dupmic.py "openterface-km-firmware.elf"
+          if ($LASTEXITCODE -ne 0) { Write-Host "✗ patch_ll_dupmic failed" -ForegroundColor Red; exit 1 }
+          python ..\tools\patch_ll_dupmic.py --verify "openterface-km-firmware.elf"
+          if ($LASTEXITCODE -ne 0) { Write-Host "✗ patch_ll_dupmic verify failed" -ForegroundColor Red; exit 1 }
+        }
+        riscv-none-embed-objcopy -O ihex "openterface-km-firmware.elf" "openterface-km-firmware.hex"
         riscv-none-embed-objcopy -O binary "openterface-km-firmware.elf" "openterface-km-firmware.bin"
         riscv-none-embed-size --format=berkeley openterface-km-firmware.elf | Tee-Object -FilePath openterface-km-firmware.siz
         Write-Host "✓ Mini-KVM v1.2 build succeeded" -ForegroundColor Green
@@ -193,6 +233,20 @@ jobs:
           Write-Host "✗ KeyMod Plus build failed with exit code $LASTEXITCODE" -ForegroundColor Red
           exit 1
         }
+        $syms = riscv-none-embed-nm "openterface-km-firmware.elf"
+        if ($syms -match ' [Tt] ll_connect_action_in_connintervaltimeout\s*$') {
+          python ..\tools\patch_ll_instant.py "openterface-km-firmware.elf"
+          if ($LASTEXITCODE -ne 0) { Write-Host "✗ patch_ll_instant failed" -ForegroundColor Red; exit 1 }
+          python ..\tools\patch_ll_instant.py --verify "openterface-km-firmware.elf"
+          if ($LASTEXITCODE -ne 0) { Write-Host "✗ patch_ll_instant verify failed" -ForegroundColor Red; exit 1 }
+        }
+        if ($syms -match ' [Tt] ble_ll_rx_dupmic_hook\s*$') {
+          python ..\tools\patch_ll_dupmic.py "openterface-km-firmware.elf"
+          if ($LASTEXITCODE -ne 0) { Write-Host "✗ patch_ll_dupmic failed" -ForegroundColor Red; exit 1 }
+          python ..\tools\patch_ll_dupmic.py --verify "openterface-km-firmware.elf"
+          if ($LASTEXITCODE -ne 0) { Write-Host "✗ patch_ll_dupmic verify failed" -ForegroundColor Red; exit 1 }
+        }
+        riscv-none-embed-objcopy -O ihex "openterface-km-firmware.elf" "openterface-km-firmware.hex"
         riscv-none-embed-objcopy -O binary "openterface-km-firmware.elf" "openterface-km-firmware.bin"
         riscv-none-embed-size --format=berkeley openterface-km-firmware.elf | Tee-Object -FilePath openterface-km-firmware.siz
         Write-Host "✓ KeyMod Plus build succeeded" -ForegroundColor Green
@@ -219,6 +273,20 @@ jobs:
           Write-Host "✗ KeyMod Mini build failed with exit code $LASTEXITCODE" -ForegroundColor Red
           exit 1
         }
+        $syms = riscv-none-embed-nm "openterface-km-firmware.elf"
+        if ($syms -match ' [Tt] ll_connect_action_in_connintervaltimeout\s*$') {
+          python ..\tools\patch_ll_instant.py "openterface-km-firmware.elf"
+          if ($LASTEXITCODE -ne 0) { Write-Host "✗ patch_ll_instant failed" -ForegroundColor Red; exit 1 }
+          python ..\tools\patch_ll_instant.py --verify "openterface-km-firmware.elf"
+          if ($LASTEXITCODE -ne 0) { Write-Host "✗ patch_ll_instant verify failed" -ForegroundColor Red; exit 1 }
+        }
+        if ($syms -match ' [Tt] ble_ll_rx_dupmic_hook\s*$') {
+          python ..\tools\patch_ll_dupmic.py "openterface-km-firmware.elf"
+          if ($LASTEXITCODE -ne 0) { Write-Host "✗ patch_ll_dupmic failed" -ForegroundColor Red; exit 1 }
+          python ..\tools\patch_ll_dupmic.py --verify "openterface-km-firmware.elf"
+          if ($LASTEXITCODE -ne 0) { Write-Host "✗ patch_ll_dupmic verify failed" -ForegroundColor Red; exit 1 }
+        }
+        riscv-none-embed-objcopy -O ihex "openterface-km-firmware.elf" "openterface-km-firmware.hex"
         riscv-none-embed-objcopy -O binary "openterface-km-firmware.elf" "openterface-km-firmware.bin"
         riscv-none-embed-size --format=berkeley openterface-km-firmware.elf | Tee-Object -FilePath openterface-km-firmware.siz
         Write-Host "✓ KeyMod Mini build succeeded" -ForegroundColor Green
