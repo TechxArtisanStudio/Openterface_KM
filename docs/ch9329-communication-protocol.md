@@ -360,7 +360,10 @@ After sending a successful `0x23` command, the device will reboot automatically.
 
 This is an Openterface extension for configuring the ECM network IP addresses. Host-side changes take effect without a physical replug or reboot: the firmware briefly re-enumerates the host-facing USB controller on its own (see note 1 below). The configuration is persisted to flash and survives power cycles.
 
-**Availability:** Only available when the firmware is built with ECM bridge support (modes 4, 5, 6, 7). If ECM is not compiled in, the command returns `0xE3` (unsupported command).
+**Availability:** Only available when the firmware is built with ECM bridge support (modes 4, 5, 6, 7 — all default runtime-profile builds since 2026-12-28 compile it). If ECM is not compiled in, the command returns `0xE3` (unsupported command).
+
+**Authority:** accepted over USB and over an owner (long-term-code) BLE link; a
+guest link is refused with `0xE7` (M2). `0x27` reads stay available to everyone.
 
 **Authority:** accepted over USB and over an owner (long-term-code) BLE link; a
 guest link is refused with `0xE7` (M2). `0x27` reads stay available to everyone.
@@ -458,7 +461,7 @@ Response: 57 AB <addr> A6 01 00 <sum>
 
 This is an Openterface extension for reading the current ECM network IP configuration. Returns the configuration from RAM cache without accessing flash.
 
-**Availability:** Only available when the firmware is built with ECM bridge support (modes 4, 5, 6, 7). If ECM is not compiled in, the command returns `0xE3` (unsupported command).
+**Availability:** Only available when the firmware is built with ECM bridge support (modes 4, 5, 6, 7 — all default runtime-profile builds since 2026-12-28 compile it). If ECM is not compiled in, the command returns `0xE3` (unsupported command).
 
 **Payload format:**
 
@@ -511,14 +514,22 @@ The `0x30` command uses numeric mode values defined by the firmware build:
 | Mode | Symbol in code | Meaning |
 | --- | --- | --- |
 | `1` | `USB_WORK_MODE_HID_ACM` | HID on target side, CDC ACM on host side, no bridge |
-| `2` | `USB_WORK_MODE_HID_UAC_ACM` | HID plus target/host UAC, with the existing UAC audio bridge |
+| `2` | `USB_WORK_MODE_HID_UAC_ACM` | HID plus target/host UAC, with the UAC audio bridge (static builds also carry host MIDI on EP6) |
 | `3` | `USB_WORK_MODE_HID_ACM_BRIDGE` | HID plus target CDC ACM, bridged to host CDC ACM |
 | `4` | `USB_WORK_MODE_HID_ECM_BRIDGE` | HID plus target CDC ECM, bridged to host CDC ECM |
-| `5` | `USB_WORK_MODE_HID_UAC_ECM` | HID plus UAC audio plus CDC ECM |
-| `6` | `USB_WORK_MODE_HID_ACM_ECM` | Host CDC-ACM + Host CDC-ECM combined (keymod-plus) |
-| `7` | `USB_WORK_MODE_HID_ACM_ECM_BRIDGE` | Host CDC-ACM + Host CDC-ECM + Target CDC-ECM |
-| `8` | `USB_WORK_MODE_HID_NCM_BRIDGE` | HID plus host CDC-NCM and target CDC-NCM bridge (no host CDC-ACM COM port) |
+| `5` | `USB_WORK_MODE_HID_UAC_ECM` | HID + target/host UAC audio, with target/host CDC-ECM frame bridge |
+| `6` | `USB_WORK_MODE_HID_ACM_ECM` | Host CDC-ACM + Host CDC-ECM combined, no ACM bridge |
+| `7` | `USB_WORK_MODE_HID_ACM_ECM_BRIDGE` | Host CDC-ACM + Host CDC-ECM + Target CDC-ECM, ACM and ECM bridges |
+| `8` | `USB_WORK_MODE_HID_NCM_BRIDGE` | Host CDC-NCM + Target CDC-NCM bridge, no host CDC-ACM COM port (Windows in-box `UsbNcm.sys`; `keymod-mini` default) |
 | `9` | `USB_WORK_MODE_HID_ACM_NCM_BRIDGE` | HID plus host CDC-ACM + host CDC-NCM, bridged to target CDC-NCM (default for `kvmgo`, `keymod-plus`, `keymod-plus-beta`) |
+
+Runtime-profile images (`USB_WORK_MODE_RUNTIME_PROFILES=1`, off by default)
+compile modes 1–8 into one image, report capability mask `0x1FE`, and can
+boot any stored mode 1–8; the `USB_WORK_MODE` the image was built with is
+only the *compiled mode* used when no valid stored record exists, and
+`HAL/Link_overlay.ld` overlays the mode-exclusive buffers so everything fits
+in RAM. Mode 9 (ACM+NCM) is static-only. The default (`0`, matching CI) is a
+static single-mode image whose capability mask has only its own bit set.
 
 Practical interpretation of each mode:
 
@@ -554,12 +565,53 @@ Use this when you want a COM-port style data path between upstream host and targ
 
 #### Mode `4` - HID + Target CDC ECM + Host CDC ECM
 
-This is the Ethernet bridge profile and also the runtime-capable build profile.
+This is the Ethernet bridge profile (ECM variant).
 
 - Target-facing USB exposes HID plus CDC ECM.
 - Host-facing USB exposes CDC ECM.
 - The bridge path is Ethernet frame transport.
-- In the current firmware design, the Mode `4` binary is the one that can also boot into stored Mode `1`, `2`, `3`, or `4` at startup.
+
+Historically this was the compile-time base of the first runtime-capable image
+(stored modes 1–4). Since 2026-12-28 runtime profiles are the default for every
+build and cover modes 1–8, so mode 4 is simply the ECM bridge mode again.
+
+#### Mode `5` - HID + UAC + CDC ECM
+
+- Target-facing USB exposes HID, UAC audio and CDC ECM (HID IF0–3, UAC IF4–6,
+  ECM IF7/IF8).
+- Host-facing USB exposes UAC audio plus CDC ECM.
+- UAC audio bridge and ECM frame bridge run together; verified on hardware for
+  both static and runtime builds.
+
+#### Mode `6` - HID + Host ACM + CDC ECM
+
+- Target-facing USB exposes HID plus CDC ECM.
+- Host-facing USB exposes CDC ACM and CDC ECM together (EP2 interrupt, EP6
+  bidirectional 32 B bulk).
+- ECM frames are bridged; raw ACM bytes are available on the host COM port for
+  CH9329 commands but there is no ACM byte bridge.
+
+#### Mode `7` - HID + Host ACM + Host ECM + Target ECM bridge
+
+- Host-facing USB exposes CDC ACM plus CDC ECM; target-facing USB exposes HID
+  plus CDC ECM (IF4/IF5, EP5 IN notification + EP7 bidirectional 32 B bulk).
+- ACM bytes are bridged between host and target ACM ports; ECM frames are
+  bridged between host and target ECM ports.
+- See `docs/usb-endpoint-map-mode7.md`.
+
+#### Mode `8` - HID + Host NCM + Target NCM bridge
+
+- Host-facing USB exposes CDC-NCM (2 interfaces, EP5 IN notification, EP3 OUT /
+  EP4 IN bulk 64 B); target-facing USB exposes HID plus CDC-NCM (IF4/IF5, EP6 IN
+  notification, EP5 OUT / EP7 IN bulk 64 B).
+- Ethernet frames are carried in single-datagram NTB-16 containers; note the
+  target bulk OUT uses EP5 in mode 8, while EP5 is the notification endpoint on
+  the host port.
+- Windows 11 binds `UsbNcm.sys` in-box on the target port (MS OS descriptor
+  `WINNCM` on IF4); macOS and Linux bind `cdc_ncm` on both ports. No CDC-ACM is
+  present, so CH9329 commands are not available on a host COM port in this
+  mode — use HID feature report `0x30` or BLE.
+- See `docs/usb-endpoint-map-mode8.md` and `docs/cdc-ecm-vs-cdc-ncm.md`.
 
 Use this when the firmware should expose ECM networking and when you want runtime-switchable USB profiles.
 
@@ -644,8 +696,9 @@ This is the mode baked into the firmware image at build time.
 
 Examples:
 
-- A normal static Mode `2` build reports compiled mode `2`.
-- A runtime-capable Mode `4` build reports compiled mode `4`, even when it later boots into stored Mode `1`, `2`, or `3`.
+- A static Mode `2` build reports compiled mode `2`.
+- The default runtime image built from mode 8 (`USB_WORK_MODE=hid_ncm_bridge`)
+  reports compiled mode `8`, even when it boots into stored Mode `1`–`7`.
 
 This field answers the question: what binary am I talking to?
 
@@ -701,6 +754,9 @@ Examples:
 
 - `0x00000004` means only Mode `2` is supported, because bit 2 is set.
 - `0x0000001E` means Modes `1`, `2`, `3`, and `4` are all supported, because bits 1 through 4 are set.
+- `0x000001FE` means Modes `1`–`8` are all supported, which is what a
+  runtime-profile image (`USB_WORK_MODE_RUNTIME_PROFILES=1`, opt-in; off by default)
+  reports.
 
 This field is the safest way for host software to decide which mode values it may request.
 

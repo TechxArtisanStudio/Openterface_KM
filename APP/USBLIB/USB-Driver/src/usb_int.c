@@ -77,16 +77,45 @@ void CTR_LP(void)
     else
     {
       wEPVal = _GetENDPOINT(EPindex);
-      if ((wEPVal & EP_CTR_RX) != 0)
+#if USB_WORK_MODE_COMPILES_HOST_ACM_AND_ECM
+      if (EPindex == ENDP6)
       {
-        _ClearEP_CTR_RX(EPindex);
-        (*pEpInt_OUT[EPindex-1])();
-      } 
+        /* EP6 carries bulk OUT and bulk IN at the same time.  The generic
+         * WCH clear macros write 0 into the *other* direction's CTR bit
+         * using a stale read, so a completion that lands between that read
+         * and the write loses its CTR flag: the callback never runs, the
+         * direction's STAT stays NAK and the host's URBs never complete.
+         * Clear only the flag being serviced while forcing the other CTR
+         * bit to 1 (writing 1 keeps that flag). */
+        if ((wEPVal & EP_CTR_RX) != 0)
+        {
+          uint16_t reg = _GetENDPOINT(EPindex);
+          _SetENDPOINT(EPindex,
+                       (uint16_t)((reg & (uint16_t)~EP_CTR_RX & EPREG_MASK) | EP_CTR_TX));
+          (*pEpInt_OUT[EPindex-1])();
+        }
+        if ((wEPVal & EP_CTR_TX) != 0)
+        {
+          uint16_t reg = _GetENDPOINT(EPindex);
+          _SetENDPOINT(EPindex,
+                       (uint16_t)((reg & (uint16_t)~EP_CTR_TX & EPREG_MASK) | EP_CTR_RX));
+          (*pEpInt_IN[EPindex-1])();
+        }
+      }
+      else
+#endif
+      {
+        if ((wEPVal & EP_CTR_RX) != 0)
+        {
+          _ClearEP_CTR_RX(EPindex);
+          (*pEpInt_OUT[EPindex-1])();
+        } 
 
-      if ((wEPVal & EP_CTR_TX) != 0)
-      {
-        _ClearEP_CTR_TX(EPindex);     
-        (*pEpInt_IN[EPindex-1])();
+        if ((wEPVal & EP_CTR_TX) != 0)
+        {
+          _ClearEP_CTR_TX(EPindex);     
+          (*pEpInt_IN[EPindex-1])();
+        }
       }
     }
   }

@@ -19,10 +19,18 @@ extern volatile uint32_t systick_ms;
 #include "include/usbd_composite_km.h"
 #include "include/km_ring.h"
 #include "include/ble_eth_protocol.h"
+#include "include/ram_lanes.h"
 #include <string.h>
 
 #define ECM_BRIDGE_MTU_FRAME_SIZE       1514u
-#define ECM_BRIDGE_QUEUE_DEPTH          2u
+#define ECM_BRIDGE_QUEUE_DEPTH          3u
+/* Keep one slot of each queue available for firmware-generated
+ * frames (ARP/ICMP/DHCP replies, GARP, BLE-Eth tunnel frames).  A bulk
+ * RX endpoint (host-side EP6 OUT, target-side EP7 OUT) is only re-armed
+ * while the pending count is within this limit; count includes the
+ * frame currently being transmitted, so re-arming up to DEPTH-2 leaves
+ * one slot for an incoming frame and one for a control/BLE frame. */
+#define ECM_BRIDGE_RX_ARM_LIMIT         (ECM_BRIDGE_QUEUE_DEPTH - 2u)
 /* One transport chunk. A frame is emitted as a run of full-MPS packets; the
  * host ends the bulk URB on the first short packet, so every chunk except the
  * last must equal the bulk endpoint's wMaxPacketSize (a 32-byte chunk on a
@@ -30,26 +38,33 @@ extern volatile uint32_t systick_ms;
  * complete, truncated Ethernet frame). The ZLP covers frames whose length is
  * an exact multiple of the MPS. */
 #define ECM_BRIDGE_TX_CHUNK_MAX         64u
+/* CH9329 response wrapped in Ethernet/IPv4/TCP: 14 + 20 + 20 + 64 = 118 B. */
+#define ECM_CH9329_TCP_REPLY_MAX        128u
+/* DHCP reply: 14 eth + 20 ip + 8 udp + 300-byte padded DHCP message = 342 B. */
+#define ECM_DHCP_REPLY_MAX              352u
 
 /* Bulk endpoint MPS that the active configuration descriptors advertise. */
 static uint16_t ecm_usbd_packet_size(void)
 {
-#if USB_WORK_MODE_RUNTIME_PROFILES
-    /* Combined host ACM+ECM runtime descriptor shrinks the ECM bulk pair to
-     * 32 bytes to fit the 512-byte PMA; the ECM-only runtime descriptor uses
-     * 64. */
+    /* Combined host ACM+ECM (static or active runtime mode) advertises the
+     * EP6 data pair at 32 bytes: the PMA RX/TX slots and the
+     * USBD_ENDPx_DataUp cap are 32 bytes, so the bridge must never hand EP6
+     * a larger chunk.  ECM-only modes (and UAC+ECM) use 64. */
     if (USB_ModeConfig_ActiveModeHasHostCdcAcm() &&
         USB_ModeConfig_ActiveModeHasHostCdcEcm()) {
         return 32u;
     }
-#endif
     return 64u;
 }
 
 /* Target-side USBFS bulk MPS: the runtime ECM blocks and the combined
- * host-ACM+ECM static block advertise 32 bytes; every other static
- * configuration advertises 64. */
-#if USB_WORK_MODE_RUNTIME_PROFILES || USB_WORK_MODE_HAS_HOST_ACM_AND_ECM
+ * host-ACM+ECM static block advertise 32 bytes.  Static mode 5 (HID + UAC +
+ * Target ECM) is also built by USBFS_BuildRuntimeConfigDescriptor(): its
+ * UAC+ECM layout puts the ECM data pair on EP7 bulk with a 32-byte MPS, so
+ * the bridge must chunk at 32 there too (otherwise the host sees babble and
+ * disables the port).  Every other static configuration advertises 64. */
+#if USB_WORK_MODE_RUNTIME_PROFILES || USB_WORK_MODE_HAS_HOST_ACM_AND_ECM || \
+    (USB_WORK_MODE_HAS_TARGET_UAC && USB_WORK_MODE_HAS_TARGET_CDC_ECM)
 #define ECM_BRIDGE_USBFS_MPS            32u
 #else
 #define ECM_BRIDGE_USBFS_MPS            64u
@@ -58,13 +73,14 @@ static uint16_t ecm_usbd_packet_size(void)
 /* Host-side ECM communication interface number on the USBLIB controller:
  *   IF0-IF1: CDC ACM
  *   IF2-IF3: CDC ECM (host side)
- * So host-side ECM comm interface is IF2.
- * ECM-only modes (no host ACM) keep the ECM at IF0/IF1. */
-#if USB_WORK_MODE_HAS_HOST_ACM_AND_ECM
-#define ECM_BRIDGE_HOST_COMM_IF         2u
-#else
-#define ECM_BRIDGE_HOST_COMM_IF         0u
-#endif
+ * So combined ACM+ECM uses IF2; ECM-only modes (and UAC+ECM) keep ECM at
+ * IF0/IF1.  Follows the active mode so one runtime image works for both. */
+static uint8_t ecm_host_combined_mode(void)
+{
+    return (uint8_t)(USB_ModeConfig_ActiveModeHasHostCdcAcm() &&
+                     USB_ModeConfig_ActiveModeHasHostCdcEcm());
+}
+#define ECM_BRIDGE_HOST_COMM_IF (ecm_host_combined_mode() ? 2u : 0u)
 #define ECM_BRIDGE_LINK_SPEED_BPS       12000000u
 #define ECM_ETH_TYPE_IPV4               0x0800u
 #define ECM_ETH_TYPE_VLAN               0x8100u
@@ -133,7 +149,9 @@ typedef struct {
 } ECM_Frame_t;
 
 typedef struct {
-    ECM_Frame_t frames[ECM_BRIDGE_QUEUE_DEPTH];
+    /* Storage is supplied by the owner so queues can have different depths. */
+    ECM_Frame_t *frames;
+    uint8_t depth;
     volatile uint8_t rd;
     volatile uint8_t wr;
     volatile uint8_t count;
@@ -199,11 +217,40 @@ static void queue_clear(ECM_FrameQueue_t *queue);
 static void put_be16(uint8_t *data, uint16_t value);
 static void put_u16(uint8_t *data, uint16_t value);
 
-static ECM_FrameQueue_t g_target_to_host;
-static ECM_RxFrame_t g_host_rx_frame;
+/* Priority queue for frames injected by firmware/BLE-Eth toward the target PC.
+ * These frames used to share g_host_to_target with the bulk Host->Target
+ * stream. Under ECM bulk load that queue is deliberately kept almost full by
+ * the host, so a BLE-Eth message split into MSS + tail segments lost the tail
+ * (the retry window could not free a slot while a 1514 B bulk frame was in
+ * flight) and the TCP stream silently lost 16 bytes. A separate queue drained
+ * ahead of the bulk stream isolates tunnel traffic from bulk congestion; the
+ * bulk queue keeps its own reserved slot for ARP/ICMP/DHCP replies. */
+/* Three slots hold a burst of three MSS-sized tunnel segments.  A fourth
+ * slot never helped a BLE send window larger than that (BLE_Eth retries
+ * through ECM_Bridge_Poll()), and its 1516 bytes pushed the runtime-profile
+ * image past the top of RAM. */
+#define ECM_BRIDGE_PRIO_QUEUE_DEPTH     3u
+
+static RAM_LANE_ECM ECM_Frame_t g_target_to_host_frames[ECM_BRIDGE_QUEUE_DEPTH];
+static ECM_FrameQueue_t g_target_to_host = {
+    .frames = g_target_to_host_frames,
+    .depth = ECM_BRIDGE_QUEUE_DEPTH,
+};
+static RAM_LANE_ECM ECM_RxFrame_t g_host_rx_frame;
 #if USB_WORK_MODE_COMPILES_TARGET_CDC_ECM
-static ECM_FrameQueue_t g_host_to_target;
-static ECM_RxFrame_t g_target_rx_frame;
+static RAM_LANE_ECM ECM_Frame_t g_host_to_target_frames[ECM_BRIDGE_QUEUE_DEPTH];
+static ECM_FrameQueue_t g_host_to_target = {
+    .frames = g_host_to_target_frames,
+    .depth = ECM_BRIDGE_QUEUE_DEPTH,
+};
+static RAM_LANE_ECM ECM_Frame_t g_prio_to_target_frames[ECM_BRIDGE_PRIO_QUEUE_DEPTH];
+static ECM_FrameQueue_t g_prio_to_target = {
+    .frames = g_prio_to_target_frames,
+    .depth = ECM_BRIDGE_PRIO_QUEUE_DEPTH,
+};
+/* Queue the current partial frame belongs to (bulk or priority). */
+static ECM_FrameQueue_t *g_target_tx_cur = &g_host_to_target;
+static RAM_LANE_ECM ECM_RxFrame_t g_target_rx_frame;
 static uint16_t g_target_tx_offset;
 static uint16_t g_target_tx_gen;
 static uint8_t g_target_zlp_pending;
@@ -215,6 +262,11 @@ static uint8_t g_host_zlp_pending;
 static uint8_t g_host_notify_state;
 static uint32_t g_host_notify_last_send_ms;  /* Timestamp of last notification send */
 static uint32_t g_host_notify_hold_until_ms; /* Keep link down until this timestamp */
+#if USB_WORK_MODE_COMPILES_HOST_ACM_AND_ECM
+/* Set when EP6 OUT was left NAKed because the target-bound queue is
+ * full (USB backpressure); cleared on re-arm / link reset. */
+volatile uint8_t g_host_ep6_rx_held = 0;
+#endif
 
 /* Host OSes only restart DHCP when the carrier loss lasts long enough for
  * their link debounce to fire. A single notification slot (~50 ms) is too
@@ -260,8 +312,32 @@ static uint32_t g_target_reenum_at_ms;
 
 /* Diagnostic variables moved to after #endif (always defined, see bottom of file) */
 
-extern uint8_t ECM_USBD_INT_BUSY;
-extern uint8_t ECM_USBD_BULK_IN_BUSY;
+extern uint8_t USBD_Endp1_Busy;
+extern uint8_t USBD_Endp2_Busy;
+extern uint8_t USBD_Endp3_Busy;
+extern uint8_t USBD_Endp6_Busy;
+
+/* Host ECM endpoint abstraction: combined ACM+ECM puts ECM on EP2 (INT) and
+ * EP6 (bulk, both directions); ECM-only / UAC+ECM use EP1 and EP3. */
+static uint8_t ecm_usbd_int_endp(void)
+{
+    return ecm_host_combined_mode() ? ENDP2 : ENDP1;
+}
+
+static uint8_t ecm_usbd_bulk_in_endp(void)
+{
+    return ecm_host_combined_mode() ? ENDP6 : ENDP3;
+}
+
+static uint8_t ecm_usbd_int_busy(void)
+{
+    return ecm_host_combined_mode() ? USBD_Endp2_Busy : USBD_Endp1_Busy;
+}
+
+static uint8_t ecm_usbd_bulk_in_busy(void)
+{
+    return ecm_host_combined_mode() ? USBD_Endp6_Busy : USBD_Endp3_Busy;
+}
 
 /* Callback invoked when target frame data is pushed to BLE.
    Set by peripheral.c to trigger BLE TX event. */
@@ -487,7 +563,7 @@ static uint8_t handle_icmp_packet(const uint8_t *frame, uint16_t frame_len)
     const uint8_t *icmp;
     uint16_t icmp_len;
     uint8_t icmp_type;
-    static uint8_t reply[1514];
+    static RAM_LANE_ECM uint8_t reply[ECM_BRIDGE_MTU_FRAME_SIZE];
     uint16_t off;
     uint16_t ip_start;
     uint16_t icmp_start;
@@ -542,9 +618,10 @@ static uint8_t handle_icmp_packet(const uint8_t *frame, uint16_t frame_len)
     uint8_t is_our_ip = 0;
 
     /* Check against all configured IP addresses */
-    if (memcmp(dst_ip, ecm_host_ip, 4) == 0 ||
-        memcmp(dst_ip, ecm_dev_ip, 4) == 0 ||
-        memcmp(dst_ip, ecm_target_host_ip, 4) == 0 ||
+    /* Only terminate pings addressed to the device's own virtual IPs.
+     * Echo requests for the host (.1) or the target PC (.2) are real
+     * traffic: forward them so the bridge stays transparent. */
+    if (memcmp(dst_ip, ecm_dev_ip, 4) == 0 ||
         memcmp(dst_ip, ecm_target_dev_ip, 4) == 0) {
         is_our_ip = 1;
     }
@@ -627,7 +704,9 @@ static uint8_t handle_icmp_packet(const uint8_t *frame, uint16_t frame_len)
     put_be16(&reply[ip_start + 10], chk);
 
     USB_DEBUG("ICMP Echo Reply queued, len=%d\r\n", off);
-    queue_clear(&g_target_to_host);
+    /* Never flush g_target_to_host here: it carries the opposite-direction
+     * data stream, and clearing it aborts the in-flight frame. The
+     * reserved slot in the queue makes room for this reply instead. */
     queue_push(&g_target_to_host, reply, off);
     return 1;
 }
@@ -646,7 +725,7 @@ static uint8_t handle_dhcp_packet(const uint8_t *frame, uint16_t frame_len)
     uint8_t dhcp_msg_type;
     uint8_t requested_ip[4];
     uint8_t has_requested_ip = 0;
-    static uint8_t reply[576];  /* DHCP response buffer (min DHCP: 14+20+8+240=282, with options ~350) */
+    static RAM_LANE_ECM uint8_t reply[ECM_DHCP_REPLY_MAX];  /* 342 bytes used (14+20+8+300) */
     uint16_t off;
     uint16_t dhcp_off;
     uint16_t udp_payload_len;
@@ -1016,7 +1095,9 @@ static uint8_t handle_dhcp_packet(const uint8_t *frame, uint16_t frame_len)
     g_dhcp_led_mode = 12;  /* DHCP ACK queued - pause 1s, on 5s */
     /* Flush any stale frames before queuing DHCP reply to ensure
        the reply is sent immediately without being blocked by old frames. */
-    queue_clear(&g_target_to_host);
+    /* Never flush g_target_to_host here: it carries the opposite-direction
+     * data stream, and clearing it aborts the in-flight frame. The
+     * reserved slot in the queue makes room for this reply instead. */
     queue_push(&g_target_to_host, reply, off);
     return 1;
 }
@@ -1033,7 +1114,7 @@ static uint8_t handle_target_icmp_packet(const uint8_t *frame, uint16_t frame_le
     const uint8_t *icmp;
     uint16_t icmp_len;
     uint8_t icmp_type;
-    static uint8_t reply[1514];
+    static RAM_LANE_ECM uint8_t reply[ECM_BRIDGE_MTU_FRAME_SIZE];
     uint16_t off;
     uint16_t ip_start;
     uint16_t icmp_start;
@@ -1088,9 +1169,10 @@ static uint8_t handle_target_icmp_packet(const uint8_t *frame, uint16_t frame_le
     uint8_t is_our_ip = 0;
 
     /* Check against all configured IP addresses */
-    if (memcmp(dst_ip, ecm_host_ip, 4) == 0 ||
-        memcmp(dst_ip, ecm_dev_ip, 4) == 0 ||
-        memcmp(dst_ip, ecm_target_host_ip, 4) == 0 ||
+    /* Only terminate pings addressed to the device's own virtual IPs.
+     * Echo requests for the host (.1) or the target PC (.2) are real
+     * traffic: forward them so the bridge stays transparent. */
+    if (memcmp(dst_ip, ecm_dev_ip, 4) == 0 ||
         memcmp(dst_ip, ecm_target_dev_ip, 4) == 0) {
         is_our_ip = 1;
     }
@@ -1173,7 +1255,7 @@ static uint8_t handle_target_icmp_packet(const uint8_t *frame, uint16_t frame_le
     put_be16(&reply[ip_start + 10], chk);
 
     USB_DEBUG("Target ICMP Echo Reply queued, len=%d\r\n", off);
-    queue_clear(&g_host_to_target);
+    /* Never flush g_host_to_target here (see handle_icmp_packet). */
     queue_push(&g_host_to_target, reply, off);
     return 1;
 }
@@ -1192,7 +1274,7 @@ static uint8_t handle_target_dhcp_packet(const uint8_t *frame, uint16_t frame_le
     uint8_t dhcp_msg_type;
     uint8_t requested_ip[4];
     uint8_t has_requested_ip = 0;
-    static uint8_t reply[576];  /* DHCP response buffer */
+    static RAM_LANE_ECM uint8_t reply[ECM_DHCP_REPLY_MAX];  /* 342 bytes used (14+20+8+300) */
     uint16_t off;
     uint16_t ip_start;
     uint16_t udp_start;
@@ -1564,7 +1646,7 @@ static uint8_t handle_target_dhcp_packet(const uint8_t *frame, uint16_t frame_le
               ecm_target_dev_ip[0], ecm_target_dev_ip[1],
               ecm_target_dev_ip[2], ecm_target_dev_ip[3]);
 
-    queue_clear(&g_host_to_target);
+    /* Never flush g_host_to_target here (see handle_icmp_packet). */
     uint8_t push_result = queue_push(&g_host_to_target, reply, off);
     USB_DEBUG("  Queue push: %s\r\n", push_result ? "OK" : "FAIL");
     if (nak) {
@@ -1724,16 +1806,30 @@ static uint8_t handle_host_control_frame(const uint8_t *frame, uint16_t frame_le
     USB_DEBUG("HCF: First 8 bytes: %02X %02X %02X %02X %02X %02X %02X %02X\r\n",
               payload[0], payload[1], payload[2], payload[3],
               payload[4], payload[5], payload[6], payload[7]);
+    g_ecm_ch9329_resp_len = 0;
     g_ecm_bridge_processing_ch9329 = 1;
     CH9329_RxBuffer_Add((uint8_t *)payload, payload_len);
     g_ecm_bridge_processing_ch9329 = 0;
 
-    /* Pop the CH9329 response (generated synchronously by the parser) and
+    /* Take the response captured synchronously by CH9329_SendResponse and
      * wrap it in Ethernet/IPv4/TCP so it comes back to the host through
-     * the ECM bridge's bulk IN endpoint. */
+     * the ECM bridge's bulk IN endpoint. Do not touch resp_queue here: in
+     * ACM+ECM / ECM-only modes that queue can hold unrelated (boot-time or
+     * USB-ACM-bound) responses and a FIFO pop would return a stale reply. */
     Resp_Report_t resp;
-    if (Queue_Pop_Response(&resp)) {
-        static uint8_t out_frame[ECM_BRIDGE_MTU_FRAME_SIZE];  /* static: avoid stack overflow */
+    uint8_t have_resp = 0;
+    if (g_ecm_ch9329_resp_len > 0) {
+        uint8_t rlen = g_ecm_ch9329_resp_len;
+        if (rlen > sizeof(resp.data)) {
+            rlen = sizeof(resp.data);
+        }
+        memcpy(resp.data, g_ecm_ch9329_resp_buf, rlen);
+        resp.len = rlen;
+        g_ecm_ch9329_resp_len = 0;
+        have_resp = 1;
+    }
+    if (have_resp) {
+        static RAM_LANE_ECM uint8_t out_frame[ECM_CH9329_TCP_REPLY_MAX];  /* static: avoid stack overflow; 54 B headers + up to 64 B response */
         uint16_t off = 0;
 
         /* Ethernet header: src←dst, dst←src (reverse direction) */
@@ -1815,25 +1911,20 @@ static uint8_t queue_push(ECM_FrameQueue_t *queue, const uint8_t *data, uint16_t
     }
 
     irq = ecm_irq_save();
-    if (queue->count >= ECM_BRIDGE_QUEUE_DEPTH) {
+    if (queue->count >= queue->depth) {
+        /* Never flush queued frames to make room: that used to drop two
+         * frames and bump the generation (aborting the in-flight frame).
+         * With RX backpressure the queue is only full when the consumer
+         * cannot keep up; drop just the new frame and report it. */
         queue->overflow++;
-        if (queue->in_flight) {
-            /* The head frame is being transmitted right now. Overwriting it
-             * would emit a spliced frame; drop the new one and report the
-             * failure to the caller instead. */
-            ecm_irq_restore(irq);
-            return 0;
-        }
-        /* No frame in flight: the queued data is stale, flush it. */
-        queue->rd = queue->wr;
-        queue->count = 0;
-        queue->gen++;
+        ecm_irq_restore(irq);
+        return 0;
     }
 
     memcpy(queue->frames[queue->wr].data, data, len);
     queue->frames[queue->wr].len = len;
     queue->wr++;
-    if (queue->wr >= ECM_BRIDGE_QUEUE_DEPTH) {
+    if (queue->wr >= queue->depth) {
         queue->wr = 0;
     }
     queue->count++;
@@ -1880,7 +1971,8 @@ static uint16_t queue_generation(ECM_FrameQueue_t *queue)
  * chunk->data while holding the queue lock, and mark the head as in flight.
  * Returns 0 when the queue is empty. */
 static uint8_t queue_tx_load(ECM_FrameQueue_t *queue, uint16_t offset,
-                             uint8_t zlp_pending, ECM_TxChunk_t *chunk)
+                             uint8_t zlp_pending, uint16_t max_chunk,
+                             ECM_TxChunk_t *chunk)
 {
     uint32_t irq = ecm_irq_save();
     uint8_t ok = 0;
@@ -1903,6 +1995,14 @@ static uint8_t queue_tx_load(ECM_FrameQueue_t *queue, uint16_t offset,
         }
         else if (offset < frame->len) {
             uint16_t len = (uint16_t)(frame->len - offset);
+            /* Never hand the controller a packet larger than the endpoint's
+             * wMaxPacketSize: a 64-byte write on the Target ECM's 32-byte
+             * EP7 is sent as one oversized packet, xHCI reports babble
+             * (-EOVERFLOW) and disables the port ("disabled by hub (EMI?)").
+             * Size the chunk to the transport that will carry it. */
+            if (len > max_chunk) {
+                len = max_chunk;
+            }
             if (len > sizeof(chunk->data)) {
                 len = sizeof(chunk->data);
             }
@@ -1931,7 +2031,7 @@ static uint8_t queue_tx_complete(ECM_FrameQueue_t *queue, const ECM_TxChunk_t *c
         queue->gen == chunk->gen &&
         chunk->head == &queue->frames[queue->rd]) {
         queue->rd++;
-        if (queue->rd >= ECM_BRIDGE_QUEUE_DEPTH) {
+        if (queue->rd >= queue->depth) {
             queue->rd = 0;
         }
         queue->count--;
@@ -2101,10 +2201,32 @@ static uint8_t make_notification(uint8_t state, uint8_t interface, uint8_t *pack
 }
 
 #if USB_WORK_MODE_COMPILES_TARGET_CDC_ECM
+/* Mode 5 (Target UAC + Target ECM): UAC owns EP5 IN / EP6 OUT and IF4-IF6, so
+ * the Target ECM notification moves to EP6 IN (idle IN direction of EP6) and
+ * the control interface to IF7.  All other Target-ECM modes keep EP5 + IF4. */
+static uint8_t ecm_target_notify_endp(void)
+{
+    return (uint8_t)((USB_ModeConfig_ActiveModeHasTargetUac() &&
+                      USB_ModeConfig_ActiveModeHasTargetCdcEcm()) ? DEF_UEP6 : DEF_UEP5);
+}
+
+static uint8_t ecm_target_comm_if(void)
+{
+    uint8_t if_num = ECM_BRIDGE_TARGET_COMM_IF;
+    if (USB_ModeConfig_ActiveModeHasTargetCdcAcm()) {
+        if_num = (uint8_t)(if_num + 2u);
+    }
+    if (USB_ModeConfig_ActiveModeHasTargetUac()) {
+        if_num = (uint8_t)(if_num + 3u);
+    }
+    return if_num;
+}
+
 static void poll_target_notification(void)
 {
     uint8_t packet[16];
     uint8_t len;
+    uint8_t notify_ep;
     uint32_t now = systick_ms;
 
     if (g_target_notify_state == 0) {
@@ -2115,15 +2237,17 @@ static void poll_target_notification(void)
         return;
     }
 
-    USB_DEBUG("ECM: notif state=%d busy=%d\r\n",
-              g_target_notify_state, USBFS_Endp_Busy[DEF_UEP5]);
+    notify_ep = ecm_target_notify_endp();
 
-    if (USBFS_Endp_Busy[DEF_UEP5] != 0) {
+    USB_DEBUG("ECM: notif state=%d busy=%d\r\n",
+              g_target_notify_state, USBFS_Endp_Busy[notify_ep]);
+
+    if (USBFS_Endp_Busy[notify_ep] != 0) {
         return;
     }
 
-    len = make_notification(g_target_notify_state, ECM_BRIDGE_TARGET_COMM_IF, packet);
-    if (len > 0 && USBFS_Endp_DataUp(DEF_UEP5, packet, len, DEF_UEP_CPY_LOAD) == READY) {
+    len = make_notification(g_target_notify_state, ecm_target_comm_if(), packet);
+    if (len > 0 && USBFS_Endp_DataUp(notify_ep, packet, len, DEF_UEP_CPY_LOAD) == READY) {
         USB_DEBUG("ECM: notif sent state=%d len=%d\r\n", g_target_notify_state, len);
         g_target_notify_tx_count++;
         if (g_target_notify_state == ECM_NOTIFY_DOWN) {
@@ -2165,7 +2289,7 @@ static void poll_host_notification(void)
     uint8_t packet[16];
     uint8_t len;
 
-    if (g_host_notify_state == 0 || ECM_USBD_INT_BUSY != 0) {
+    if (g_host_notify_state == 0 || ecm_usbd_int_busy() != 0) {
         return;
     }
 
@@ -2184,7 +2308,7 @@ static void poll_host_notification(void)
     }
 
     len = make_notification(g_host_notify_state, ECM_BRIDGE_HOST_COMM_IF, packet);
-    if (len > 0 && USBD_ENDPx_DataUp(ECM_USBD_INT_ENDP, packet, len) == USB_SUCCESS) {
+    if (len > 0 && USBD_ENDPx_DataUp(ecm_usbd_int_endp(), packet, len) == USB_SUCCESS) {
         g_host_notify_last_send_ms = now;
         if (g_host_notify_state == 1) {
             g_host_notify_state = 2;
@@ -2235,7 +2359,7 @@ static void poll_target_tx(void)
     /* A partial frame offset belongs to the queue generation it was started
      * in. If the queue was cleared in between, restart at the new head. */
     if ((g_target_tx_offset != 0 || g_target_zlp_pending) &&
-        queue_generation(&g_host_to_target) != g_target_tx_gen) {
+        queue_generation(g_target_tx_cur) != g_target_tx_gen) {
         g_target_tx_offset = 0;
         g_target_zlp_pending = 0;
     }
@@ -2246,8 +2370,20 @@ static void poll_target_tx(void)
         return;
     }
 
-    if (!queue_tx_load(&g_host_to_target, g_target_tx_offset,
-                       g_target_zlp_pending, &chunk)) {
+    /* Finish a frame already in flight on its own queue; at a frame boundary
+     * serve the priority queue first. BLE-Eth tunnel frames must not wait
+     * behind the bulk Host->Target stream, whose queue is kept nearly full
+     * by host backpressure while an echo runs. */
+    if (g_target_tx_offset == 0 && !g_target_zlp_pending) {
+        if (g_prio_to_target.count > 0) {
+            g_target_tx_cur = &g_prio_to_target;
+        } else {
+            g_target_tx_cur = &g_host_to_target;
+        }
+    }
+
+    if (!queue_tx_load(g_target_tx_cur, g_target_tx_offset,
+                       g_target_zlp_pending, ECM_BRIDGE_USBFS_MPS, &chunk)) {
         g_target_tx_offset = 0;
         g_target_zlp_pending = 0;
         return;
@@ -2258,7 +2394,7 @@ static void poll_target_tx(void)
         if (USBFS_Endp_DataUp(DEF_UEP7, chunk.data, 0, DEF_UEP_CPY_LOAD) == READY) {
             g_target_zlp_pending = 0;
             g_target_tx_offset = 0;
-            queue_tx_complete(&g_host_to_target, &chunk);
+            queue_tx_complete(g_target_tx_cur, &chunk);
         }
         return;
     }
@@ -2271,7 +2407,7 @@ static void poll_target_tx(void)
             }
             else {
                 g_target_tx_offset = 0;
-                queue_tx_complete(&g_host_to_target, &chunk);
+                queue_tx_complete(g_target_tx_cur, &chunk);
             }
         }
     }
@@ -2317,13 +2453,13 @@ static void poll_host_tx(void)
         g_host_zlp_pending = 0;
     }
 
-    if (ECM_USBD_BULK_IN_BUSY != 0) {
+    if (ecm_usbd_bulk_in_busy() != 0) {
         g_ecm_tx_state = 3;
         return;
     }
 
     if (!queue_tx_load(&g_target_to_host, g_host_tx_offset,
-                       g_host_zlp_pending, &chunk)) {
+                       g_host_zlp_pending, ecm_usbd_packet_size(), &chunk)) {
         g_host_tx_offset = 0;
         g_host_zlp_pending = 0;
         return;
@@ -2333,12 +2469,12 @@ static void poll_host_tx(void)
     static uint8_t tx_count = 0;
     if ((++tx_count & 0x0F) == 0) {
         USB_DEBUG("ECM TX len=%d busy=%d if_active=%d\r\n", chunk.frame_len,
-                   ECM_USBD_BULK_IN_BUSY, g_host_ecm_data_if_active);
+                   ecm_usbd_bulk_in_busy(), g_host_ecm_data_if_active);
     }
 
     if (chunk.zlp) {
         g_ecm_tx_state = 2;
-        if (USBD_ENDPx_DataUp(ECM_USBD_BULK_IN_ENDP, chunk.data, 0) == USB_SUCCESS) {
+        if (USBD_ENDPx_DataUp(ecm_usbd_bulk_in_endp(), chunk.data, 0) == USB_SUCCESS) {
             g_ecm_tx_count++;
             g_host_zlp_pending = 0;
             g_host_tx_offset = 0;
@@ -2350,7 +2486,7 @@ static void poll_host_tx(void)
         return;
     }
 
-    if (USBD_ENDPx_DataUp(ECM_USBD_BULK_IN_ENDP, chunk.data, chunk.len) == USB_SUCCESS) {
+    if (USBD_ENDPx_DataUp(ecm_usbd_bulk_in_endp(), chunk.data, chunk.len) == USB_SUCCESS) {
         g_ecm_tx_count++;
         g_ecm_tx_state = 2;  /* success */
         g_host_tx_offset = (uint16_t)(g_host_tx_offset + chunk.len);
@@ -2458,6 +2594,8 @@ static void poll_target_reenum(void)
 
         /* Frames queued for the old session carry stale addressing. */
         queue_clear(&g_host_to_target);
+        queue_clear(&g_prio_to_target);
+        g_target_tx_cur = &g_host_to_target;
         rx_frame_clear(&g_target_rx_frame);
         g_target_tx_offset = 0;
         g_target_zlp_pending = 0;
@@ -2484,6 +2622,22 @@ static void bridge_load_ip_config(void)
     ECM_IPConfig_GetTargetDevIP(ecm_target_dev_ip);
 }
 
+void ECM_Bridge_HostLinkReset(void)
+{
+    /* Called from USBD SET_INTERFACE(IF3) when the host changes the Host ECM
+     * data interface alt setting.  The endpoint status writes cancel any
+     * armed-but-uncompleted EP6 transfer without a completion interrupt, so
+     * drop the staging state and partial frame; resetting the GARP flag makes
+     * the next alt=1 activation announce the link again. */
+    g_host_tx_offset = 0;
+    g_host_zlp_pending = 0;
+    g_host_garp_sent = 0;
+    rx_frame_clear(&g_host_rx_frame);
+#if USB_WORK_MODE_COMPILES_HOST_ACM_AND_ECM
+    g_host_ep6_rx_held = 0;
+#endif
+}
+
 void ECM_Bridge_Init(void)
 {
     bridge_load_ip_config();
@@ -2507,6 +2661,8 @@ void ECM_Bridge_Init(void)
      * Without an active tunnel the contents are stale bridge frames. */
     if (!BLE_Eth_HasActiveTunnel() && !BLE_Eth_HasActiveOrPendingConnection()) {
         queue_clear(&g_host_to_target);
+        queue_clear(&g_prio_to_target);
+        g_target_tx_cur = &g_host_to_target;
         g_target_tx_offset = 0;
         g_target_zlp_pending = 0;
     }
@@ -2517,6 +2673,9 @@ void ECM_Bridge_Init(void)
     g_host_notify_state = 1;
     g_host_garp_sent = 0;
     g_host_ecm_data_if_active = 0;
+#if USB_WORK_MODE_COMPILES_HOST_ACM_AND_ECM
+    g_host_ep6_rx_held = 0;
+#endif
 
     USB_DEBUG("ECM init done\r\n");
     USB_DEBUG("Network config:\r\n");
@@ -2540,6 +2699,8 @@ void ECM_Bridge_InitTarget(void)
 
 #if USB_WORK_MODE_COMPILES_TARGET_CDC_ECM
     queue_clear(&g_host_to_target);
+    queue_clear(&g_prio_to_target);
+    g_target_tx_cur = &g_host_to_target;
     /* Frames for the Mac were produced by the old target session; reset the
        matching transport offsets along with the queue. */
     queue_clear(&g_target_to_host);
@@ -2567,6 +2728,12 @@ void ECM_Bridge_InitTarget(void)
            without SET_INTERFACE. Without this, EP7 RX stays in NAK state and
            Target PC's bulk OUT (ARP requests etc.) is silently dropped. */
         USBFSD->UEP7_RX_CTRL = USBFS_UEP_R_RES_ACK;
+#if USB_WORK_MODE_COMPILES_HOST_ACM_AND_ECM || USB_WORK_MODE_COMPILES_TARGET_UAC
+        {
+            extern volatile uint8_t g_target_ep7_rx_held;
+            g_target_ep7_rx_held = 0;
+        }
+#endif
     }
 
     USB_DEBUG("ECM target init done: %d.%d.%d.%d / %d.%d.%d.%d\r\n",
@@ -2656,8 +2823,9 @@ void ECM_Bridge_UpdateIPConfig(void)
 
 uint8_t ECM_Bridge_SendRawFrame(const uint8_t *data, uint16_t len)
 {
-    /* Queue raw Ethernet frame directly to host_to_target (target PC),
-       bypassing CH9329 protocol handler. Used by BLE-Eth TCP frame injection. */
+    /* Queue raw Ethernet frame for the target PC (bypassing the CH9329
+       protocol handler). Used by BLE-Eth tunnel frame injection. Goes to the
+       priority queue so ECM bulk traffic cannot delay or drop it. */
     USB_DEBUG("ECM send: len=%d\r\n", len);
     if (len > 0 && len <= 54) {
         USB_DEBUG("  First 16: ");
@@ -2666,7 +2834,7 @@ uint8_t ECM_Bridge_SendRawFrame(const uint8_t *data, uint16_t len)
         }
         USB_DEBUG("\r\n");
     }
-    uint8_t ok = queue_push(&g_host_to_target, data, len);
+    uint8_t ok = queue_push(&g_prio_to_target, data, len);
     USB_DEBUG("  q: %s\r\n", ok ? "OK" : "FAIL");
     return ok;
 }
@@ -2756,6 +2924,67 @@ static uint8_t handle_target_frame(const uint8_t *frame, uint16_t frame_len)
 }
 #endif
 
+/* USB flow control -------------------------------------------------------
+ * Each direction of the bridge has a single small frame queue drained at the
+ * 32-byte bulk MPS.  Instead of dropping frames when the consumer cannot
+ * keep up, the bulk RX endpoint is left NAKed so the host's USB stack backs
+ * off (URBs wait, TCP throttles) until the queue drains.  One slot stays
+ * reserved for firmware-generated frames so control replies / BLE-Eth frames
+ * still get through under load. */
+uint8_t ECM_Bridge_HostRxCanAccept(void)
+{
+#if USB_WORK_MODE_COMPILES_TARGET_CDC_ECM
+    return (g_host_to_target.count <= ECM_BRIDGE_RX_ARM_LIMIT) ? 1u : 0u;
+#else
+    return 1u;
+#endif
+}
+
+uint8_t ECM_Bridge_TargetRxCanAccept(void)
+{
+    return (g_target_to_host.count <= ECM_BRIDGE_RX_ARM_LIMIT) ? 1u : 0u;
+}
+
+#if USB_WORK_MODE_COMPILES_HOST_ACM_AND_ECM
+/* Called from EP6_OUT_Callback() (USBLIB ISR, host-facing bulk OUT) after the
+ * received packet has been processed: re-arm EP6 OUT to accept more, or
+ * leave it NAKed while the target-bound queue is full. */
+void ECM_Bridge_HostRxArmOrHold(void)
+{
+    if (ECM_Bridge_HostRxCanAccept()) {
+        g_host_ep6_rx_held = 0;
+        SetEPRxCount(ENDP6, 32);
+        SetEPRxValid(ENDP6);
+    }
+    else {
+        /* The endpoint stays in ACK after an OUT completion unless the
+         * firmware changes R_RES, so leaving it untouched does not hold
+         * anything: the next packet would be ACKed into the same buffer.
+         * Explicitly NAK until poll_host_rx_flow() re-arms it. */
+        g_host_ep6_rx_held = 1;
+        SetEPRxStatus(ENDP6, EP_RX_NAK);
+    }
+}
+
+static void poll_host_rx_flow(void)
+{
+    uint32_t irq;
+
+    if (!g_host_ep6_rx_held || !ECM_Bridge_HostRxCanAccept()) {
+        return;
+    }
+    irq = ecm_irq_save();
+    if (g_host_ep6_rx_held && ECM_Bridge_HostRxCanAccept()) {
+        g_host_ep6_rx_held = 0;
+        SetEPRxCount(ENDP6, 32);
+        SetEPRxValid(ENDP6);
+    }
+    ecm_irq_restore(irq);
+}
+#else
+#define poll_host_rx_flow() ((void)0)
+#endif
+
 void ECM_Bridge_Poll(void)
 {
     poll_host_reenum();
@@ -2768,9 +2997,26 @@ void ECM_Bridge_Poll(void)
     poll_target_tx();
 #endif
     poll_host_tx();
+    poll_host_rx_flow();
+#if USB_WORK_MODE_COMPILES_TARGET_CDC_ECM && (USB_WORK_MODE_COMPILES_HOST_ACM_AND_ECM || USB_WORK_MODE_COMPILES_TARGET_UAC)
+    USBFS_ECM_RxFlowPoll();
+#endif
 }
 
 #endif /* USB_WORK_MODE_COMPILES_BRIDGE_ECM */
+
+#if USB_WORK_MODE_COMPILES_HOST_ACM_AND_ECM
+extern uint8_t USBD_Endp6_Busy;
+
+volatile uint32_t g_host_ep6_out_irq_count = 0;
+volatile uint32_t g_host_ep6_rx_rearm_count = 0;
+volatile uint32_t g_host_ep6_tx_recover_count = 0;
+
+uint16_t ECM_Bridge_HostEp6RegSnapshot(void)
+{
+    return _GetENDPOINT(ENDP6);
+}
+#endif
 
 /* Diagnostic/debug variables — always defined so other files can reference
  * them even when COMPILES_BRIDGE_ECM=0. When ECM is not compiled they stay
@@ -2794,3 +3040,5 @@ volatile uint16_t g_target_dhcp_nak_count = 0;
  * Set to 1 when about to call CH9329_RxBuffer_Add, cleared after response is handled.
  * Used to prevent race conditions with USB queue processing of CH9329 responses. */
 volatile uint8_t g_ecm_bridge_processing_ch9329 = 0;
+uint8_t g_ecm_ch9329_resp_buf[64];
+uint8_t g_ecm_ch9329_resp_len = 0;

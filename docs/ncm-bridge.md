@@ -29,12 +29,15 @@ Two flags are load-bearing:
   the SD-card selector, while `version == 3` adds the BOOT-button factory
   reset, the PC7 PWM status LED and the `KeyMod` BLE name. A v1 image on v3
   silicon drives pins that belong to something else.
-- `USB_WORK_MODE_RUNTIME_PROFILES=0`. Leaving it at 1 compiles every bridge's
-  descriptors into the image and overflows RAM at link time (`.bss` reaches
-  `0x2001394F` against a `0x2000F800` stack). `build.sh` now forces it to 0 for
-  any bridge work mode — NCM and ECM both — the same value `build.yml` passes,
-  and prints a note when it does; pass
-  `--make-arg USB_WORK_MODE_RUNTIME_PROFILES=1` to opt out.
+- `USB_WORK_MODE_RUNTIME_PROFILES=0`. It used to overflow RAM at link time
+  (`.bss` reached `0x2001394F` against a `0x2000F800` stack). Since 2026-12-28
+  the mode-exclusive buffers live in shared overlay lanes
+  (`HAL/Link_overlay.ld` + `APP/include/ram_lanes.h`), so a `RUNTIME_PROFILES=1`
+  mode 8 image links: FLASH 268,416 B, data + overlay + bss 61,768 B with
+  1,720 B below the 2 KB stack. `build.sh` still defaults the flag to 0 for any
+  bridge work mode — NCM and ECM both — to match `build.yml`, because runtime
+  mode switching still has non-RAM blockers (`docs/cdc-ecm-vs-cdc-ncm.md` §6);
+  pass `--make-arg USB_WORK_MODE_RUNTIME_PROFILES=1` to opt out.
 
 With both, the image is 231 324 B of flash and `.bss` ends at `0x2000EA58`, leaving a 3 496 B
 malloc arena below the stack at `0x2000F800`. Read those numbers off
@@ -375,7 +378,7 @@ channel (`0x33`, sub-command `0x10` for the host side, `0x13` for the bridge).
 | 20..27 | device IP, host IP |
 | 28..55 | u16 counters: `ep3_rx_pkts`, `ntb_sig_ok`, `ntb_sig_bad`, `ntb_parsed`, `host_frames`, `arp_req`, `arp_match`, `arp_reply`, `icmp_echo`, `dhcp_offer`, `tx_sent`, `zlp_sent`, `rx_oflow`, `poll_calls` |
 
-`0x33/0x13`, 38 bytes:
+`0x33/0x13`, 39 bytes:
 
 | Offset | Field |
 |---|---|
@@ -391,7 +394,7 @@ channel (`0x33`, sub-command `0x10` for the host side, `0x13` for the bridge).
 | 14..15 | **`g_portal_hijacked`** — DNS answers spoofed since boot |
 | 16..17 | raw EP5 OUT interrupts (toggle-desync detector) |
 | 18 | current silence-probe interval in seconds (10..120) |
-| 19 | small-frame rescues in the host TX queue, saturating at 255 (was padding) |
+| 19 | small-frame FIFO rescues in the host TX queue, saturating at 255 (was padding) |
 | 20..21 | target TX queue overflow (low 16 bits of the u32 counter) |
 | 22..23 | `poll_skipped` — poll re-entries refused by the guard |
 | 24..25 | duplicate re-arms refused (`dup_blocks`) |
@@ -400,6 +403,7 @@ channel (`0x33`, sub-command `0x10` for the host side, `0x13` for the bridge).
 | 30..31 | liveness probes sent (ARP requests after going quiet) |
 | 32..33 | `unproven` — probes that got no answer from any known address |
 | 34..37 | last source IPv4 the peer was seen speaking from |
+| 38 | small-frame FIFO rescues in the target TX queue, saturating at 255 |
 
 `tog_bad` pairs with the TX watchdog: each `target_ep_resync()` resets the
 expected RX toggle to DATA0, and if the peer is on the other toggle its next
@@ -465,14 +469,15 @@ These are consequences of the design, not bugs to file:
 * **One greeting per power-on.** A replug does not re-arm it (§5).
 * **Saturation drops small packets, in either direction, with or without BLE.**
   Each direction owns a 2-frame queue; TCP keeps it full, so an ICMP request
-  arriving at a full queue is tail-dropped (~5 ms of queue, hence low RTT). The
-  target→host queue keeps one extra reserved slot for frames ≤ 128 B, so
-  replies travelling against the load survive the saturated ring (measured 81 %
-  → 0 % loss); the host→target queue has no slot, so a probe sent *into* the
-  load is still dropped (measured 51 % loss while uploading at 0.554 MiB/s).
-  With the probe in the opposite direction to the load
-  the same link only queues (0–2 % loss, ~200 ms). The radio is not a factor —
-  measured both ways. The mechanism, the measurements and what was tried are in
+  arriving at a full queue is tail-dropped (~5 ms of queue, hence low RTT). Each
+  queue also keeps a reserved FIFO of 6 small frames (≤ 128 B), reachable only
+  while the ring is full and drained first, so control frames (ICMP replies,
+  ARP, bare ACKs, TCP SYN/ACK/FIN/RST) survive a saturated or bursty ring:
+  replies travelling against the load survive (measured 81 % → 0 % loss) and a
+  connect/close burst no longer loses the next connection's SYN (handshake
+  latency 1049 ms → ~5 ms; 2026-12-28). Bulk frames are still dropped while
+  the ring is full — the ring stays at 2 frames by design. The mechanism, the
+  measurements and what was tried are in
   [ncm-tmos-scheduling.md](ncm-tmos-scheduling.md).
 
 ---

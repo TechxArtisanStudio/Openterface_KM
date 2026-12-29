@@ -24,6 +24,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import struct
+import sys
 import time
 from collections import deque
 from dataclasses import dataclass, field
@@ -166,6 +167,83 @@ def _device_matches(discovered, name_hint: str) -> bool:
         return True
 
     return False
+
+
+async def _bluez_disconnect_device(address: str, timeout: float = 2.0) -> bool:
+    """Ask BlueZ to drop any existing connection to ``address`` (Linux only).
+
+    A peripheral stops advertising while a link is up.  A link that outlived
+    its owner (killed process, controller error) therefore makes every scan
+    come back empty.  The helper looks up the connected ``org.bluez.Device1``
+    for this address and calls ``Disconnect()`` on it.  Returns True only when
+    a connected device was found and the request was accepted.  Never raises.
+    """
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        from dbus_fast import BusType, MessageType
+        from dbus_fast.aio import MessageBus
+        from dbus_fast.message import Message
+    except Exception:  # dbus-fast missing (not using the BlueZ backend)
+        return False
+
+    bus = None
+    try:
+        bus = await asyncio.wait_for(
+            MessageBus(bus_type=BusType.SYSTEM).connect(), timeout=timeout
+        )
+        reply = await asyncio.wait_for(
+            bus.call(
+                Message(
+                    destination="org.bluez",
+                    path="/",
+                    interface="org.freedesktop.DBus.ObjectManager",
+                    member="GetManagedObjects",
+                )
+            ),
+            timeout=timeout,
+        )
+        if reply.message_type == MessageType.ERROR:
+            return False
+
+        want = address.upper()
+        target_path = None
+        for path, interfaces in (reply.body[0] or {}).items():
+            props = interfaces.get("org.bluez.Device1")
+            if not props:
+                continue
+            addr = props.get("Address")
+            if addr is None or str(addr.value).upper() != want:
+                continue
+            connected = props.get("Connected")
+            if connected is not None and bool(connected.value):
+                target_path = path
+            break
+
+        if target_path is None:
+            return False
+
+        disconnect_reply = await asyncio.wait_for(
+            bus.call(
+                Message(
+                    destination="org.bluez",
+                    path=target_path,
+                    interface="org.bluez.Device1",
+                    member="Disconnect",
+                )
+            ),
+            timeout=timeout,
+        )
+        return disconnect_reply.message_type != MessageType.ERROR
+    except Exception as exc:  # noqa: BLE001 - cleanup must never break connect()
+        logger.debug("BlueZ connection cleanup failed for %s: %r", address, exc)
+        return False
+    finally:
+        if bus is not None:
+            try:
+                bus.disconnect()
+            except Exception:
+                pass
 
 
 # ---------------------------------------------------------------------------
@@ -762,19 +840,35 @@ class BleEthClient:
             self._set_future_exception_if_pending(future, error)
             self._data_ack_waiters.pop(key, None)
 
+        for key, future in list(self._default_futures.items()):
+            self._set_future_exception_if_pending(future, error)
+            self._default_futures.pop(key, None)
+
+        portal = self._portal_future
+        self._portal_future = None
+        self._set_future_exception_if_pending(portal, error)
+
         self._abort_ecm_ip_requests(error)
 
-    def _handle_ble_disconnect(self):
-        if self._disconnecting:
-            self._state = ConnectionState.DISCONNECTED
-            self._connected_event.clear()
-            self._open_conn_ids.clear()
-            return
-
+    def _reset_session_state(self, reason: str = "BLE disconnected") -> None:
+        """Drop every piece of per-link state so a reconnect starts clean."""
         self._state = ConnectionState.DISCONNECTED
         self._connected_event.clear()
         self._open_conn_ids.clear()
-        self._abort_pending_operations("BLE disconnected")
+        self._data_queues.clear()
+        self._notify_buffer.clear()
+        self._parser = FrameParser(lenient=True, trace=self.trace_frames)
+        self._reassembler = DataReassembler(trace=self.trace_frames)
+        self._info_response = None
+        self._pong_response = None
+        self._abort_pending_operations(reason)
+
+    def _handle_ble_disconnect(self):
+        if self._disconnecting:
+            self._reset_session_state("BLE disconnected")
+            return
+
+        self._reset_session_state("BLE disconnected")
         self._emit_event(
             TunnelEvent(
                 type=TunnelEvent.Type.ERROR,
@@ -783,65 +877,145 @@ class BleEthClient:
         )
         logger.warning("BLE link disconnected unexpectedly.")
 
-    def _ble_disconnected_callback(self, _client):
+    def _ble_disconnected_callback(self, client):
+        # Ignore callbacks from a BleakClient that has already been replaced
+        # or torn down; only the current link may change the session state.
+        if client is not None and client is not self._bleak_client:
+            return
+        # A callback fired while connecting/tearing down (state not yet
+        # CONNECTED) is part of setup or cleanup, not a link loss.
+        if not self._disconnecting and self._state != ConnectionState.CONNECTED:
+            return
         if self._loop is not None:
             self._loop.call_soon_threadsafe(self._handle_ble_disconnect)
         else:
             self._handle_ble_disconnect()
 
+    async def _teardown_bleak_client(
+        self, notify_timeout: float = 0.5, disconnect_timeout: float = 1.5
+    ) -> None:
+        """Close the underlying BLE link and make sure BlueZ releases it.
+
+        Never raises and is bounded by short timeouts: the client reference is
+        dropped first, then stop_notify/disconnect are awaited, and finally
+        BlueZ is asked to drop any connection that is still reported up (for
+        example when the BleakClient was left half-initialised by a cancelled
+        connect, or ``BleakClient.disconnect()`` raised or timed out).
+        """
+        client = self._bleak_client
+        self._bleak_client = None
+        if client is None:
+            return
+
+        if bool(getattr(client, "is_connected", False)):
+            try:
+                await asyncio.wait_for(
+                    client.stop_notify(self._notify_uuid or TX_CHAR_UUID),
+                    timeout=notify_timeout,
+                )
+            except Exception:
+                pass
+        try:
+            await asyncio.wait_for(client.disconnect(), timeout=disconnect_timeout)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("BleakClient.disconnect() failed: %r", exc)
+
+        address = getattr(client, "address", None) or self.ble_address
+        if address:
+            await _bluez_disconnect_device(address)
+
+    async def _scan_for_device(self, bleak_scanner):
+        """Locate the peripheral by address or by name hint."""
+        if self.ble_address:
+            return await bleak_scanner.find_device_by_address(
+                self.ble_address, timeout=10
+            )
+
+        devices = await bleak_scanner.discover(timeout=5)
+        for discovered in devices:
+            if _device_matches(discovered, self.device_name):
+                return discovered
+
+        for discovered in devices:
+            if discovered.name:
+                logger.info(f"Found BLE device: {discovered.name} ({discovered.address})")
+        return None
+
     async def connect(self) -> "BleEthClient":
-        """Connect to the BLE device."""
+        """Connect to the BLE device, cleaning up any stale host-side link."""
         from bleak import BleakClient
         from bleak import BleakScanner
 
-        if self.ble_address:
-            device = await BleakScanner.find_device_by_address(
-                self.ble_address, timeout=10
-            )
-        else:
-            devices = await BleakScanner.discover(timeout=5)
-            device = None
-            for discovered in devices:
-                if _device_matches(discovered, self.device_name):
-                    device = discovered
-                    break
+        # A previous link on this client object (reused client, earlier failed
+        # attempt) must be gone before scanning: the peripheral only advertises
+        # while no connection is up.
+        if self._bleak_client is not None:
+            self._disconnecting = True
+            await self._teardown_bleak_client()
 
-            if device is None:
-                for discovered in devices:
-                    if discovered.name:
-                        logger.info(f"Found BLE device: {discovered.name} ({discovered.address})")
-
-        if device is None:
-            raise ConnectionError(
-                f"BLE device '{self.device_name}' not found. "
-                "Make sure it is advertising and nearby."
-            )
-
-        logger.info(f"Connecting to {device.name} ({device.address})...")
         self._loop = asyncio.get_running_loop()
         self._disconnecting = False
-        # No service filter: the device may expose the 128-bit service, the
-        # legacy FFF0 service (transition firmware) or both. The notify/write
-        # pair is resolved from service discovery right after connecting.
-        self._bleak_client = BleakClient(
-            device,
-            disconnected_callback=self._ble_disconnected_callback,
-        )
-        await self._bleak_client.connect()
-        logger.info("BLE connected.")
+        self._reset_session_state("BLE disconnected")
 
-        notify_uuid, write_uuid = resolve_characteristics(self._bleak_client.services)
-        if not notify_uuid or not write_uuid:
-            await self._bleak_client.disconnect()
-            raise ConnectionError(
-                f"Device {device.address} exposes neither the 128-bit KVM service "
-                f"({SERVICE_UUID}) nor the legacy service ({LEGACY_SERVICE_UUID})."
+        try:
+            if self.ble_address:
+                # A link left over from an earlier process (killed client,
+                # unexpected controller disconnect, ...) keeps the peripheral
+                # connected and invisible to scanners.  Drop it first.
+                if await _bluez_disconnect_device(self.ble_address):
+                    logger.info(
+                        "Cleared stale host-side BLE connection to %s before scanning",
+                        self.ble_address,
+                    )
+                    await asyncio.sleep(0.4)
+
+            device = await self._scan_for_device(BleakScanner)
+            if device is None and self.ble_address:
+                # The scan may have raced with a link that came up after the
+                # check above; clear again and retry once.
+                if await _bluez_disconnect_device(self.ble_address):
+                    logger.info(
+                        "Cleared host-side BLE connection to %s after empty scan; retrying",
+                        self.ble_address,
+                    )
+                    await asyncio.sleep(0.4)
+                    device = await self._scan_for_device(BleakScanner)
+
+            if device is None:
+                raise ConnectionError(
+                    f"BLE device '{self.device_name}' not found. "
+                    "Make sure it is advertising and nearby."
+                )
+
+            logger.info(f"Connecting to {device.name} ({device.address})...")
+            # No service filter: the device may expose the 128-bit service, the
+            # legacy FFF0 service (transition firmware) or both. The notify/write
+            # pair is resolved from service discovery right after connecting.
+            self._bleak_client = BleakClient(
+                device,
+                disconnected_callback=self._ble_disconnected_callback,
             )
-        self._notify_uuid = notify_uuid
-        self._write_uuid = write_uuid
-        logger.info(f"GATT profile: notify={notify_uuid}, write={write_uuid}")
+            await self._bleak_client.connect()
+            logger.info("BLE connected.")
 
-        await self._bleak_client.start_notify(self._notify_uuid, self._notification_handler)
+            notify_uuid, write_uuid = resolve_characteristics(self._bleak_client.services)
+            if not notify_uuid or not write_uuid:
+                raise ConnectionError(
+                    f"Device {device.address} exposes neither the 128-bit KVM service "
+                    f"({SERVICE_UUID}) nor the legacy service ({LEGACY_SERVICE_UUID})."
+                )
+            self._notify_uuid = notify_uuid
+            self._write_uuid = write_uuid
+            logger.info(f"GATT profile: notify={notify_uuid}, write={write_uuid}")
+
+            await self._bleak_client.start_notify(self._notify_uuid, self._notification_handler)
+        except BaseException:
+            # Roll back a partial connect: never leave a half-open link behind
+            # when connect() fails or is cancelled between connect and notify.
+            self._disconnecting = True
+            await self._teardown_bleak_client()
+            self._reset_session_state("BLE disconnected")
+            raise
 
         self._state = ConnectionState.CONNECTED
         self._connected_event.set()
@@ -849,18 +1023,17 @@ class BleEthClient:
         return self
 
     async def disconnect(self):
-        """Disconnect from the BLE device."""
+        """Disconnect from the BLE device and release all per-link state.
+
+        Idempotent and exception-safe: the state reset runs even when the
+        underlying BleakClient fails or the coroutine is cancelled.
+        """
         self._disconnecting = True
-        if self._bleak_client and self._bleak_client.is_connected:
-            try:
-                await self._bleak_client.stop_notify(self._notify_uuid)
-            except Exception:
-                pass
-            await self._bleak_client.disconnect()
-        self._state = ConnectionState.DISCONNECTED
-        self._connected_event.clear()
-        self._open_conn_ids.clear()
-        logger.info("BLE disconnected.")
+        try:
+            await self._teardown_bleak_client()
+        finally:
+            self._reset_session_state("BLE disconnected")
+            logger.info("BLE disconnected.")
 
     async def __aenter__(self):
         await self.connect()

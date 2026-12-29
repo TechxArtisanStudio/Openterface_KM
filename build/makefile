@@ -155,6 +155,9 @@ USB_WORK_MODE_ENABLE_UAC := 0
 else ifeq ($(USB_WORK_MODE),hid_ecm_bridge)
 USB_WORK_MODE_ID := 4
 USB_WORK_MODE_ENABLE_UAC := 0
+else ifeq ($(USB_WORK_MODE),hid_uac_ecm)
+USB_WORK_MODE_ID := 5
+USB_WORK_MODE_ENABLE_UAC := 1
 else ifeq ($(USB_WORK_MODE),hid_acm_ecm)
 USB_WORK_MODE_ID := 6
 USB_WORK_MODE_ENABLE_UAC := 0
@@ -342,6 +345,19 @@ CFLAGS += -DUSB_WORK_MODE=$(USB_WORK_MODE_ID)
 # into one image and overflows RAM on the shipping boards.
 USB_WORK_MODE_RUNTIME_PROFILES ?= 0
 CFLAGS += -DUSB_WORK_MODE_RUNTIME_PROFILES=$(USB_WORK_MODE_RUNTIME_PROFILES)
+# Runtime-profile images carry every mode's buffers.  APP/include/ram_lanes.h
+# tags the mode-exclusive ones for the shared overlay in Link_overlay.ld; static
+# per-mode builds keep .bss and the default linker script.
+ifeq ($(USB_WORK_MODE_RUNTIME_PROFILES),1)
+LINKER_SCRIPT ?= ../HAL/Link_overlay.ld
+# GNU ld 2.32 --print-memory-usage sums every section in the RAM region and
+# therefore reports the overlaid lanes twice (RAM > 100% even when the link
+# fits).  The overlay link prints its real footprint from _sbss/_ebss instead.
+MEMORY_USAGE_FLAG :=
+else
+LINKER_SCRIPT ?= ../HAL/Link.ld
+MEMORY_USAGE_FLAG := -Xlinker --print-memory-usage
+endif
 
 ifeq ($(ENABLE_OSCILLATOR),1)
 CFLAGS += -DCLK_OSC32K=0
@@ -410,6 +426,7 @@ $(BUILD_CONFIG_STAMP): FORCE
 	@{ \
 		printf 'BOARD_VERSION=%s\n' "$(BOARD_VERSION)"; \
 		printf 'USB_WORK_MODE=%s\n' "$(USB_WORK_MODE)"; \
+		printf 'USB_WORK_MODE_RUNTIME_PROFILES=%s\n' "$(USB_WORK_MODE_RUNTIME_PROFILES)"; \
 		printf 'ENABLE_UAC=%s\n' "$(ENABLE_UAC)"; \
 		printf 'ENABLE_BLE=%s\n' "$(ENABLE_BLE)"; \
 			printf 'ENABLE_STYLUS=%s\n' "$(ENABLE_STYLUS)"; \
@@ -432,7 +449,12 @@ $(OBJS): $(BUILD_CONFIG_STAMP)
 openterface-km-firmware.elf: $(OBJS) $(USER_OBJS)
 	@echo 'Building target: $@'
 	@echo 'Invoking: GNU RISC-V Cross C Linker'
-	riscv-none-embed-gcc -march=rv32imac -mabi=ilp32 -mcmodel=medany -msmall-data-limit=8 -mno-save-restore -fmax-errors=20 -Os -fmessage-length=0 -fsigned-char -ffunction-sections -fdata-sections -fno-common -g $(CFLAGS) $(LDFLAGS) -T "../HAL/Link.ld" -nostartfiles -Xlinker --gc-sections -L"../" -L"../LIB" -Xlinker --print-memory-usage -Wl,-Map,"openterface-km-firmware.map" --specs=nano.specs --specs=nosys.specs -o "openterface-km-firmware.elf" $(OBJS) $(USER_OBJS) $(LIBS)
+	riscv-none-embed-gcc -march=rv32imac -mabi=ilp32 -mcmodel=medany -msmall-data-limit=8 -mno-save-restore -fmax-errors=20 -Os -fmessage-length=0 -fsigned-char -ffunction-sections -fdata-sections -fno-common -g $(CFLAGS) $(LDFLAGS) -T "$(LINKER_SCRIPT)" -nostartfiles -Xlinker --gc-sections -L"../" -L"../LIB" $(MEMORY_USAGE_FLAG) -Wl,-Map,"openterface-km-firmware.map" --specs=nano.specs --specs=nosys.specs -o "openterface-km-firmware.elf" $(OBJS) $(USER_OBJS) $(LIBS)
+	@if [ "$(USB_WORK_MODE_RUNTIME_PROFILES)" = "1" ]; then \
+		eb=$$(riscv-none-embed-nm "$@" | awk '$$3=="_ebss"{print $$1}'); \
+		he=$$(riscv-none-embed-nm "$@" | awk '$$3=="_heap_end"{print $$1}'); \
+		echo "RAM (data + overlay + bss): $$((0x$$eb - 0x20000000)) B / 63488 B, headroom to stack: $$((0x$$he - 0x$$eb)) B"; \
+	fi
 	@echo 'Finished building target: $@'
 	@
 openterface-km-firmware.hex: openterface-km-firmware.elf

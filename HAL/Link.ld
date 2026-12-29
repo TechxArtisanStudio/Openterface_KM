@@ -70,6 +70,7 @@ SECTIONS
        
 		*(.text)
 		*(.text.*)
+        KEEP(*(.text.ble_ll_fixup)) /* post-link LL workaround trampoline; kept for tools/patch_ll_*.py */
 		*(.rodata)
 		*(.rodata*)
   		*(.sdata2.*)

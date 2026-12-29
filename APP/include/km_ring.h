@@ -116,6 +116,8 @@ bool Queue_Pop_Media(Media_Report_t *out);
 
 /* Send functions */
 void USB_SendFromQueues(void);        // Send keyboard/mouse reports via USBFS
+bool USB_RespTxBusy(void);           // true while a fragmented EP3 response is still in flight
+void USB_RespTxAbort(void);           // drop in-flight EP3 response after endpoint re-init
 void USBD_SendFromRespQueue(void);    // Send response packets via USBD (endpoint)
 
 /* USB debug ring buffer — sends debug strings via USBFS EP2 (relative mouse endpoint).

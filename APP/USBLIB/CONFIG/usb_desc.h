@@ -27,15 +27,28 @@
 #define USB_INTERFACE_DESCRIPTOR_TYPE           0x04
 #define USB_ENDPOINT_DESCRIPTOR_TYPE            0x05
 
-#define DEF_USBD_UEP0_SIZE          64           
+#define DEF_USBD_UEP0_SIZE          64
+/* Host (USBLIB) EP0 packet size: 32 in static mode 2 with embedded
+ * USB-MIDI, in static mode 5 (host ECM + UAC) and in runtime-profile builds
+ * -- in the host-UAC configurations this frees 0x80 bytes of PMA so the
+ * host-UAC map can give EP5 RX / EP3 TX full 64-byte slots for the ECM data
+ * endpoints while keeping the double-buffered UAC ISO endpoints (see
+ * usb_conf.h).  64 in every other static mode.  Must stay equal to
+ * bMaxPacketSize0 (usb_desc.c) and Device_Property.MaxPacketSize
+ * (usb_prop.c). */
+#define USBD_HOST_UEP0_SIZE         ((USB_WORK_MODE_HOST_UAC_MIDI || USB_WORK_MODE_RUNTIME_PROFILES || \
+                                      (USB_WORK_MODE_HAS_HOST_UAC && USB_WORK_MODE_HAS_HOST_CDC_ECM)) ? 32 : 64)
+/* Host EP6 MIDI bulk packet size (descriptor / PMA slot / DataUp cap). */
+#define USBD_HOST_MIDI_MPS          32
 #define DEF_USBD_MAX_PACK_SIZE      16
        
 #define USBD_SIZE_DEVICE_DESC        18
-#if USB_WORK_MODE_HAS_HOST_CDC_ACM && USB_WORK_MODE_HAS_HOST_CDC_ECM && USB_WORK_MODE_HAS_TARGET_CDC_ECM
-/* Combined ACM+Host ECM+Target ECM: 9(cfg) + 66(ACM) + 79(Host ECM) + 72(Target ECM) = 226 */
+#if USB_WORK_MODE_HAS_HOST_CDC_ACM && USB_WORK_MODE_HAS_HOST_CDC_ECM && USB_WORK_MODE_HAS_TARGET_CDC_ECM && !USB_WORK_MODE_STATIC_HOST_ACM_ECM
+/* Combined ACM+Host ECM+Target ECM (runtime-profile layout): 9(cfg) + 66(ACM) + 79(Host ECM) + 72(Target ECM) = 226 */
 #define USBD_SIZE_CONFIG_DESC        226
 #elif USB_WORK_MODE_HAS_HOST_CDC_ACM && USB_WORK_MODE_HAS_HOST_CDC_ECM
-/* Combined ACM+ECM: 9(cfg) + 66(ACM) + 79(ECM) = 154 */
+/* Combined ACM+ECM (incl. static mode 7): 9(cfg) + 66(ACM) + 79(ECM) = 154.
+ * Target ECM is on the USBFS controller and has its own descriptor. */
 #define USBD_SIZE_CONFIG_DESC        154
 #elif USB_WORK_MODE_HAS_HOST_ACM_AND_NCM
 /* Mode 9 host-facing CDC-NCM NIC + CDC-ACM serial:
@@ -45,8 +58,13 @@
 /* 9(cfg) + 79(CDC-ECM) + 173(UAC) = 261 */
 #define USBD_SIZE_CONFIG_DESC        261
 #elif USB_WORK_MODE_HAS_HOST_UAC
+#if USB_WORK_MODE_HOST_UAC_MIDI
+/* 9(cfg) + 66(CDC-ACM) + 173(UAC) + 74(MIDI-Streaming IF5) + 1(AC Header) = 323 */
+#define USBD_SIZE_CONFIG_DESC        323
+#else
 /* 9(cfg) + 66(CDC-ACM) + 173(UAC) = 248 */
 #define USBD_SIZE_CONFIG_DESC        248
+#endif
 #elif USB_WORK_MODE_HAS_HOST_CDC_ECM
 /* 9(cfg) + 79(CDC-ECM) = 88 */
 #define USBD_SIZE_CONFIG_DESC        88

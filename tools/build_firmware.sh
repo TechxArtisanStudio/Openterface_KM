@@ -208,10 +208,19 @@ if [[ "$ENABLE_UAC" == "1" ]]; then
 fi
 CFLAGS="$CFLAGS -Dversion=$BOARD_VERSION"
 CFLAGS="$CFLAGS -DUSB_WORK_MODE=$USB_WORK_MODE_ID"
-CFLAGS="$CFLAGS -DUSB_WORK_MODE_RUNTIME_PROFILES=0"
-echo "USB_WORK_MODE=$USB_WORK_MODE (ID=$USB_WORK_MODE_ID)"
+# Runtime USB mode switching (all boot modes 1..8 compiled into one image,
+# linked with HAL/Link_overlay.ld).  Default 0 matches build/makefile and CI:
+# a static single-mode image.  Override with
+# USB_WORK_MODE_RUNTIME_PROFILES=1 for a runtime-switchable image.
+USB_WORK_MODE_RUNTIME_PROFILES="${USB_WORK_MODE_RUNTIME_PROFILES:-0}"
+CFLAGS="$CFLAGS -DUSB_WORK_MODE_RUNTIME_PROFILES=$USB_WORK_MODE_RUNTIME_PROFILES"
+echo "USB_WORK_MODE=$USB_WORK_MODE (ID=$USB_WORK_MODE_ID) RUNTIME_PROFILES=$USB_WORK_MODE_RUNTIME_PROFILES"
 
-LINKER_SCRIPT="$REPO_ROOT/HAL/Link.ld"
+if [[ "$USB_WORK_MODE_RUNTIME_PROFILES" == "1" ]]; then
+  LINKER_SCRIPT="$REPO_ROOT/HAL/Link_overlay.ld"
+else
+  LINKER_SCRIPT="$REPO_ROOT/HAL/Link.ld"
+fi
 OUTPUT="$BUILD_DIR/openterface-km-firmware"
 
 mkdir -p "$BUILD_DIR"

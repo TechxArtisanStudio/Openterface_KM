@@ -36,6 +36,7 @@ volatile uint16_t g_ble_tx_budget_hit;
 #include "ble_uuids.h"
 #include "ble_usb_service.h"
 #include "include/ble_eth_protocol.h"
+#include "include/usb_mode_config.h"
 #include "include/default_target_config.h"
 #include "include/ble_name_config.h"
 #include "include/ble_pair_config.h"
@@ -67,6 +68,19 @@ volatile uint16_t g_ble_tx_budget_hit;
  * so the restart must wait until that event has been processed. 320 ticks
  * = 200 ms at the 0.625 ms tick. */
 #define SBP_ADV_RESTART_DELAY                320u
+
+/* Advertising start verification, retry and idle watchdog.  GAPRole_SetParameter(
+ * GAPROLE_ADVERT_ENABLED, TRUE) always returns SUCCESS, so the only reliable
+ * success signal is the role state after the make-discoverable procedure had
+ * time to complete.  160 ticks = 100 ms verify after a start, 800 ticks =
+ * 500 ms between retries after a failure, 1600 ticks = 1 s health poll while
+ * advertising is healthy (catches a later asynchronous stop).  60 failed
+ * restarts in a row (30 s) end the cycle; the next visibility refresh or
+ * disconnect starts over. */
+#define SBP_ADV_VERIFY_DELAY                 160u
+#define SBP_ADV_RETRY_DELAY                  800u
+#define SBP_ADV_WATCH_DELAY                  1600u
+#define SBP_ADV_RETRY_MAX                    60u
 
 /* Fallback deadline for the extended-advertising experiment: while connected,
  * the window first tries BLE 5.0 EXT connectable advertising on the live link
@@ -107,11 +121,26 @@ volatile uint16_t g_ble_tx_budget_hit;
 // How often to perform read rssi event
 #define SBP_READ_RSSI_EVT_PERIOD             3200
 
-// Parameter update delay
-#define SBP_PARAM_UPDATE_DELAY               6400
+// Parameter update delay (TMOS ticks, 0.625 ms each): 320 = 200 ms. The
+// request is only sent when the link is worse than desired (see
+// Peripheral_ConnParamsGood), and early so the LL procedure finishes before
+// BLE-Eth traffic starts. A procedure that runs during a data burst can be
+// delivered after its instant and the peer drops the link with 0x28.
+#define SBP_PARAM_UPDATE_DELAY               320
 
 // PHY update delay
 #define SBP_PHY_UPDATE_DELAY                 2400
+
+/* Delay before the peripheral asks the central to encrypt (TMOS ticks,
+ * 0.625 ms each): 640 = 400 ms.  The request must not race a host that is
+ * already starting encryption on its own for a bonded link: a Security
+ * Request delivered after the link is encrypted makes BlueZ issue a second
+ * LE Start Encryption, i.e. an LL key refresh.  Under CDC-NCM USB load that
+ * refresh occasionally desynchronises the WCH LL packet counters and the
+ * link dies with 0x3d (MIC failure).  Waiting lets an auto-encrypting host
+ * finish first; linkDB_State(LINK_ENCRYPTED) then suppresses the request.
+ * Hosts that wait for the peripheral still get the request, 0.4 s later. */
+#define SBP_SECURITY_REQ_DELAY               640u
 
 // What is the advertising interval when device is discoverable (units of 625us, 80=50ms)
 #define DEFAULT_ADVERTISING_INTERVAL         80
@@ -373,6 +402,12 @@ static uint8_t g_adv_visibility_pending = 0;
 
 /* Set while an advertising restart is scheduled through SBP_ADV_RESTART_EVT. */
 static uint8_t g_adv_start_pending = 0;
+
+/* Advertising is wanted while idle (a visibility apply asked for it and no
+ * link is up).  Cleared when a link is adopted, test mode starts, or the
+ * retry budget runs out. */
+static uint8_t g_adv_want_on = 0;
+static uint8_t g_adv_retry_count = 0;
 /*********************************************************************
  * LOCAL FUNCTIONS
  */
@@ -388,23 +423,23 @@ static void peripheralChar4Notify(uint8_t *pValue, uint16_t len);
 static void Peripheral_RebuildAdvertData(uint8_t hide_name);
 static void Peripheral_ApplyAdvVisibility(void);
 static void Peripheral_RefreshAdvVisibility(void);
+static uint8_t Peripheral_AdvIsRunning(void);
+static void Peripheral_StartAdvertising(void);
 static uint8_t Peripheral_InviteActive(void);
 static void Peripheral_OpenHandoverWindow(uint8_t seconds);
 static uint8_t Peripheral_WindowOpen(void);
 static void Peripheral_SetAdvInterval(uint16_t units);
 static void Peripheral_CloseHandoverWindow(void);
 static void Peripheral_AdoptConnection(gapEstLinkReqEvent_t *event);
+static uint8_t Peripheral_ConnParamsGood(void);
 static uint8_t Peripheral_NotifyHandle(uint16_t conn_handle, uint8_t *SendBuf, uint8_t len);
 static uint8_t Peripheral_NotifyAllConns(uint8_t *SendBuf, uint8_t len);
 void        ble_usb_ServiceEvt(uint16_t connection_handle, ble_usb_evt_t *p_evt);
 int         RingMem_Protection(uint8_t enable);
 static void ble_eth_event_handler(ble_eth_evt_t *evt);
 static void ble_eth_tx_event_trigger(void);
-#if USB_WORK_MODE_BRIDGE_ECM
-static uint8_t ecm_bridge_tx_handler(const uint8_t *data, uint16_t len);
-#endif
-#if USB_WORK_MODE_BRIDGE_NCM
-static uint8_t ncm_bridge_tx_handler(const uint8_t *data, uint16_t len);
+#if USB_WORK_MODE_COMPILES_BRIDGE_ECM || USB_WORK_MODE_COMPILES_BRIDGE_NCM
+static uint8_t bridge_tx_handler(const uint8_t *data, uint16_t len);
 #endif
 
 static uint8_t Peripheral_IsCh9329ModeCommandFrame(const uint8_t *buf, uint16_t len)
@@ -842,6 +877,20 @@ static void Peripheral_RebuildAdvertData(uint8_t hide_name)
 
     GGS_SetParameter(GGS_DEVICE_NAME_ATT, (uint16_t)(strlen(g_ble_name.name) + 1u),
                      (void *)g_ble_name.name);
+    /* Advertise the same connection parameters we actually want (15 ms, no
+     * latency, 1 s supervision). The WCH library default for the GAP
+     * Peripheral Preferred Connection Parameters attribute (0x2A04) is
+     * 100-200 ms / 10 s; BlueZ reads it and renegotiates the link to ~195 ms,
+     * which breaks the latency assumptions of the BLE tunnel and makes
+     * Peripheral_ConnParamsGood() reject the link. */
+    {
+        gapPeriConnectParams_t ppcp;
+        ppcp.intervalMin = DEFAULT_DESIRED_MIN_CONN_INTERVAL;
+        ppcp.intervalMax = DEFAULT_DESIRED_MAX_CONN_INTERVAL;
+        ppcp.latency     = DEFAULT_DESIRED_SLAVE_LATENCY;
+        ppcp.timeout     = DEFAULT_DESIRED_CONN_TIMEOUT;
+        (void)GGS_SetParameter(GGS_PERI_CONN_PARAM_ATT, (uint8_t)sizeof(ppcp), &ppcp);
+    }
     (void)GAPRole_SetParameter(GAPROLE_SCAN_RSP_DATA, scanRspDataLen, scanRspData);
     (void)GAPRole_SetParameter(GAPROLE_ADVERT_DATA, advertDataLen, advertData);
 }
@@ -903,8 +952,51 @@ static void Peripheral_ApplyAdvVisibility(void)
     /* Deferred restart: see the function comment. If a link comes up before
      * the event fires, the handler skips the restart and the terminate path
      * re-applies the policy when that link goes away. */
+    g_adv_want_on = 0u;
+    g_adv_retry_count = 0u;
+    (void)tmos_stop_task(Peripheral_TaskID, SBP_ADV_RETRY_EVT);
     g_adv_start_pending = 1u;
     (void)tmos_start_task(Peripheral_TaskID, SBP_ADV_RESTART_EVT, SBP_ADV_RESTART_DELAY);
+}
+
+/*********************************************************************
+ * @fn      Peripheral_AdvIsRunning
+ *
+ * @brief   Report whether the role layer is really advertising.
+ *
+ * @details GAPRole_SetParameter(GAPROLE_ADVERT_ENABLED, TRUE) returns
+ *          SUCCESS even when it only stores the flag.  A late asynchronous
+ *          GAP_END_DISCOVERABLE_DONE_EVENT zeroes gapRole_AdvEnabled again
+ *          and the device stays silent (seen after concurrent USB load:
+ *          no advertising for 8-43 s after a disconnect).  Only the role
+ *          state plus the enable flag tell whether advertising is active.
+ *
+ * @return  1 when advertising, 0 otherwise
+ */
+static uint8_t Peripheral_AdvIsRunning(void)
+{
+    uint8_t enabled = FALSE;
+    uint8_t state = 0;
+
+    (void)GAPRole_GetParameter(GAPROLE_ADVERT_ENABLED, &enabled);
+    (void)GAPRole_GetParameter(GAPROLE_STATE, &state);
+    return (enabled && ((state & 0x0Fu) == GAPROLE_ADVERTISING)) ? 1u : 0u;
+}
+
+/*********************************************************************
+ * @fn      Peripheral_StartAdvertising
+ *
+ * @brief   Enable advertising and arm the verification/retry event.
+ *
+ * @return  none
+ */
+static void Peripheral_StartAdvertising(void)
+{
+    uint8_t adv_enable = TRUE;
+
+    g_adv_want_on = 1u;
+    (void)GAPRole_SetParameter(GAPROLE_ADVERT_ENABLED, sizeof(adv_enable), &adv_enable);
+    (void)tmos_start_task(Peripheral_TaskID, SBP_ADV_RETRY_EVT, SBP_ADV_VERIFY_DELAY);
 }
 
 /*********************************************************************
@@ -1437,40 +1529,41 @@ void Peripheral_Init()
     /* Initialize BLE-Eth tunneling protocol */
     BLE_Eth_Init(ble_eth_event_handler);
 
-    #if USB_WORK_MODE_BRIDGE_ECM
-    /* Hook ECM bridge target frames into BLE-Eth reverse path */
+#if USB_WORK_MODE_COMPILES_BRIDGE_ECM || USB_WORK_MODE_COMPILES_BRIDGE_NCM
+    /* Hook the active Ethernet bridge into the BLE-Eth reverse path.  In
+     * runtime-profile builds both bridges are compiled and the active mode
+     * decides which one serves the tunnel. */
+#if USB_WORK_MODE_COMPILES_BRIDGE_ECM
     ECM_Bridge_SetBleTxCallback(ble_eth_tx_event_trigger);
-
-    /* Route BLE-Eth TCP frames through ECM bridge */
-    BLE_Eth_SetEcmtxCb(ecm_bridge_tx_handler);
 #endif
-
-#if USB_WORK_MODE_BRIDGE_NCM
-    /* Hook the target-facing NCM link into the BLE-Eth tunnel: replies come
-     * back through the NCM bridge, and outbound frames leave on that link. */
+#if USB_WORK_MODE_COMPILES_BRIDGE_NCM
     NCM_Bridge_SetBleTxCallback(ble_eth_tx_event_trigger);
-    BLE_Eth_SetEcmtxCb(ncm_bridge_tx_handler);
+#endif
+    BLE_Eth_SetEcmtxCb(bridge_tx_handler);
 #endif
 }
 
-#if USB_WORK_MODE_BRIDGE_ECM
-/* Send Ethernet frame from BLE-Eth to ECM bridge (host side). Returns the
+#if USB_WORK_MODE_COMPILES_BRIDGE_ECM || USB_WORK_MODE_COMPILES_BRIDGE_NCM
+/* Send an Ethernet frame from BLE-Eth to the active bridge.  Returns the
  * bridge queue result so the tunnel can avoid advancing TCP sequence numbers
  * for frames that were dropped. */
-static uint8_t ecm_bridge_tx_handler(const uint8_t *data, uint16_t len)
+static uint8_t bridge_tx_handler(const uint8_t *data, uint16_t len)
 {
-    return ECM_Bridge_SendRawFrame(data, len);
+#if USB_WORK_MODE_COMPILES_BRIDGE_NCM
+    if (USB_ModeConfig_ActiveModeBridgeNcm())
+    {
+        return NCM_Bridge_SendRawFrame(data, len);
+    }
+#endif
+#if USB_WORK_MODE_COMPILES_BRIDGE_ECM
+    if (USB_ModeConfig_ActiveModeBridgeEcm())
+    {
+        return ECM_Bridge_SendRawFrame(data, len);
+    }
+#endif
+    return 0;
 }
-#endif /* USB_WORK_MODE_BRIDGE_ECM */
-
-#if USB_WORK_MODE_BRIDGE_NCM
-/* Send Ethernet frame from BLE-Eth to the target-facing NCM link. Returns 1
- * when the bridge accepted the frame, 0 when it was dropped. */
-static uint8_t ncm_bridge_tx_handler(const uint8_t *data, uint16_t len)
-{
-    return NCM_Bridge_SendRawFrame(data, len);
-}
-#endif /* USB_WORK_MODE_BRIDGE_NCM */
+#endif
 
 /* Trigger BLE-Eth TX event when target frame data is pushed via BLE */
 static void ble_eth_tx_event_trigger(void)
@@ -1520,8 +1613,17 @@ uint16_t Peripheral_GetConnHandle(void)
  *
  * @return  events not processed
  */
+volatile uint32_t g_dbg_pe_cnt = 0;
+volatile uint16_t g_dbg_pe_events = 0;
+volatile uint16_t g_dbg_term_cnt = 0;
+volatile uint8_t  g_dbg_term_reason = 0xEE;
+volatile uint8_t  g_dbg_term_status = 0xEE;
+volatile uint16_t g_dbg_term_handle = 0xFFFF;
+volatile uint32_t g_dbg_term_ms = 0;
+
 uint16_t Peripheral_ProcessEvent(uint8_t task_id, uint16_t events)
 {
+    g_dbg_pe_cnt++; g_dbg_pe_events = events;
     //  VOID task_id; // TMOS required parameter that isn't used in this function
 
     if(events & SYS_EVENT_MSG)
@@ -1559,13 +1661,17 @@ uint16_t Peripheral_ProcessEvent(uint8_t task_id, uint16_t events)
 
     if(events & SBP_PARAM_UPDATE_EVT)
     {
-        // Send connect param update request
-        GAPRole_PeripheralConnParamUpdateReq(peripheralConnList.connHandle,
-                                             DEFAULT_DESIRED_MIN_CONN_INTERVAL,
-                                             DEFAULT_DESIRED_MAX_CONN_INTERVAL,
-                                             DEFAULT_DESIRED_SLAVE_LATENCY,
-                                             DEFAULT_DESIRED_CONN_TIMEOUT,
-                                             Peripheral_TaskID);
+        // Send connect param update request only if the link is still worse
+        // than desired (the host may have updated the parameters meanwhile).
+        if (peripheralConnList.connHandle != GAP_CONNHANDLE_INIT &&
+            !Peripheral_ConnParamsGood()) {
+            GAPRole_PeripheralConnParamUpdateReq(peripheralConnList.connHandle,
+                                                 DEFAULT_DESIRED_MIN_CONN_INTERVAL,
+                                                 DEFAULT_DESIRED_MAX_CONN_INTERVAL,
+                                                 DEFAULT_DESIRED_SLAVE_LATENCY,
+                                                 DEFAULT_DESIRED_CONN_TIMEOUT,
+                                                 Peripheral_TaskID);
+        }
 
         return (events ^ SBP_PARAM_UPDATE_EVT);
     }
@@ -1755,11 +1861,68 @@ uint16_t Peripheral_ProcessEvent(uint8_t task_id, uint16_t events)
             g_adv_start_pending = 0u;
             if (peripheralConnList.connHandle == GAP_CONNHANDLE_INIT)
             {
-                uint8_t adv_enable = TRUE;
-                (void)GAPRole_SetParameter(GAPROLE_ADVERT_ENABLED, sizeof(adv_enable), &adv_enable);
+                g_adv_retry_count = 0u;
+                Peripheral_StartAdvertising();
+            }
+            else
+            {
+                g_adv_want_on = 0u;
             }
         }
         return (events ^ SBP_ADV_RESTART_EVT);
+    }
+
+    if(events & SBP_ADV_RETRY_EVT)
+    {
+        /* Verify the deferred start really took effect.  The WCH role layer
+         * can clear its enable flag asynchronously (late END_DISCOVERABLE),
+         * leaving the device silent after a disconnect; retry every 500 ms
+         * until the role reports advertising again, and keep a 1 s health
+         * poll once it does. */
+        if (g_adv_start_pending)
+        {
+            /* A fresher visibility apply is pending; let it restart instead. */
+        }
+        else if (g_adv_want_on &&
+                 !g_test_mode_active &&
+                 peripheralConnList.connHandle == GAP_CONNHANDLE_INIT)
+        {
+            uint8_t role_state = 0;
+            (void)GAPRole_GetParameter(GAPROLE_STATE, &role_state);
+            role_state &= 0x0Fu;
+
+            if (role_state == GAPROLE_CONNECTED ||
+                role_state == GAPROLE_CONNECTED_ADV)
+            {
+                /* A link is up; advertising is not wanted.  The link
+                 * established callback clears g_adv_want_on. */
+            }
+            else if (Peripheral_AdvIsRunning())
+            {
+                g_adv_retry_count = 0u;
+                (void)tmos_start_task(Peripheral_TaskID, SBP_ADV_RETRY_EVT, SBP_ADV_WATCH_DELAY);
+            }
+            else if (g_adv_retry_count < SBP_ADV_RETRY_MAX)
+            {
+                uint8_t adv_enable = FALSE;
+                g_adv_retry_count++;
+                /* Toggle: a stale enable flag makes a plain TRUE a no-op in
+                 * the role layer (old==new==TRUE returns immediately), and
+                 * the FALSE half also ends any discoverable instance the
+                 * stack still thinks is running. */
+                (void)GAPRole_SetParameter(GAPROLE_ADVERT_ENABLED, sizeof(adv_enable), &adv_enable);
+                adv_enable = TRUE;
+                (void)GAPRole_SetParameter(GAPROLE_ADVERT_ENABLED, sizeof(adv_enable), &adv_enable);
+                (void)tmos_start_task(Peripheral_TaskID, SBP_ADV_RETRY_EVT, SBP_ADV_RETRY_DELAY);
+            }
+            else
+            {
+                /* Budget spent; the next visibility refresh or disconnect
+                 * restarts the cycle. */
+                g_adv_want_on = 0u;
+            }
+        }
+        return (events ^ SBP_ADV_RETRY_EVT);
     }
 
     if(events & SBP_SHARE_DISCONNECT_EVT)
@@ -1778,9 +1941,12 @@ uint16_t Peripheral_ProcessEvent(uint8_t task_id, uint16_t events)
 
     if(events & SBP_SECURITY_REQ_EVT)
     {
-        /* Slave Security Request: encrypts bonded links right after connect
-         * and starts pairing (PIN entry) on first, unpaired connections —
-         * for the primary link and the shared-control peer alike. */
+        /* Slave Security Request: encrypts bonded links and starts pairing
+         * (PIN entry) on first, unpaired connections — for the primary link
+         * and the shared-control peer alike.  Skipped when the link is
+         * already encrypted (host auto-encryption won the race) so that the
+         * host never starts a redundant key refresh; see
+         * SBP_SECURITY_REQ_DELAY. */
         if(peripheralConnList.connHandle != GAP_CONNHANDLE_INIT &&
            !linkDB_State(peripheralConnList.connHandle, LINK_ENCRYPTED))
         {
@@ -1879,8 +2045,28 @@ static void Peripheral_ProcessTMOSMsg(tmos_event_hdr_t *pMsg)
  *
  * @return  none
  */
+/* True when the link already runs at parameters at least as good as the ones
+ * we would request. Requesting a connection parameter update is itself a link
+ * layer procedure with an instant: when the link is busy the request or its
+ * update can be delivered after the instant has passed and the peer then
+ * terminates the connection with 0x28 (Instant Passed). Only ask for a change
+ * when the current parameters are actually worse than the target ones. */
+static uint8_t Peripheral_ConnParamsGood(void)
+{
+    if (peripheralConnList.connInterval == 0u) return 0u;
+    if (peripheralConnList.connInterval > DEFAULT_DESIRED_MAX_CONN_INTERVAL) return 0u;
+    if (peripheralConnList.connSlaveLatency != DEFAULT_DESIRED_SLAVE_LATENCY) return 0u;
+    if (peripheralConnList.connTimeout < DEFAULT_DESIRED_CONN_TIMEOUT) return 0u;
+    return 1u;
+}
+
 static void Peripheral_AdoptConnection(gapEstLinkReqEvent_t *event)
 {
+    /* A link is up: advertising is over, stop any pending verify/retry. */
+    g_adv_want_on = 0u;
+    g_adv_retry_count = 0u;
+    (void)tmos_stop_task(Peripheral_TaskID, SBP_ADV_RETRY_EVT);
+
     peripheralConnList.connHandle = event->connectionHandle;
     peripheralConnList.connInterval = event->connInterval;
     peripheralConnList.connSlaveLatency = event->connLatency;
@@ -1895,8 +2081,13 @@ static void Peripheral_AdoptConnection(gapEstLinkReqEvent_t *event)
     // Set timer for periodic event
     tmos_start_task(Peripheral_TaskID, SBP_PERIODIC_EVT, SBP_PERIODIC_EVT_PERIOD);
 
-    // Set timer for param update event
-    tmos_start_task(Peripheral_TaskID, SBP_PARAM_UPDATE_EVT, SBP_PARAM_UPDATE_DELAY);
+    // Ask for better connection parameters only when the link is worse than
+    // desired; hosts that already connect at 15 ms / latency 0 need no LL
+    // parameter procedure (and skipping it avoids the 0x28 Instant Passed
+    // drop that a procedure colliding with a BLE-Eth burst can cause).
+    if (!Peripheral_ConnParamsGood()) {
+        tmos_start_task(Peripheral_TaskID, SBP_PARAM_UPDATE_EVT, SBP_PARAM_UPDATE_DELAY);
+    }
 
     // Start read rssi
     tmos_start_task(Peripheral_TaskID, SBP_READ_RSSI_EVT, SBP_READ_RSSI_EVT_PERIOD);
@@ -1908,7 +2099,7 @@ static void Peripheral_AdoptConnection(gapEstLinkReqEvent_t *event)
      * so every mouse report in that window is lost. Asking here encrypts a
      * bonded link within one connection event and raises the PIN prompt
      * immediately on an unpaired first connection. */
-    tmos_start_task(Peripheral_TaskID, SBP_SECURITY_REQ_EVT, 4);
+    tmos_start_task(Peripheral_TaskID, SBP_SECURITY_REQ_EVT, SBP_SECURITY_REQ_DELAY);
 
     // Auto-connect to default target if configured
     if (DefaultTargetConfig_IsEnabled()) {
@@ -1979,7 +2170,7 @@ static void Peripheral_LinkEstablished(gapRoleEvent_t *pEvent)
             g_second_conn_handle = event->connectionHandle;
             /* Encrypt a bonded peer right away; raise the PIN prompt on an
              * unpaired one. Same reasoning as in AdoptConnection(). */
-            tmos_start_task(Peripheral_TaskID, SBP_SECURITY_REQ_EVT, 4);
+            tmos_start_task(Peripheral_TaskID, SBP_SECURITY_REQ_EVT, SBP_SECURITY_REQ_DELAY);
         }
         else
         {
@@ -2017,6 +2208,12 @@ static void Peripheral_LinkEstablished(gapRoleEvent_t *pEvent)
 static void Peripheral_LinkTerminated(gapRoleEvent_t *pEvent)
 {
     gapTerminateLinkEvent_t *event = (gapTerminateLinkEvent_t *)pEvent;
+
+    g_dbg_term_cnt++;
+    g_dbg_term_reason = event->reason;
+    g_dbg_term_status = event->hdr.status;
+    g_dbg_term_handle = event->connectionHandle;
+    g_dbg_term_ms = systick_ms;
 
     /* An unlock is bound to the link that proved the PIN. Handles are reused
      * after a disconnect, so drop it here rather than risk the next peer
@@ -2345,8 +2542,12 @@ static void simpleProfileChangeCB(uint8_t paramID, uint8_t *pValue, uint16_t len
  *
  * @return  none
  */
+volatile uint32_t g_dbg_bleev_cnt = 0;
+volatile uint16_t g_dbg_bleev_type = 0;
+
 void ble_usb_ServiceEvt(uint16_t connection_handle, ble_usb_evt_t *p_evt)
 {
+    g_dbg_bleev_cnt++; g_dbg_bleev_type = (uint16_t)p_evt->type;
     /* Commands are dispatched synchronously below, so tagging the link here
      * gives the authority gate a trustworthy origin for the whole call. */
     Peripheral_SetCurrentLink(connection_handle);
@@ -2478,7 +2679,7 @@ static void ble_eth_event_handler(ble_eth_evt_t *evt)
     }
 }
 
-#if USB_WORK_MODE_BRIDGE_ECM
+#if USB_WORK_MODE_COMPILES_BRIDGE_ECM || USB_WORK_MODE_COMPILES_BRIDGE_NCM
 /*********************************************************************
  * @fn      BLE_Eth_PushFromBridge
  *
@@ -2498,7 +2699,7 @@ void BLE_Eth_PushFromBridge(uint8_t conn_id, const uint8_t *data, uint16_t len)
         tmos_set_event(Peripheral_TaskID, SBP_PROCESS_BLEETH_TX_EVT);
     }
 }
-#endif /* USB_WORK_MODE_BRIDGE_ECM */
+#endif /* USB_WORK_MODE_COMPILES_BRIDGE_ECM || USB_WORK_MODE_COMPILES_BRIDGE_NCM */
 
 /*********************************************************************
  * @fn      Peripheral_ScheduleSystemReset
@@ -3222,6 +3423,9 @@ void Peripheral_BleAdvParamCommand(uint8_t addr, uint8_t cmd_code, uint8_t *pdat
 
                     // Set test mode flag
                     g_test_mode_active = 1;
+                    /* Radio is in TX test mode: no advertising verify/retry. */
+                    g_adv_want_on = 0u;
+                    (void)tmos_stop_task(Peripheral_TaskID, SBP_ADV_RETRY_EVT);
 
                     response[0] = param_type;
                     response[1] = (ret == 0) ? 0x01 : 0x02;  // 0x01=success, 0x02=test started with fallback

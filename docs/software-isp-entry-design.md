@@ -184,11 +184,11 @@ Host (Linux/Mac/Windows)
 **Flow**:
 1. Host sends `CMD_ENTER_ISP_MODE` to target via CDC ACM (CH9329 protocol)
 2. Target acknowledges and sets internal flag
-3. Host sends ISP entry command to control board via serial (115200 baud)
+3. Host sends ISP entry command to control board via serial (460800 baud, unified 0x1A GPIO frames: PC6 BOOT HIGH + PA13 power cycle)
 4. Control board physically enters ISP mode (BOOT HIGH → power ON)
 5. Target boots into ISP bootloader (1a86:55e0)
 6. Host flashes firmware using `wchisp`
-7. Host sends ISP exit command to control board (BOOT LOW → power cycle)
+7. Host sends ISP exit command to control board (PC6 BOOT LOW + PA13 power cycle)
 8. Target boots normally with new firmware
 
 #### 2.2 Define New Command
@@ -230,7 +230,7 @@ case CMD_ENTER_ISP_MODE:         /* 0x32 - Prepare for ISP mode entry */
 
 #### 2.5 Host-Side Automation Script
 
-The `tools/ctrl_board.py` script already provides the control board interface:
+The `tools/ctrl_board.py` script already provides the control board interface (control-board firmware >= v1.5, 460800 baud, unified 0x1A GPIO frames; see `docs/build-flash-cycle.md`):
 
 ```bash
 # Enter ISP mode

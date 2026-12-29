@@ -4,6 +4,7 @@
 #include "usb_desc.h"
 #include "usb_prop.h"
 #include "usb_mode_config.h"
+#include "UART.h"
 
 #include <string.h>
 #include <stdarg.h>
@@ -19,6 +20,18 @@ Media_Queue_t media_queue;
 /* Extern variables */
 extern uint8_t USBD_Endp3_Busy;
 
+/* Fragmented ACM-IN response sender (EP3 bulk IN).
+ * EP3 IN MPS is 16 B in classic Host-ACM modes (DEF_USBD_MAX_PACK_SIZE) and
+ * 64 B in ECM bridge modes; CH9329 replies can be up to 64 B. A reply larger
+ * than one packet is staged here and handed to EP3 one MPS-sized chunk per
+ * completion (USBD_Endp3_Busy, cleared in EP3_IN_Callback). If the reply
+ * length is an exact multiple of the MPS, a ZLP terminates the transfer so
+ * the host bulk-IN URB completes without waiting for more data. */
+static uint8_t resp_tx_buf[64];
+static uint8_t resp_tx_len;
+static uint8_t resp_tx_off;
+static uint8_t resp_tx_zlp;
+
 /* Initialize queues */
 void Queue_Init(void) {
     kb_queue.head = kb_queue.tail = 0;
@@ -26,7 +39,29 @@ void Queue_Init(void) {
     ms_abs_queue.head = ms_abs_queue.tail = 0;
     resp_queue.head = resp_queue.tail = 0;
     media_queue.head = media_queue.tail = 0;
+    resp_tx_len = resp_tx_off = resp_tx_zlp = 0;
 }
+bool USB_RespTxBusy(void) {
+    return (resp_tx_len != 0) || (resp_tx_zlp != 0);
+}
+
+/* Abort an in-flight EP3 IN response transfer.
+ *
+ * A control request or bus reset that re-initialises EP3 (SET_CONFIGURATION,
+ * CDC_SET_LINE_CODING completion, SET_INTERFACE, USBD reset) writes the
+ * endpoint status to NAK/DIS. The hardware cancels an armed packet without a
+ * completion interrupt, so USBD_Endp3_Busy would stay 1 forever and no
+ * further CH9329 response could ever be armed. Re-synchronise the software
+ * state; the cancelled (partially sent) response is dropped and the next
+ * queued response is sent normally. */
+void USB_RespTxAbort(void) {
+    USBD_Endp3_Busy = 0;
+    resp_tx_len = 0;
+    resp_tx_off = 0;
+    resp_tx_zlp = 0;
+    Uart.USB_Up_IngFlag = 0;
+}
+
 //Keyboard message queue
 void Queue_Push_Keyboard(uint8_t *data) {
     int next = (kb_queue.tail + 1) % KB_QUEUE_SIZE;
@@ -168,19 +203,49 @@ void USB_SendFromQueues(void) {
             /* Don't return - continue to process the queue after enabling */
         }
 
-        while (resp_queue.head != resp_queue.tail) {
-            Resp_Report_t *pkt = &resp_queue.buf[resp_queue.head];
+        const uint16_t mps = USB_ModeConfig_ActiveModeBridgeEcm() ? 64u : (uint16_t)DEF_USBD_MAX_PACK_SIZE;
 
-            /* Check if endpoint is busy */
+        for (;;) {
             if (USBD_Endp3_Busy) {
                 break;  /* endpoint busy, retry next pass */
             }
 
-            int result = USBD_ENDPx_DataUp(ENDP3, pkt->data, pkt->len);
-            if (result == 0) {
+            if (resp_tx_len == 0 && !resp_tx_zlp) {
+                if (resp_queue.head == resp_queue.tail) break;
+                Resp_Report_t *pkt = &resp_queue.buf[resp_queue.head];
+                uint8_t n = pkt->len;
+                if (n > sizeof(resp_tx_buf)) n = (uint8_t)sizeof(resp_tx_buf);
+                memcpy(resp_tx_buf, pkt->data, n);
+                resp_tx_len = n;
+                resp_tx_off = 0;
                 resp_queue.head = (resp_queue.head + 1) % RESP_QUEUE_SIZE;
+                if (n == 0) continue;   /* skip empty reply */
             }
-            else break;  /* endpoint busy, retry next pass */
+
+            if (resp_tx_off < resp_tx_len) {
+                uint16_t rem = (uint16_t)(resp_tx_len - resp_tx_off);
+                uint8_t chunk = (rem > mps) ? (uint8_t)mps : (uint8_t)rem;
+                if (USBD_ENDPx_DataUp(ENDP3, &resp_tx_buf[resp_tx_off], chunk) != 0) {
+                    break;  /* busy/unavailable, retry next pass */
+                }
+                resp_tx_off = (uint8_t)(resp_tx_off + chunk);
+                if (resp_tx_off >= resp_tx_len) {
+                    if ((resp_tx_len % mps) == 0u) {
+                        resp_tx_zlp = 1;    /* full final packet: send ZLP */
+                    } else {
+                        resp_tx_len = 0;
+                        resp_tx_off = 0;
+                    }
+                }
+            } else {
+                /* ZLP pending after a full-size final packet */
+                if (USBD_ENDPx_DataUp(ENDP3, resp_tx_buf, 0) != 0) {
+                    break;
+                }
+                resp_tx_zlp = 0;
+                resp_tx_len = 0;
+                resp_tx_off = 0;
+            }
         }
     }
 }

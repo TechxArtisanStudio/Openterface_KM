@@ -24,6 +24,8 @@
 #include "include/km_ring.h"
 #include "include/ncm_bridge.h"   /* NCM_Bridge_Poll: upload backpressure (no-op on ECM builds) */
 
+volatile uint32_t g_dbg_min_sp = 0x20010000u;
+volatile uint32_t g_dbg_min_sp_usb = 0x20010000u;
 #if USB_WORK_MODE_BRIDGE_TUNNEL
 
 /* LED diagnostic patterns for BLE-Eth tunnel debugging */
@@ -61,9 +63,14 @@ static ble_eth_event_cb_t   g_event_cb;
 
 /* Once per segment at most, and only when the NCM endpoint is mid-transfer:
  * a 590 B frame occupies the endpoint for about one 1 ms USB frame, so 20 x
- * 0.5 ms covers any realistic backlog without stalling the BLE stack. */
-#define BLE_ETH_UPLINK_SEND_RETRIES  20U
-#define BLE_ETH_UPLINK_RETRY_US      500U
+ * 0.5 ms covers any realistic backlog without stalling the BLE stack.
+ *
+ * On ECM the frame goes to a priority queue drained ahead of bulk traffic;
+ * a stalled target endpoint can still leave a 1460 B frame (46 chunks of
+ * 32 B) ahead of us, so allow 100 one-chunk polls paced at 100 us (10 ms)
+ * instead of a 20-attempt loop that could only ever move 20 chunks. */
+#define BLE_ETH_UPLINK_SEND_RETRIES  100U
+#define BLE_ETH_UPLINK_RETRY_US      100U
 
 /* TCP payload one fragment can carry: one frame (6 B header + 3 B fragment
  * header + data + 1 B checksum) has to fit a single 244 B notification. */
@@ -105,6 +112,11 @@ static ble_eth_event_cb_t   g_event_cb;
 typedef struct {
     uint8_t  data[BLE_ETH_TX_CHUNK_SIZE];
     uint16_t len;
+    /* Publish flag for the slot-reservation producer (BLE_Eth_PushTargetData):
+     * the slot index is reserved and counted under txq_lock, but the frame is
+     * built into the slot afterwards with interrupts enabled and only becomes
+     * visible to the consumer once data+len are stored. */
+    volatile uint8_t ready;
 } ble_eth_tx_chunk_t;
 
 typedef struct {
@@ -574,11 +586,15 @@ static bool g_tcp_alloc_seeded = false;
 static uint16_t g_next_icmp_ident = 1U;
 extern volatile uint32_t systick_ms;
 
-/* Scratch buffer for building one TCP segment. send_tcp_frame() runs in the
- * TMOS/BLE task (SYN/DATA) and also from the USBFS ISR (ACK on target data),
- * so access is serialized with txq_lock() rather than relying on per-context
- * stack. A single 1514-byte buffer avoids two large static buffers. */
-static uint8_t g_tcp_tx_frame[1514];
+/* Scratch buffers for building one TCP segment. send_tcp_frame() runs in the
+ * TMOS/BLE task (SYN/DATA) and also from the USBFS ISR (ACK/RST on target
+ * data). Each context owns its buffer so the frame can be built and its
+ * checksums computed with interrupts enabled: a 1514-byte segment used to
+ * take ~300 us inside txq_lock(), and those interrupt-blackout windows could
+ * swallow a BLE connection-event anchor (LL Instant Passed / MIC failure).
+ * The ISR context only ever emits header-only control frames (<= 58 bytes). */
+static uint8_t g_tcp_tx_frame[1514];      /* TMOS task / main loop */
+static uint8_t g_tcp_tx_frame_isr[128];   /* USBFS ISR target-frame path */
 /* Frames dropped because the ECM bridge queue rejected them. */
 static uint32_t g_eth_tx_fail;
 
@@ -676,6 +692,9 @@ static void tx_queue_clear(void)
     g_tx_queue.rd = 0;
     g_tx_queue.wr = 0;
     g_tx_queue.count = 0;
+    for (uint8_t s = 0; s < BLE_ETH_TX_QUEUE_DEPTH; s++) {
+        g_tx_queue.chunks[s].ready = 0;
+    }
     g_tx_head_partial = false;
     g_ack_queue.rd = 0;
     g_ack_queue.wr = 0;
@@ -770,6 +789,7 @@ static bool tx_queue_push(const uint8_t *data, uint16_t len)
         normalize_frame_checksum(g_tx_queue.chunks[g_tx_queue.wr].data, copy_len);
         g_tx_queue.chunks[g_tx_queue.wr].len = copy_len;
         g_tx_enq_ms[g_tx_queue.wr] = BLE_ETH_TXSTAT_CONTROL;
+        g_tx_queue.chunks[g_tx_queue.wr].ready = 1;
 
         g_tx_queue.wr++;
         if (g_tx_queue.wr >= BLE_ETH_TX_QUEUE_DEPTH) g_tx_queue.wr = 0;
@@ -809,6 +829,7 @@ static bool tx_queue_push_front(const uint8_t *data, uint16_t len)
         normalize_frame_checksum(g_tx_queue.chunks[g_tx_queue.wr].data, len);
         g_tx_queue.chunks[g_tx_queue.wr].len = len;
         g_tx_enq_ms[g_tx_queue.wr] = BLE_ETH_TXSTAT_CONTROL;
+        g_tx_queue.chunks[g_tx_queue.wr].ready = 1;
         g_tx_queue.wr++;
         if (g_tx_queue.wr >= BLE_ETH_TX_QUEUE_DEPTH) g_tx_queue.wr = 0;
         g_tx_queue.count++;
@@ -824,6 +845,7 @@ static bool tx_queue_push_front(const uint8_t *data, uint16_t len)
         normalize_frame_checksum(g_tx_queue.chunks[g_tx_queue.rd].data, len);
         g_tx_queue.chunks[g_tx_queue.rd].len = len;
         g_tx_enq_ms[g_tx_queue.rd] = BLE_ETH_TXSTAT_CONTROL;
+        g_tx_queue.chunks[g_tx_queue.rd].ready = 1;
         g_tx_queue.count++;
     }
 
@@ -2154,9 +2176,14 @@ bool BLE_Eth_PushTargetData(uint8_t conn_id, const uint8_t *data, uint16_t len)
         return false;
     }
 
-    /* Enqueue fragments atomically. If we enqueue only a prefix of a TCP segment
-     * but still ACK it at the TCP layer, the byte stream becomes corrupted.
-     */
+    /* Reserve all fragments atomically: a TCP segment must never be enqueued
+     * only partially, otherwise the byte stream is corrupted while its ACK
+     * still advances. Only the slot reservation and the queue counters are
+     * touched under txq_lock; building the frames and checksums (7 x 244 B for
+     * a full MSS, ~300 us) happens afterwards with interrupts enabled and
+     * writes straight into the reserved slots. This path runs from the USBFS
+     * ISR, so the old locked build blacked out the BLE controller for the
+     * whole segment. */
     uint32_t irq = txq_lock();
     uint8_t depth_for_data = BLE_ETH_TX_QUEUE_DEPTH;
     if (depth_for_data > BLE_ETH_TX_ACK_RESERVE) {
@@ -2169,6 +2196,19 @@ bool BLE_Eth_PushTargetData(uint8_t conn_id, const uint8_t *data, uint16_t len)
         return false;
     }
 
+    uint8_t base = g_tx_queue.wr;
+    for (uint8_t s = 0; s < total_frags; s++) {
+        uint8_t idx = (uint8_t)(base + s);
+        if (idx >= BLE_ETH_TX_QUEUE_DEPTH) idx = (uint8_t)(idx - BLE_ETH_TX_QUEUE_DEPTH);
+        g_tx_queue.chunks[idx].ready = 0;
+    }
+    uint8_t new_wr = (uint8_t)(base + total_frags);
+    if (new_wr >= BLE_ETH_TX_QUEUE_DEPTH) new_wr = (uint8_t)(new_wr - BLE_ETH_TX_QUEUE_DEPTH);
+    g_tx_queue.wr = new_wr;
+    g_tx_queue.count = (uint8_t)(g_tx_queue.count + total_frags);
+    txq_unlock(irq);
+
+    /* Build each fragment directly in its reserved slot, IRQs on. */
     uint16_t offset = 0;
     for (uint8_t seq = 0; seq < total_frags; seq++) {
         uint16_t chunk_len = (uint16_t)(len - offset);
@@ -2181,9 +2221,12 @@ bool BLE_Eth_PushTargetData(uint8_t conn_id, const uint8_t *data, uint16_t len)
         frag_header[1] = seq;
         frag_header[2] = conn_id;
 
+        uint8_t idx = (uint8_t)(base + seq);
+        if (idx >= BLE_ETH_TX_QUEUE_DEPTH) idx = (uint8_t)(idx - BLE_ETH_TX_QUEUE_DEPTH);
+        uint8_t *full_buf = g_tx_queue.chunks[idx].data;
+
         /* Build complete frame: header + frag_header + data + checksum */
         uint16_t total_payload = (uint16_t)(BLE_ETH_FRAG_HEADER_LEN + chunk_len);
-        uint8_t full_buf[BLE_ETH_TX_CHUNK_SIZE];
         uint16_t off = 0;
 
         full_buf[off++] = BLE_ETH_FRAME_HEAD1;
@@ -2200,19 +2243,15 @@ bool BLE_Eth_PushTargetData(uint8_t conn_id, const uint8_t *data, uint16_t len)
             full_buf[off++] = checksum;
         }
 
-        memcpy(g_tx_queue.chunks[g_tx_queue.wr].data, full_buf, off);
-        normalize_frame_checksum(g_tx_queue.chunks[g_tx_queue.wr].data, off);
-        g_tx_queue.chunks[g_tx_queue.wr].len = off;
-        g_tx_enq_ms[g_tx_queue.wr] = now;
-
-        g_tx_queue.wr++;
-        if (g_tx_queue.wr >= BLE_ETH_TX_QUEUE_DEPTH) g_tx_queue.wr = 0;
-        g_tx_queue.count++;
+        g_tx_queue.chunks[idx].len = off;
+        g_tx_enq_ms[idx] = now;
+        /* Publish: data, len and timestamp must be stored before ready=1. */
+        __asm volatile ("" ::: "memory");
+        g_tx_queue.chunks[idx].ready = 1;
 
         offset = (uint16_t)(offset + chunk_len);
     }
 
-    txq_unlock(irq);
     return true;
 }
 
@@ -2390,6 +2429,15 @@ uint16_t BLE_Eth_GetNextTxChunk(uint8_t *buf, uint16_t max_len)
 {
     if (max_len == 0) return 0;
 
+    /* The head slot may be reserved but not yet built (producer is an ISR that
+     * preempted us; it publishes with ready=1). Spin briefly with interrupts
+     * enabled for it to finish instead of taking the lock and missing it. */
+    for (uint16_t spin = 0; spin < 4000u; spin++) {
+        uint8_t rd = g_tx_queue.rd;
+        if (g_tx_queue.count == 0u || g_tx_queue.chunks[rd].ready) break;
+        __asm volatile ("nop");
+    }
+
     uint32_t irq = txq_lock();
 
     /* ACK frames may only jump ahead of data at a frame boundary. While the
@@ -2415,6 +2463,11 @@ uint16_t BLE_Eth_GetNextTxChunk(uint8_t *buf, uint16_t max_len)
     }
 
     ble_eth_tx_chunk_t *chunk = &g_tx_queue.chunks[g_tx_queue.rd];
+    if (!chunk->ready) {
+        /* Still reserved and being built; report nothing this pass. */
+        txq_unlock(irq);
+        return 0;
+    }
     uint16_t len = chunk->len;
     if (len > max_len) len = max_len;
     memcpy(buf, chunk->data, len);
@@ -2468,6 +2521,7 @@ void BLE_Eth_ConsumeTxChunk(uint16_t len)
          * recycled, so residence covers enqueue -> last notified byte. */
         txstat_note_ship(g_tx_enq_ms[g_tx_queue.rd]);
 
+        chunk->ready = 0;
         g_tx_queue.rd++;
         if (g_tx_queue.rd >= BLE_ETH_TX_QUEUE_DEPTH) g_tx_queue.rd = 0;
         g_tx_queue.count--;
@@ -2552,9 +2606,13 @@ static uint16_t tcp_checksum(const uint8_t *tcp_hdr, uint16_t tcp_len,
 }
 
 /* Build Ethernet + IPv4 + TCP frame and send via ECM callback.
-   Returns 1 on success, 0 if no callback registered. */
-static uint8_t send_tcp_frame(uint8_t conn_id, uint16_t tcp_flags,
-                              const uint8_t *payload, uint16_t payload_len)
+   Returns 1 on success, 0 if no callback registered.
+   buf is context-private scratch (main-loop or ISR buffer); the ECM queue
+   push is serialized by queue_push() itself, so no interrupt lock is needed
+   around the build. */
+static uint8_t send_tcp_frame_buf(uint8_t conn_id, uint16_t tcp_flags,
+                                  const uint8_t *payload, uint16_t payload_len,
+                                  uint8_t *buf, uint16_t buf_cap)
 {
     if (!g_ecm_tx_cb) return 0;
 
@@ -2573,13 +2631,8 @@ static uint8_t send_tcp_frame(uint8_t conn_id, uint16_t tcp_flags,
     /* Build frame: 14 Eth + 20 IPv4 + 20/24 TCP + payload */
     uint16_t total = 14 + 20 + tcp_hdr_len + payload_len;
     if (total > 1514) return 0;
+    if (total > buf_cap) return 0;
 
-    /* The static frame buffer is shared with the USBFS ISR ACK path. Keep
-     * interrupts off for the (short) build+enqueue so a nested send cannot
-     * rewrite the bytes half way through. txq_lock saves/restores MIE, so
-     * entering from an ISR does not re-enable interrupts on exit. */
-    uint32_t irq = txq_lock();
-    uint8_t *buf = g_tcp_tx_frame;
     uint16_t off = 0;
 
     /* Ethernet header */
@@ -2665,7 +2718,6 @@ static uint8_t send_tcp_frame(uint8_t conn_id, uint16_t tcp_flags,
     }
 
     uint8_t queued = g_ecm_tx_cb(buf, total);
-    txq_unlock(irq);
 
     if (!queued) {
         g_eth_tx_fail++;
@@ -2679,6 +2731,20 @@ static uint8_t send_tcp_frame(uint8_t conn_id, uint16_t tcp_flags,
     if (tcp_flags & 0x01) c->local_seq++;  /* FIN increments seq */
     if (payload_len > 0) c->local_seq += payload_len;
     return 1;
+}
+
+static uint8_t send_tcp_frame(uint8_t conn_id, uint16_t tcp_flags,
+                              const uint8_t *payload, uint16_t payload_len)
+{
+    return send_tcp_frame_buf(conn_id, tcp_flags, payload, payload_len,
+                              g_tcp_tx_frame, (uint16_t)sizeof(g_tcp_tx_frame));
+}
+
+static uint8_t send_tcp_frame_isr(uint8_t conn_id, uint16_t tcp_flags,
+                                  const uint8_t *payload, uint16_t payload_len)
+{
+    return send_tcp_frame_buf(conn_id, tcp_flags, payload, payload_len,
+                              g_tcp_tx_frame_isr, (uint16_t)sizeof(g_tcp_tx_frame_isr));
 }
 
 static uint8_t send_tcp_syn(uint8_t conn_id)
@@ -2773,9 +2839,8 @@ static uint8_t send_icmp_echo(uint8_t conn_id)
     const uint16_t icmp_len = 8u + 8u;  /* header + transmit timestamp */
     const uint16_t total = 14u + 20u + icmp_len;
 
-    /* Same shared scratch buffer as the TCP path, and it is also written from
-     * the USBFS ISR, so keep the build inside the lock. */
-    uint32_t irq = txq_lock();
+    /* Main-loop only (ARP reply / periodic tick); the ISR path has its own
+     * buffer, so no interrupt lock is needed around the build. */
     uint8_t *buf = g_tcp_tx_frame;
     uint16_t off = 0;
 
@@ -2815,7 +2880,6 @@ static uint8_t send_icmp_echo(uint8_t conn_id)
     off += icmp_len;
 
     uint8_t queued = g_ecm_tx_cb(buf, total);
-    txq_unlock(irq);
 
     if (!queued) {
         g_eth_tx_fail++;
@@ -2895,7 +2959,9 @@ void BLE_Eth_SendDataToEth(uint8_t conn_id, const uint8_t *data, uint16_t len)
          * this path blocks, so a plain spin never makes progress (measured:
          * 20 attempts, still busy). Run the bridge's own TX poll between
          * attempts: it moves queued frames into the endpoint and frees the
-         * slot we are waiting for. */
+         * slot we are waiting for. On ECM the tunnel frames live in their
+         * own priority queue (see ECM_Bridge_SendRawFrame), so only a busy
+         * target endpoint -- never bulk ECM traffic -- can hold them back. */
         uint8_t queued = 0;
         for (uint8_t attempt = 0; attempt < BLE_ETH_UPLINK_SEND_RETRIES; attempt++) {
             if (send_tcp_frame(conn_id, 0x18, data + off, seg_len)) {  /* PSH+ACK */
@@ -2903,7 +2969,13 @@ void BLE_Eth_SendDataToEth(uint8_t conn_id, const uint8_t *data, uint16_t len)
                 break;
             }
             g_dbg_uplink_retry++;
+            /* One poll per wait: ECM EP7 stays busy until the target host has
+             * taken the IN packet, so extra back-to-back polls only spin. */
+#if USB_WORK_MODE_BRIDGE_ECM
+            ECM_Bridge_Poll();
+#else
             NCM_Bridge_Poll();
+#endif
             Delay_Us(BLE_ETH_UPLINK_RETRY_US);
         }
         if (!queued) {
@@ -3073,7 +3145,7 @@ bool BLE_Eth_HandleTargetFrame(const uint8_t *frame, uint16_t len)
             c->remote_mss = (mss != 0u) ? mss : BLE_ETH_TCP_DEFAULT_MSS;
         }
 
-        send_tcp_frame((uint8_t)conn_id, 0x10, NULL, 0);  /* ACK */
+        send_tcp_frame_isr((uint8_t)conn_id, 0x10, NULL, 0);  /* ACK */
         queue_connect_response(c->peer_addr, (uint8_t)conn_id, BLE_ETH_STATUS_SUCCESS);
         evt_conn_opened((uint8_t)conn_id, BLE_ETH_STATUS_SUCCESS);
         return true;
@@ -3112,7 +3184,7 @@ bool BLE_Eth_HandleTargetFrame(const uint8_t *frame, uint16_t len)
          * already accepted.
          */
         g_dbg_tcp_seq_mism++;
-        send_tcp_frame((uint8_t)conn_id, 0x10, NULL, 0);
+        send_tcp_frame_isr((uint8_t)conn_id, 0x10, NULL, 0);
         return true;
     }
 
@@ -3130,7 +3202,7 @@ bool BLE_Eth_HandleTargetFrame(const uint8_t *frame, uint16_t len)
          * drained, so the target is not paced by its own RTO timer. */
         g_tcp_win_update_conn = (int8_t)conn_id;
     }
-    send_tcp_frame((uint8_t)conn_id, 0x10, NULL, 0);  /* ACK received data (or dup-ACK for backpressure) */
+    send_tcp_frame_isr((uint8_t)conn_id, 0x10, NULL, 0);  /* ACK received data (or dup-ACK for backpressure) */
     return pushed;
 }
 
@@ -3236,3 +3308,270 @@ bool BLE_Eth_AutoConnect(void)
 }
 
 #endif /* USB_WORK_MODE_BRIDGE_TUNNEL */
+
+#ifdef ENABLE_BLE
+/* ======================== WCH LL duplicate-RX workaround ==================
+ *
+ * libwchble.a runs ble_ll_chkcrc() -- the AES-CCM/MIC validation of the
+ * received PDU -- before LL_ConnectFlowcontrolRx() checks whether the PDU is
+ * a retransmission (same SN as the packet already accepted).  A slave whose
+ * empty-PDU ACK was missed by the central therefore receives the same
+ * encrypted PDU again; the AES engine decrypts it with the already advanced
+ * RX counter, flags a MIC failure (chkcrc returns 0x0e) and ll_slave_process
+ * counts it in the consecutive-MIC-failure counter at conn+25.  Sixteen
+ * consecutive retransmissions make the slave terminate the link with 0x3d
+ * (MIC Failure).
+ *
+ * Hook 1 (tools/patch_ll_dupmic.py): if chkcrc returned 0x0e but the header
+ * SN differs from LL_ConnectFlowcontrolRx's expected SN (bit2 of conn+12),
+ * the PDU is a retransmission of the last accepted packet; report success so
+ * the library takes its own duplicate path -- discard, re-ACK, no RX-counter
+ * bump, no MIC-failure count.
+ *
+ * Hook 2 (counter resync): a genuine MIC failure on a *new* SN packet means
+ * the peer encrypted it with a different packetCounter than our RX counter
+ * (conn+236).  With the RTL8761B host controller this happens sporadically
+ * while the host USB bus is loaded: the controller's TX packetCounter slips
+ * ahead of the peer.  The library would retry the same PDU until 16
+ * consecutive MIC failures and kill the link.  Instead, on each genuine
+ * failure we park conn+236 at a nearby candidate (orig+1, orig-1, orig+2,
+ * orig-2, ...); the host retransmits the same PDU after every failed ACK, so
+ * a matching candidate validates the MIC on the retransmission, the library
+ * accepts the packet and realigns -- no link drop, no data loss.  If no
+ * candidate matches, the counter is restored and the normal 0x3d
+ * termination runs its course.
+ */
+volatile uint16_t g_dbg_mic_calls = 0;
+volatile uint16_t g_dbg_mic_map = 0;
+volatile uint16_t g_dbg_mic_unmap = 0;
+volatile uint16_t g_dbg_mic_other = 0;
+volatile uint16_t g_dbg_mic_rs_try = 0;
+volatile uint16_t g_dbg_mic_rs_ok = 0;
+volatile int8_t   g_dbg_mic_rs_k = 0;
+volatile uint8_t  g_dbg_mic_rs_state = 0;
+volatile uint32_t g_dbg_mic_rs_orig = 0;
+volatile uint16_t g_dbg_mic_drop = 0;
+/* Last-hook-call snapshot of link state (updated on every call). */
+volatile uint8_t  g_dbg_st_c1 = 0, g_dbg_st_c12 = 0, g_dbg_st_c13 = 0, g_dbg_st_c15 = 0;
+volatile uint8_t  g_dbg_st_c17 = 0, g_dbg_st_c22 = 0, g_dbg_st_c25 = 0, g_dbg_st_c26 = 0;
+volatile uint16_t g_dbg_st_c66 = 0;
+volatile uint32_t g_dbg_st_c288 = 0;
+/* TX-side observation (direction B: host RX counter vs device TX counter). */
+volatile uint16_t g_dbg_tx_cnt = 0;      /* conn+228 low 16 at hook */
+volatile uint8_t  g_dbg_tx_c232 = 0;
+volatile uint8_t  g_dbg_tx_sn = 0;       /* conn+12 bit3 at hook */
+volatile uint8_t  g_dbg_tx_hdr = 0;      /* received PDU header byte at hook */
+volatile uint8_t  g_dbg_tx_pend = 0;     /* conn+21 pending TX length at hook */
+volatile uint8_t  g_dbg_tx_c15 = 0;      /* conn+15 at hook */
+volatile uint16_t g_dbg_tx_step = 0;     /* new PDU loaded: cnt+1 and SN toggled */
+volatile uint16_t g_dbg_tx_same = 0;     /* no TX counter/SN change between hooks */
+volatile uint16_t g_dbg_tx_anom = 0;     /* cnt/SN changed inconsistently */
+volatile uint8_t  g_dbg_tx_anom_d = 0;
+volatile uint8_t  g_dbg_tx_anom_sn = 0;
+volatile uint8_t  g_dbg_tx_anom_nesn = 0;
+volatile uint8_t  g_dbg_tx_anom_c12 = 0;
+volatile uint16_t g_dbg_tx_prev = 0;
+volatile uint8_t  g_dbg_tx_prev_sn = 0;
+volatile uint8_t  g_dbg_tx_seen = 0;
+/* Per-hook-call event ring (last 16 ll_slave_process RX checks). */
+#define DBG_RING_N 16
+volatile uint32_t g_dbg_ring[DBG_RING_N][4];
+volatile uint8_t  g_dbg_ring_idx = 0;
+
+/* TX encryption event ring: one entry per AES_DevPktEnc call in
+ * ll_slave_process (i.e. every encrypted PDU actually handed to the radio,
+ * including re-encryptions of retransmissions). */
+#define DBG_ENC_N 16
+volatile uint32_t g_dbg_enc[DBG_ENC_N][2];
+volatile uint8_t  g_dbg_enc_idx = 0;
+
+__attribute__((used)) void ble_ll_tx_enc_record(uint32_t conn)
+{
+    uint8_t i = (uint8_t)(g_dbg_enc_idx & (DBG_ENC_N - 1u));
+    uint32_t cnt = *(volatile uint16_t *)(conn + 228u);
+    uint32_t len = *(volatile uint8_t *)(conn + 21u);
+    uint32_t c12 = *(volatile uint8_t *)(conn + 12u);
+    uint32_t c19 = *(volatile uint8_t *)(conn + 19u);
+    uint32_t c27 = *(volatile uint8_t *)(conn + 27u);
+    uint32_t c15 = *(volatile uint8_t *)(conn + 15u);
+    uint32_t buf0 = 0;
+    uint32_t txb = *(volatile uint32_t *)(conn + 272u);
+    if (txb >= 0x20000000u && txb < 0x20010000u) buf0 = *(volatile uint8_t *)txb;
+    g_dbg_enc[i][0] = cnt | (len << 16) | (c12 << 24);
+    g_dbg_enc[i][1] = c19 | (c27 << 8) | (c15 << 16) | (buf0 << 24);
+    g_dbg_enc_idx++;
+}
+
+extern volatile uint32_t systick_ms;
+
+#define MIC_RS_TRIES 8
+
+__attribute__((used)) uint32_t ble_ll_rx_dupmic_fixup(uint32_t conn, uint32_t res)
+{
+    uint32_t r = res & 0xFFu;
+    { uint32_t sp_; __asm volatile ("mv %0, sp" : "=r"(sp_)); if (sp_ < g_dbg_min_sp) g_dbg_min_sp = sp_; }
+    uint32_t pdu = *(volatile uint32_t *)(conn + 276u);
+    uint32_t hdr = 0, expected_sn = (*(volatile uint8_t *)(conn + 12u) >> 2) & 1u;
+    uint32_t rxcnt = *(volatile uint32_t *)(conn + 236u);
+
+    if (pdu >= 0x20000000u && pdu < 0x20010000u) hdr = *(volatile uint8_t *)pdu;
+
+    g_dbg_mic_calls++;
+    g_dbg_st_c1 = *(volatile uint8_t *)(conn + 1u);
+    g_dbg_st_c12 = *(volatile uint8_t *)(conn + 12u);
+    g_dbg_st_c13 = *(volatile uint8_t *)(conn + 13u);
+    g_dbg_st_c15 = *(volatile uint8_t *)(conn + 15u);
+    g_dbg_st_c17 = *(volatile uint8_t *)(conn + 17u);
+    g_dbg_st_c22 = *(volatile uint8_t *)(conn + 22u);
+    g_dbg_st_c25 = *(volatile uint8_t *)(conn + 25u);
+    g_dbg_st_c26 = *(volatile uint8_t *)(conn + 26u);
+    g_dbg_st_c66 = *(volatile uint16_t *)(conn + 66u);
+    g_dbg_st_c288 = *(volatile uint32_t *)(conn + 288u);
+
+    {
+        uint8_t ri = (uint8_t)(g_dbg_ring_idx & (DBG_RING_N - 1u));
+        g_dbg_ring[ri][0] = (hdr & 0xFFu) | ((r & 0xFFu) << 8) |
+                            ((uint32_t)g_dbg_st_c12 << 16) | ((uint32_t)g_dbg_st_c17 << 24);
+        g_dbg_ring[ri][1] = (uint32_t)g_dbg_st_c13 | ((uint32_t)g_dbg_st_c22 << 8) |
+                            ((uint32_t)(*(volatile uint8_t *)(conn + 23u)) << 16) |
+                            ((uint32_t)(*(volatile uint8_t *)(conn + 16u)) << 24);
+        g_dbg_ring[ri][2] = (uint32_t)(*(volatile uint8_t *)(conn + 21u)) |
+                            ((uint32_t)(*(volatile uint8_t *)(conn + 27u)) << 8) |
+                            ((uint32_t)(*(volatile uint8_t *)(conn + 76u)) << 16) |
+                            ((uint32_t)g_dbg_st_c15 << 24);
+        g_dbg_ring[ri][3] = (uint32_t)(*(volatile uint16_t *)(conn + 228u)) |
+                            ((uint32_t)(*(volatile uint16_t *)(conn + 236u)) << 16);
+        g_dbg_ring_idx++;
+    }
+
+    {
+        uint16_t cnt = *(volatile uint16_t *)(conn + 228u);
+        uint8_t c12 = *(volatile uint8_t *)(conn + 12u);
+        uint8_t sn = (uint8_t)((c12 >> 3) & 1u);
+        uint8_t nesn = (uint8_t)((hdr >> 2) & 1u);
+        g_dbg_tx_cnt = cnt;
+        g_dbg_tx_c232 = *(volatile uint8_t *)(conn + 232u);
+        g_dbg_tx_sn = sn;
+        g_dbg_tx_hdr = (uint8_t)hdr;
+        g_dbg_tx_pend = *(volatile uint8_t *)(conn + 21u);
+        g_dbg_tx_c15 = *(volatile uint8_t *)(conn + 15u);
+        if (g_dbg_tx_seen) {
+            uint16_t d = (uint16_t)(cnt - g_dbg_tx_prev);
+            uint8_t snc = (uint8_t)(sn != g_dbg_tx_prev_sn);
+            if (d == 0u && snc == 0u) {
+                g_dbg_tx_same++;
+            } else if (d == 1u && snc != 0u) {
+                g_dbg_tx_step++;
+            } else {
+                g_dbg_tx_anom++;
+                g_dbg_tx_anom_d = (uint8_t)d;
+                g_dbg_tx_anom_sn = snc;
+                g_dbg_tx_anom_nesn = nesn;
+                g_dbg_tx_anom_c12 = c12;
+            }
+        }
+        g_dbg_tx_seen = 1;
+        g_dbg_tx_prev = cnt;
+        g_dbg_tx_prev_sn = sn;
+    }
+
+    if (r == 0u) {
+        if (g_dbg_mic_rs_state != 0 && pdu >= 0x20000000u && pdu < 0x20010000u &&
+            *(volatile uint8_t *)(pdu + 1u) != 0u) {
+            g_dbg_mic_rs_ok++;
+            g_dbg_mic_rs_k = (int8_t)(rxcnt - g_dbg_mic_rs_orig);
+            g_dbg_mic_rs_state = 0;
+            /* Resynced PDU validated on the candidate counter.  If it is a
+             * continuation fragment (LLID=1) accepted out of sequence (its
+             * start fragment was lost when the tx counter slipped), the host
+             * stack's HOST_RecvDataPackets() rejects it forever and the whole
+             * LL data report path stalls.  Strip LLID to 0 so SN/RX counter
+             * still advance (peer gets its ACK) but the payload is dropped;
+             * the upper layer tunnel protocol retransmits the lost frame. */
+            if ((hdr & 3u) == 1u) {
+                *(volatile uint8_t *)pdu = (uint8_t)(hdr & 0xFCu);
+                g_dbg_mic_drop++;
+            }
+        }
+        return res;
+    }
+    if (r == 0x0Eu) {
+        if (pdu >= 0x20000000u && pdu < 0x20010000u) {
+            if (((hdr >> 3) & 1u) != expected_sn) {
+                g_dbg_mic_map++;
+                return 0u;   /* retransmission of last accepted PDU */
+            }
+            g_dbg_mic_unmap++;
+            if (g_dbg_mic_rs_state == 0) {
+                g_dbg_mic_rs_orig = rxcnt;
+            }
+            if (g_dbg_mic_rs_state < MIC_RS_TRIES) {
+                int32_t k = (g_dbg_mic_rs_state & 1) ? -(int32_t)((g_dbg_mic_rs_state + 1) >> 1)
+                                                     :  (int32_t)((g_dbg_mic_rs_state >> 1) + 1);
+                g_dbg_mic_rs_state++;
+                *(volatile uint32_t *)(conn + 236u) = (uint32_t)(g_dbg_mic_rs_orig + k);
+                g_dbg_mic_rs_try++;
+                g_dbg_mic_rs_k = (int8_t)k;
+            } else if (g_dbg_mic_rs_state == MIC_RS_TRIES) {
+                *(volatile uint32_t *)(conn + 236u) = g_dbg_mic_rs_orig;
+                g_dbg_mic_rs_state++;
+                g_dbg_mic_rs_k = 0;
+            }
+            return res;
+        }
+        g_dbg_mic_unmap++;
+        return res;
+    }
+    g_dbg_mic_other++;
+    return res;
+}
+
+__asm__(
+    ".section .text.ble_ll_fixup, \"ax\"\n"
+    ".option push\n"
+    ".option norvc\n"
+    ".align 2\n"
+    ".global ble_ll_rx_dupmic_hook\n"
+    "ble_ll_rx_dupmic_hook:\n"
+    "  addi sp, sp, -32\n"
+    "  sw ra, 28(sp)\n"
+    /* Run the original validation first: a0..a3 are still the exact
+     * arguments (PDU pointer, encryption flag, two status out-pointers)
+     * that the call site had put in place.  chkcrc returns its status in
+     * a0 (0x00 ok, 0x06 status mismatch, 0x0e MIC failure). */
+    "  call ble_ll_chkcrc\n"
+    "  mv a1, a0\n"          /* res = chkcrc result */
+    "  mv a0, s0\n"          /* conn (ll_slave_process keeps it in s0) */
+    "  call ble_ll_rx_dupmic_fixup\n"
+    "  lw ra, 28(sp)\n"
+    "  addi sp, sp, 32\n"
+    "  lla a5, gBleIPPara\n"
+    "  sb a0, 6(a5)\n"       /* instruction replaced by the patch */
+    "  lla t6, ble_ll_rx_dupmic_resume\n"
+    "  lw t6, 0(t6)\n"
+    "  jr t6\n"
+    ".align 2\n"
+    ".global ble_ll_rx_dupmic_resume\n"
+    "ble_ll_rx_dupmic_resume:\n"
+    "  .word 0\n"
+    ".align 2\n"
+    ".global ble_ll_tx_enc_hook\n"
+    "ble_ll_tx_enc_hook:\n"
+    "  addi sp, sp, -12\n"
+    "  sw a0, 8(sp)\n"
+    "  sw a1, 4(sp)\n"
+    "  mv a0, a1\n"
+    "  call ble_ll_tx_enc_record\n"
+    "  lw a1, 4(sp)\n"
+    "  lw a0, 8(sp)\n"
+    "  lla t6, ble_ll_tx_enc_resume\n"
+    "  lw ra, 0(t6)\n"
+    "  addi sp, sp, 12\n"
+    "  j AES_DevPktEnc\n"
+    "  .align 2\n"
+    ".global ble_ll_tx_enc_resume\n"
+    "ble_ll_tx_enc_resume:\n"
+    "  .word 0\n"
+    ".option pop\n"
+);
+#endif /* ENABLE_BLE */

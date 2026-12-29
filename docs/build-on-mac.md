@@ -126,12 +126,15 @@ The default is mode 9 (`hid_acm_ncm_bridge`, CDC-NCM + CDC-ACM) for `keymod-plus
 `keymod-plus-beta`, and mode 8 (`hid_ncm_bridge`, NCM only) for `keymod-mini` — its bare
 image name is that default.
 
-`USB_WORK_MODE_RUNTIME_PROFILES=0` used to be a third: with `1` (the makefile default) a stale
+`USB_WORK_MODE_RUNTIME_PROFILES=0` used to be a third: with `1` (the makefile default until 2026-12-28; now `0`) a stale
 mode record in flash wins over the compiled mode, so the image enumerates but exposes the wrong
 function, e.g. no NIC. `build.sh` now passes `0` on its own for any bridge mode — NCM and ECM
-alike, the same value `build.yml` uses; spelling it out is harmless but no longer needed. It is
-not optional for ECM: with `1` the mode-7 image compiles every bridge descriptor and overflows
-RAM by 16.8 KB (`.bss` runs to `0x200139cf` against the stack at `0x2000F800`).
+alike, the same value `build.yml` uses; spelling it out is harmless but no longer needed. The
+old RAM overflow with `1` (mode 7 `.bss` ran to `0x200139cf` against the stack at `0x2000F800`)
+is handled since 2026-12-28: with `USB_WORK_MODE_RUNTIME_PROFILES=1` the build uses
+`HAL/Link_overlay.ld`, which overlaps the mode-exclusive buffers. Verified on the merged tree
+(2026-12-29, xPack GCC 15.2, base mode 8, keymod-plus): 62,628 B RAM used, 860 B
+headroom — re-measure with MRS GCC 8.2 before quoting MRS figures.
 
 Images built this way are for the bench only. Ship builds must still come from the 8.2 toolchain:
 it is the only one that produces the fast-interrupt code the firmware was written for, and the

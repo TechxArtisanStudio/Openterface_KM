@@ -55,8 +55,13 @@ const uint8_t MyCfgDescr[ ] =
     0x09,                                                   // bLength
     0x02,                                                   // bDescriptorType
 #if USB_WORK_MODE_HAS_TARGET_UAC
+#if USB_WORK_MODE_HOST_UAC_MIDI
+    0x5D, 0x01,                                             // wTotalLength: 349 = 0x015D (100 HID + 9 cfg + 166 UAC + 74 MIDI)
+    0x08,                                                   // bNumInterfaces: 4 HID + 1 AC + 2 AS + 1 MS = 8
+#else
     0x12, 0x01,                                             // wTotalLength: 274 = 0x0112 (100 HID + 9 cfg + 165 UAC)
     0x07,                                                   // bNumInterfaces: 4 HID + 1 AC + 2 AS = 7
+#endif
 #elif USB_WORK_MODE_HAS_HOST_ACM_AND_ECM
     0x0D, 0x01,                                             // wTotalLength: 269 = 0x010D (9 cfg + 50 HID + 66 ACM + 72 Host ECM + 72 Target ECM)
     0x08,                                                   // bNumInterfaces: 2 HID + 2 ACM + 2 Host ECM + 2 Target ECM = 8
@@ -566,7 +571,7 @@ const uint8_t MyCfgDescr[ ] =
 
 #endif /* USB_WORK_MODE_HAS_TARGET_CDC_ACM */
 
-#if USB_WORK_MODE_HAS_TARGET_CDC_ECM && !USB_WORK_MODE_HAS_HOST_ACM_AND_ECM
+#if USB_WORK_MODE_HAS_TARGET_CDC_ECM && !USB_WORK_MODE_HAS_HOST_ACM_AND_ECM && !USB_WORK_MODE_HAS_TARGET_UAC
     /* IAD: CDC ECM (IF4=comm + IF5=data) */
     0x08,                                                   // bLength
     0x0B,                                                   // bDescriptorType (IAD)
@@ -671,6 +676,17 @@ const uint8_t MyCfgDescr[ ] =
     0x00,                                                   // iInterface
 
     /* CS Interface: AC Header */
+#if USB_WORK_MODE_HOST_UAC_MIDI
+    0x0B,                                                   // bLength (8 + 3 baInterfaceNr = 11)
+    USB_DESC_TYPE_CS_INTERFACE,                             // bDescriptorType
+    UAC_AC_HEADER,                                          // bDescriptorSubtype
+    0x00, 0x01,                                             // bcdADC 1.00
+    0x35, 0x00,                                             // wTotalLength: 53 = 0x35
+    0x03,                                                   // bInCollection: 3 streaming interfaces
+    0x05,                                                   // baInterfaceNr(1): IF5 (AS IN)
+    0x06,                                                   // baInterfaceNr(2): IF6 (AS OUT)
+    0x07,                                                   // baInterfaceNr(3): IF7 (MIDI-Streaming)
+#else
     0x0A,                                                   // bLength (8 + 2 baInterfaceNr)
     USB_DESC_TYPE_CS_INTERFACE,                             // bDescriptorType
     UAC_AC_HEADER,                                          // bDescriptorSubtype
@@ -680,6 +696,7 @@ const uint8_t MyCfgDescr[ ] =
     0x02,                                                   // bInCollection: 2 streaming interfaces
     0x05,                                                   // baInterfaceNr(1): IF5 (AS IN)
     0x06,                                                   // baInterfaceNr(2): IF6 (AS OUT)
+#endif
 
     /* CS Interface: Input Terminal 1 — USB streaming (Target PC sends playback audio) */
     0x0C,                                                   // bLength
@@ -845,12 +862,43 @@ const uint8_t MyCfgDescr[ ] =
     UAC_EP_GENERAL,                                         // bDescriptorSubtype
     0x01,                                                   // bmAttributes: sampling frequency control
     0x00,                                                   // bLockDelayUnits
-    0x00, 0x00                                              // wLockDelay
+    0x00, 0x00,  // wLockDelay (comma required before conditional MIDI block)
+#if USB_WORK_MODE_HOST_UAC_MIDI
+    /* ====== Audio MIDI-Streaming 1.0 (IF7, EP7 bulk 64 B) ==============
+     * Appended after IF6 (AudioStreaming OUT); linked to the Audio function
+     * through AC Header baInterfaceNr(3)=7.  Target PC sends MIDI events on
+     * EP7 OUT (0x07) and receives them on EP7 IN (0x87).
+     * MS class-specific total = 65 = 0x41; interface block = 9 + 65 = 74 B. */
+    /* Interface Descriptor: IF7 MIDIStreaming, 2 endpoints, alt 0 only */
+    0x09, 0x04, 0x07, 0x00, 0x02, 0x01, 0x03, 0x00, 0x00,
+    /* CS Interface: MS Header (bcdMSC 1.00, wTotalLength 0x0041 = 65) */
+    0x07, 0x24, 0x01, 0x00, 0x01, 0x41, 0x00,
+    /* MIDI IN Jack  EMBEDDED id=1 */
+    0x06, 0x24, 0x02, 0x01, 0x01, 0x00,
+    /* MIDI IN Jack  EXTERNAL id=2 */
+    0x06, 0x24, 0x02, 0x02, 0x02, 0x00,
+    /* MIDI OUT Jack EMBEDDED id=3 sources=[2] */
+    0x09, 0x24, 0x03, 0x01, 0x03, 0x01, 0x02, 0x01, 0x00,
+    /* MIDI OUT Jack EXTERNAL id=4 sources=[1] */
+    0x09, 0x24, 0x03, 0x02, 0x04, 0x01, 0x01, 0x01, 0x00,
+    /* Standard EP: EP7 OUT 0x07 bulk 64 B (Target PC -> device) */
+    0x09, 0x05, 0x07, 0x02, 0x40, 0x00, 0x00, 0x00, 0x00,
+    /* CS Endpoint: MS_GENERAL, assoc jack id=1 (Embedded MIDI IN) */
+    0x05, 0x25, 0x01, 0x01, 0x01,
+    /* Standard EP: EP7 IN 0x87 bulk 64 B (device -> Target PC) */
+    0x09, 0x05, 0x87, 0x02, 0x40, 0x00, 0x00, 0x00, 0x00,
+    /* CS Endpoint: MS_GENERAL, assoc jack id=3 (Embedded MIDI OUT) */
+    0x05, 0x25, 0x01, 0x01, 0x03,
+#endif /* USB_WORK_MODE_HOST_UAC_MIDI */
 #endif /* USB_WORK_MODE_HAS_TARGET_UAC */
 };
 
 #if USB_WORK_MODE_HAS_TARGET_UAC
+#if USB_WORK_MODE_HOST_UAC_MIDI
+typedef char MyCfgDescr_SizeCheck[(sizeof(MyCfgDescr) == 349) ? 1 : -1];
+#else
 typedef char MyCfgDescr_SizeCheck[(sizeof(MyCfgDescr) == 274) ? 1 : -1];
+#endif
 #elif USB_WORK_MODE_HAS_HOST_ACM_AND_ECM
 typedef char MyCfgDescr_SizeCheck[(sizeof(MyCfgDescr) == 269) ? 1 : -1];
 #elif USB_WORK_MODE_HAS_HOST_CDC_NCM
@@ -863,12 +911,20 @@ typedef char MyCfgDescr_SizeCheck[(sizeof(MyCfgDescr) == 188) ? 1 : -1];
 typedef char MyCfgDescr_SizeCheck[(sizeof(MyCfgDescr) == 109) ? 1 : -1];
 #endif
 
-#if USB_WORK_MODE_RUNTIME_PROFILES
+/* Active-mode config-descriptor builder.  Needed by runtime profile images
+ * (every mode) and by static mode 5 (Target UAC + Target ECM), whose laid-out
+ * descriptor (HID 109 + UAC 165 + ECM 79 = 353 B, 9 interfaces) is assembled
+ * at runtime instead of a fixed compile-time array. */
+#define USBFS_CFG_DESC_BUILDER (USB_WORK_MODE_RUNTIME_PROFILES || \
+                                (USB_WORK_MODE_HAS_TARGET_UAC && USB_WORK_MODE_HAS_TARGET_CDC_ECM))
+
+#if USBFS_CFG_DESC_BUILDER
 #define USBFS_RUNTIME_HID_CONFIG_DESC_SIZE 109u
 #define USBFS_RUNTIME_ACM_BLOCK_SIZE       66u
 #define USBFS_RUNTIME_ECM_BLOCK_SIZE       79u
 #define USBFS_RUNTIME_UAC_BLOCK_SIZE       UAC_USBFS_BLOCK_LEN
-#define USBFS_RUNTIME_MAX_CONFIG_DESC_SIZE 274u
+/* Space for HID + UAC + Target ECM (modes 2 and 5): 109 + 165 + 79 = 353. */
+#define USBFS_RUNTIME_MAX_CONFIG_DESC_SIZE 353u
 
 static const uint8_t USBFS_RuntimeHidConfigBase[USBFS_RUNTIME_HID_CONFIG_DESC_SIZE] = {
     0x09, 0x02, 0x6D, 0x00, 0x04, 0x01, 0x00, 0xA0, 0x32,
@@ -986,6 +1042,35 @@ static const uint8_t USBFS_RuntimeEcmBlock_Mode7[USBFS_RUNTIME_ECM_MODE7_BLOCK_S
     0x07, 0x05, 0x87, 0x02, 0x20, 0x00, 0x00,
 };
 
+/* Mode 5 (Target UAC + Target ECM) block: UAC occupies IF4-IF6 and endpoints
+ * EP5 IN (ISO) + EP6 OUT (ISO), leaving only EP6 IN and the bidirectional EP7
+ * pair inside the USBFS EP0-EP7 range.  Target ECM therefore lives on IF7
+ * (control, EP6 IN interrupt notification) + IF8 (data, EP7 OUT/IN bulk 32 B).
+ * The "notification" on EP6 IN uses the otherwise idle IN direction of EP6
+ * (UAC only uses EP6 OUT); its TX buffer is at EP6 buffer + 64. */
+#define USBFS_RUNTIME_ECM_UAC_BLOCK_SIZE   (8 + 9 + 5 + 5 + 13 + 7 + 9 + 9 + 7 + 7)
+static const uint8_t USBFS_RuntimeEcmBlock_Uac[USBFS_RUNTIME_ECM_UAC_BLOCK_SIZE] = {
+    /* IAD: Target ECM (IF7=comm + IF8=data) */
+    0x08, 0x0B, 0x04, 0x02, 0x02, 0x06, 0x00, 0x00,
+    /* Interface 7: CDC ECM control, 1 interrupt IN endpoint (notification) */
+    0x09, 0x04, 0x07, 0x00, 0x01, 0x02, 0x06, 0x00, 0x00,
+    /* CDC functional: header, union(7,8), Ethernet Networking (iMACAddress=5) */
+    0x05, 0x24, 0x00, 0x10, 0x01,
+    0x05, 0x24, 0x06, 0x07, 0x08,
+    0x0D, 0x24, 0x0F, 0x05, 0x00, 0x00, 0x00, 0x00, 0xEA, 0x05, 0x00, 0x00, 0x00,
+    /* Endpoint: notification EP6 IN, interrupt, 16 B, 16 ms */
+    0x07, 0x05, 0x86, 0x03, 0x10, 0x00, 0x10,
+    /* Interface 8: CDC ECM data, alt 0 (idle) */
+    0x09, 0x04, 0x08, 0x00, 0x00, 0x0A, 0x00, 0x00, 0x00,
+    /* Interface 8: CDC ECM data, alt 1 (EP7 OUT + EP7 IN) */
+    0x09, 0x04, 0x08, 0x01, 0x02, 0x0A, 0x00, 0x00, 0x00,
+    /* Endpoint: EP7 OUT bulk 32 B */
+    0x07, 0x05, 0x07, 0x02, 0x20, 0x00, 0x00,
+    /* Endpoint: EP7 IN bulk 32 B */
+    0x07, 0x05, 0x87, 0x02, 0x20, 0x00, 0x00,
+};
+typedef char USBFS_RuntimeEcmBlock_Uac_SizeCheck[(sizeof(USBFS_RuntimeEcmBlock_Uac) == USBFS_RUNTIME_ECM_UAC_BLOCK_SIZE) ? 1 : -1];
+
 static const uint8_t USBFS_RuntimeUacBlock[USBFS_RUNTIME_UAC_BLOCK_SIZE] = {
     0x09, 0x04, 0x04, 0x00, 0x00, 0x01, 0x01, 0x00, 0x00,
     0x0A, USB_DESC_TYPE_CS_INTERFACE, UAC_AC_HEADER, 0x00, 0x01,
@@ -1039,61 +1124,16 @@ static void USBFS_BuildRuntimeConfigDescriptor(void)
 
     memcpy(USBFS_RuntimeConfigDescriptor, USBFS_RuntimeHidConfigBase, USBFS_RUNTIME_HID_CONFIG_DESC_SIZE);
     if (USB_ModeConfig_ModeHasTargetUac(mode)) {
+        /* Modes 2 (UAC only) and 5 (UAC + Target ECM): UAC takes IF4-IF6
+         * with EP5 IN (ISO) / EP6 OUT (ISO).  Mode 5 appends the Target ECM
+         * block on IF7-IF8 (EP6 IN notification + bidirectional EP7). */
         memcpy(&USBFS_RuntimeConfigDescriptor[total_len], USBFS_RuntimeUacBlock, USBFS_RUNTIME_UAC_BLOCK_SIZE);
         total_len = (uint16_t)(total_len + USBFS_RUNTIME_UAC_BLOCK_SIZE);
         num_interfaces = 7u;
 
-        // Adjust interface and endpoint numbers in subsequent blocks if needed
-        if (USB_ModeConfig_ModeHasTargetCdcAcm(mode)) {
-            // ACM block should start after UAC's interfaces (4,5,6)
-            uint16_t acm_block_start = total_len;
-            memcpy(&USBFS_RuntimeConfigDescriptor[total_len], USBFS_RuntimeAcmBlock, USBFS_RUNTIME_ACM_BLOCK_SIZE);
-            total_len = (uint16_t)(total_len + USBFS_RUNTIME_ACM_BLOCK_SIZE);
-            // Patch ACM block interface numbers: +3 (to start at interface 7 instead of 4)
-            for (uint16_t i = 0; i < USBFS_RUNTIME_ACM_BLOCK_SIZE; i += 9) {
-                // Interface descriptor is 9 bytes: 0x09, 0x04, interface_num, ...
-                if (i + 2 < USBFS_RUNTIME_ACM_BLOCK_SIZE) {
-                    USBFS_RuntimeConfigDescriptor[acm_block_start + i + 2] += 3;
-                }
-            }
-            // Patch ACM block endpoint addresses: +2 (to start at endpoint 7 instead of 5)
-            // UAC uses endpoints 5-6, so ACM should start at 7
-            for (uint16_t i = 0; i < USBFS_RUNTIME_ACM_BLOCK_SIZE - 2; i++) {
-                if (USBFS_RuntimeConfigDescriptor[acm_block_start + i] == 0x07 &&
-                    USBFS_RuntimeConfigDescriptor[acm_block_start + i + 1] == 0x05) {
-                    // This is an endpoint descriptor, patch the address
-                    uint8_t addr = USBFS_RuntimeConfigDescriptor[acm_block_start + i + 2];
-                    uint8_t ep_num = addr & 0x0F;
-                    uint8_t direction = addr & 0x80;
-                    USBFS_RuntimeConfigDescriptor[acm_block_start + i + 2] = direction | (ep_num + 2);
-                }
-            }
-            num_interfaces = 9u;
-        }
-        else if (USB_ModeConfig_ModeHasTargetCdcEcm(mode)) {
-            // ECM block should start after UAC's interfaces (4,5,6)
-            uint16_t ecm_block_start = total_len;
-            memcpy(&USBFS_RuntimeConfigDescriptor[total_len], USBFS_RuntimeEcmBlock, USBFS_RUNTIME_ECM_BLOCK_SIZE);
-            total_len = (uint16_t)(total_len + USBFS_RUNTIME_ECM_BLOCK_SIZE);
-            // Patch ECM block interface numbers: +3 (to start at interface 7 instead of 4)
-            for (uint16_t i = 0; i < USBFS_RUNTIME_ECM_BLOCK_SIZE; i += 9) {
-                // Interface descriptor is 9 bytes: 0x09, 0x04, interface_num, ...
-                if (i + 2 < USBFS_RUNTIME_ECM_BLOCK_SIZE) {
-                    USBFS_RuntimeConfigDescriptor[ecm_block_start + i + 2] += 3;
-                }
-            }
-            // Patch ECM block endpoint addresses: +2 (to start at endpoint 7 instead of 5)
-            // UAC uses endpoints 5-6, so ECM should start at 7
-            for (uint16_t i = 0; i < USBFS_RUNTIME_ECM_BLOCK_SIZE - 2; i++) {
-                if (USBFS_RuntimeConfigDescriptor[ecm_block_start + i] == 0x07 &&
-                    USBFS_RuntimeConfigDescriptor[ecm_block_start + i + 1] == 0x05) {
-                    // This is an endpoint descriptor, patch the address
-                    uint8_t addr = USBFS_RuntimeConfigDescriptor[ecm_block_start + i + 2];
-                    uint8_t ep_num = addr & 0x0F;
-                    uint8_t direction = addr & 0x80;
-                    USBFS_RuntimeConfigDescriptor[ecm_block_start + i + 2] = direction | (ep_num + 2);
-                }
-            }
+        if (USB_ModeConfig_ModeHasTargetCdcEcm(mode)) {
+            memcpy(&USBFS_RuntimeConfigDescriptor[total_len], USBFS_RuntimeEcmBlock_Uac, USBFS_RUNTIME_ECM_UAC_BLOCK_SIZE);
+            total_len = (uint16_t)(total_len + USBFS_RUNTIME_ECM_UAC_BLOCK_SIZE);
             num_interfaces = 9u;
         }
     }
@@ -1177,19 +1217,95 @@ static void USBFS_BuildRuntimeConfigDescriptor(void)
 }
 #endif
 
+#if !USB_WORK_MODE_RUNTIME_PROFILES && USB_WORK_MODE_HAS_HOST_ACM_AND_ECM && USB_WORK_MODE_HAS_TARGET_CDC_ECM
+/* Static USBFS (Target PC) configuration descriptor for the mode-7 bridge.
+ *
+ * With runtime profiles disabled the USBFS port used to fall back to the
+ * combined MyCfgDescr above (8 interfaces / 269 B: 2 HID + Host ACM + Host
+ * ECM + Target ECM).  That layout belongs to the single-controller legacy
+ * design: its interface numbers, HID count and endpoints disagree with what
+ * the USBFS controller actually initialises in this mode (4 HID on EP1..EP4,
+ * EP5 IN notification, EP7 bidirectional) and with the SET_INTERFACE handler,
+ * which both expect the Target ECM on IF4/IF5.  Linux then reports
+ *   "config 1 interface 4 altsetting 0 has 0 endpoint descriptors ..."
+ * and the port never finishes configuration (it drops off the bus in a loop).
+ *
+ * This descriptor is the 6-interface / 188 B layout (109 B HID base + 79 B
+ * mode-7 ECM block) that the runtime builder produces for mode 7:
+ *   IF0..IF3  HID keyboard / rel. mouse / abs. mouse / multimedia (EP1..EP4 IN 8 B)
+ *   IF4       Target CDC-ECM control, EP5 IN notification 16 B, iMACAddress=5
+ *   IF5       Target CDC-ECM data, alt0 empty / alt1 EP7 OUT + EP7 IN 32 B
+ */
+static const uint8_t USBFS_StaticMode7CfgDescr[188] = {
+    /* Configuration Descriptor: wTotalLength 188 = 0x00BC, 6 interfaces */
+    0x09, 0x02, 0xBC, 0x00, 0x06, 0x01, 0x00, 0xA0, 0x32,
+
+    /* Interface 0: HID keyboard (EP1 IN) */
+    0x09, 0x04, 0x00, 0x00, 0x01, 0x03, 0x01, 0x01, 0x00,
+    0x09, 0x21, 0x11, 0x01, 0x00, 0x01, 0x22, 0x3E, 0x00,
+    0x07, 0x05, 0x81, 0x03, 0x08, 0x00, 0x0A,
+
+    /* Interface 1: HID relative mouse (EP2 IN) */
+    0x09, 0x04, 0x01, 0x00, 0x01, 0x03, 0x01, 0x00, 0x00,
+    0x09, 0x21, 0x10, 0x01, 0x00, 0x01, 0x22, 0x34, 0x00,
+    0x07, 0x05, 0x82, 0x03, 0x08, 0x00, 0x01,
+
+    /* Interface 2: HID absolute mouse (EP3 IN) */
+    0x09, 0x04, 0x02, 0x00, 0x01, 0x03, 0x00, 0x00, 0x00,
+    0x09, 0x21, 0x10, 0x01, 0x00, 0x01, 0x22, DEF_USBD_REPORT_DESC_LEN_ABS_MS, 0x00,
+    0x07, 0x05, 0x83, 0x03, 0x08, 0x00, 0x01,
+
+    /* Interface 3: HID multimedia / consumer keys (EP4 IN) */
+    0x09, 0x04, 0x03, 0x00, 0x01, 0x03, 0x00, 0x00, 0x00,
+    0x09, 0x21, 0x11, 0x01, 0x00, 0x01, 0x22, DEF_USBD_REPORT_DESC_LEN_MEDIA, 0x00,
+    0x07, 0x05, 0x84, 0x03, 0x08, 0x00, 0x0A,
+
+    /* IAD: Target CDC-ECM (IF4 = control, IF5 = data) */
+    0x08, 0x0B, 0x04, 0x02, 0x02, 0x06, 0x00, 0x00,
+    /* Interface 4: CDC-ECM control, 1 interrupt IN endpoint (EP5) */
+    0x09, 0x04, 0x04, 0x00, 0x01, 0x02, 0x06, 0x00, 0x00,
+    /* CDC functional: header, union(4,5), Ethernet Networking (iMACAddress=5) */
+    0x05, 0x24, 0x00, 0x10, 0x01,
+    0x05, 0x24, 0x06, 0x04, 0x05,
+    0x0D, 0x24, 0x0F, 0x05, 0x00, 0x00, 0x00, 0x00, 0xEA, 0x05, 0x00, 0x00, 0x00,
+    /* Endpoint: EP5 IN notification, interrupt, 16 B, 16 ms */
+    0x07, 0x05, 0x85, 0x03, 0x10, 0x00, 0x10,
+    /* Interface 5: CDC-ECM data, alt 0 (idle, no endpoints) */
+    0x09, 0x04, 0x05, 0x00, 0x00, 0x0A, 0x00, 0x00, 0x00,
+    /* Interface 5: CDC-ECM data, alt 1 (EP7 OUT + EP7 IN) */
+    0x09, 0x04, 0x05, 0x01, 0x02, 0x0A, 0x00, 0x00, 0x00,
+    /* Endpoint: EP7 OUT bulk, 32 B */
+    0x07, 0x05, 0x07, 0x02, 0x20, 0x00, 0x00,
+    /* Endpoint: EP7 IN bulk, 32 B */
+    0x07, 0x05, 0x87, 0x02, 0x20, 0x00, 0x00,
+};
+typedef char USBFS_StaticMode7CfgDescr_SizeCheck[(sizeof(USBFS_StaticMode7CfgDescr) == 188) ? 1 : -1];
+#endif
+
 const uint8_t *USBFS_GetActiveConfigDescriptorData(uint16_t *len)
 {
-#if USB_WORK_MODE_RUNTIME_PROFILES
+#if USBFS_CFG_DESC_BUILDER
+    /* Runtime profiles: rebuild for the active mode.  Static mode 5
+     * (Target UAC + Target ECM): build the 353-byte HID+UAC+ECM layout. */
     USBFS_BuildRuntimeConfigDescriptor();
     if (len != 0) {
         *len = USBFS_RuntimeConfigLen;
     }
     return USBFS_RuntimeConfigDescriptor;
 #else
+#if USB_WORK_MODE_HAS_HOST_ACM_AND_ECM && USB_WORK_MODE_HAS_TARGET_CDC_ECM
+    /* Mode 7: USBFS must advertise only the Target side (4 HID + Target ECM),
+     * never the combined 8-interface MyCfgDescr. */
+    if (len != 0) {
+        *len = (uint16_t)sizeof(USBFS_StaticMode7CfgDescr);
+    }
+    return USBFS_StaticMode7CfgDescr;
+#else
     if (len != 0) {
         *len = DEF_USBD_CONFIG_DESC_LEN;
     }
     return MyCfgDescr;
+#endif
 #endif
 }
 

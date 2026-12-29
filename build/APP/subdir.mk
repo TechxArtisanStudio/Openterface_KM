@@ -23,6 +23,7 @@ C_SRCS += \
 ../APP/keyboard_handler.c \
 ../APP/km_ring.c \
 ../APP/mac_uid.c \
+../APP/midi_bridge.c \
 ../APP/mouse_handler.c \
 ../APP/ncm_bridge.c \
 ../APP/hid_launcher.c \
@@ -56,6 +57,7 @@ C_DEPS += \
 ./APP/keyboard_handler.d \
 ./APP/km_ring.d \
 ./APP/mac_uid.d \
+./APP/midi_bridge.d \
 ./APP/mouse_handler.d \
 ./APP/ncm_bridge.d \
 ./APP/hid_launcher.d \
@@ -89,6 +91,7 @@ OBJS += \
 ./APP/keyboard_handler.o \
 ./APP/km_ring.o \
 ./APP/mac_uid.o \
+./APP/midi_bridge.o \
 ./APP/mouse_handler.o \
 ./APP/ncm_bridge.o \
 ./APP/hid_launcher.o \

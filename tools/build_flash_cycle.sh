@@ -18,7 +18,7 @@ WINDOWS_BUILD_DIR='C:\tmp\openterface-km-build'
 WINDOWS_ZIP='C:\tmp\openterface-km-build.zip'
 MSYS_BASH='C:\msys64\usr\bin\bash.exe'
 
-CONTROL_PORT="/dev/ttyACM0"   # Linux: control board (USB_Serial at 115200 baud)
+CONTROL_PORT="/dev/ttyACM0"   # Linux: control board (460800 baud, 0x1A GPIO)
 WCHISP_BIN="${HOME}/.cargo/bin/wchisp"
 
 # Firmware build variables (exported and forwarded through SSH)
@@ -110,13 +110,43 @@ require_cmd() {
 send_control_frame() {
     local hex="$1"
     if [[ "$DRY_RUN" -eq 1 ]]; then
-        printf '+ python3 -c "import serial; s=serial.Serial(\"%s\", 115200, timeout=1); s.write(bytes.fromhex(\"%s\"))"\n' "$CONTROL_PORT" "$hex"
+        printf '+ python3 -c "import serial; s=serial.Serial(\"%s\", 460800, timeout=1); s.write(bytes.fromhex(\"%s\"))"\n' "$CONTROL_PORT" "$hex"
         return 0
     fi
     python3 -c "
-import serial
-with serial.Serial('$CONTROL_PORT', 115200, timeout=1) as ser:
-    ser.write(bytes.fromhex('$hex'))
+import serial, sys, time
+
+def find_ack(buf, cmd):
+    i = 0
+    while i + 6 <= len(buf):
+        if buf[i] != 0x57 or buf[i + 1] != 0xAB:
+            i += 1
+            continue
+        n = 5 + buf[i + 4] + 1
+        if i + n > len(buf):
+            break
+        f = buf[i:i + n]
+        if (sum(f[:-1]) & 0xFF) == f[-1] and f[3] in (cmd[3] | 0x80, cmd[3] | 0xC0):
+            return f
+        i += n
+    return None
+
+cmd = bytes.fromhex('$hex')
+with serial.Serial('$CONTROL_PORT', 460800, timeout=0.2) as ser:
+    ser.reset_input_buffer()
+    ser.write(cmd)
+    deadline = time.monotonic() + 1.5
+    resp = b''
+    while time.monotonic() < deadline:
+        resp += ser.read(512)
+        ack = find_ack(resp, cmd)
+        if ack is not None:
+            if ack[3] == (cmd[3] | 0x80) and ack[5] == 0x00:
+                sys.exit(0)
+            sys.stderr.write('control board error ack: %s\n' % ack.hex().upper())
+            sys.exit(1)
+    sys.stderr.write('no ack from control board for %s (got %s)\n' % (cmd.hex().upper(), resp.hex().upper()))
+    sys.exit(1)
 "
 }
 
@@ -253,11 +283,11 @@ flash_local() {
 
     if [[ "$DO_SKIP_ISP" -eq 0 ]]; then
         log "Entering ISP mode via control port ${CONTROL_PORT}"
-        send_control_frame "57AB001A01001D" # power off
+        send_control_frame "57AB001A0201001F" # PA13 power off
         run sleep 0.5
-        send_control_frame "57AB001901011D" # BOOT high
+        send_control_frame "57AB001A0200011F" # PC6 BOOT high
         run sleep 0.5
-        send_control_frame "57AB001A01011E" # power on
+        send_control_frame "57AB001A02010120" # PA13 power on
         run sleep 3
     else
         log "Skipping ISP mode entry (device already in ISP mode)"
@@ -268,11 +298,11 @@ flash_local() {
 
     if [[ "$DO_SKIP_ISP" -eq 0 ]]; then
         log "Releasing BOOT and power-cycling target"
-        send_control_frame "57AB001901001C" # BOOT low
+        send_control_frame "57AB001A0200001E" # PC6 BOOT low
         run sleep 0.5
-        send_control_frame "57AB001A01001D" # power off
+        send_control_frame "57AB001A0201001F" # PA13 power off
         run sleep 1
-        send_control_frame "57AB001A01011E" # power on
+        send_control_frame "57AB001A02010120" # PA13 power on
         run sleep 5
     else
         log "Skipping power-cycle (device already running)"
@@ -300,7 +330,8 @@ main() {
     require_cmd zip
     require_cmd scp
     require_cmd ssh
-    require_cmd xxd
+    # Note: no xxd requirement -- hex/serial work is done via python3, and
+    # xxd is not shipped by every distro's base install (e.g. Fedora).
     if [[ "$DO_VERIFY" -eq 1 ]]; then
         require_cmd ioreg
     fi

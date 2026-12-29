@@ -8,6 +8,12 @@ Uses 460800 baud serial commands. Runs on Linux (udevadm/lsusb) and macOS
 instead of assumed. Frames go out over raw termios, so pyserial is only
 needed to auto-detect the port on macOS.
 
+Requires control-board firmware >= v1.5 (2026-12-15, unified 0x1A GPIO
+command): 57 AB 00 1A 02 <pin> <level> <sum>, with pin 0x00 = PC6 (BOOT /
+flash control) and 0x01 = PA13 (target power). Normal replies are
+`cmd | 0x80` with status 0x00; error replies are `cmd | 0xC0` with a status
+byte (e.g. 0xE5 = STATUS_ERR_PARAM).
+
 Usage:
     python3 tools/ctrl_board.py power off
     python3 tools/ctrl_board.py power on
@@ -50,10 +56,26 @@ IS_MAC = platform.system() == "Darwin"
 
 
 # ── Command frames ──────────────────────────────────────────────────────────
-CMD_BOOT_HIGH  = bytes.fromhex("57AB001901011D")
-CMD_BOOT_LOW   = bytes.fromhex("57AB001901001C")
-CMD_POWER_ON   = bytes.fromhex("57AB001A01011E")
-CMD_POWER_OFF  = bytes.fromhex("57AB001A01001D")
+# Unified 0x1A GPIO command (control firmware >= v1.5, 2026-12-15):
+#   57 AB 00 1A 02 <pin> <level> <checksum>
+#   pin 0x00 = PC6 (BOOT / flash control), 0x01 = PA13 (target power)
+#   level 0x00 = LOW, 0x01 = HIGH
+# The old 0x19 BOOT and 1-byte-payload 0x1A POWER frames are rejected.
+GPIO_CMD          = 0x1A
+GPIO_PIN_PC6_BOOT = 0x00
+GPIO_PIN_PA13_PWR = 0x01
+
+
+def gpio_frame(pin, level):
+    """Build a 2-byte-payload 0x1A GPIO frame (pin, level) with checksum."""
+    head = bytes([0x57, 0xAB, 0x00, GPIO_CMD, 0x02, pin, level])
+    return head + bytes([sum(head) & 0xFF])
+
+
+CMD_BOOT_HIGH  = gpio_frame(GPIO_PIN_PC6_BOOT, 1)   # 57AB001A0200011F
+CMD_BOOT_LOW   = gpio_frame(GPIO_PIN_PC6_BOOT, 0)   # 57AB001A0200001E
+CMD_POWER_ON   = gpio_frame(GPIO_PIN_PA13_PWR, 1)   # 57AB001A02010120
+CMD_POWER_OFF  = gpio_frame(GPIO_PIN_PA13_PWR, 0)   # 57AB001A0201001F
 
 # The dev-kit control board firmware listens at 460800, not 115200.
 # At 115200 it silently ignores frames, so power/BOOT commands appear to
@@ -140,20 +162,29 @@ def open_raw(port, baud=BAUD):
 
 
 def _read_resp(fd, wait=0.6):
-    """Read up to 7 bytes from an open fd, or until `wait` seconds pass."""
+    """Collect everything the board sends for `wait` seconds.
+
+    Must NOT stop at a fixed byte count: the firmware pushes an unsolicited
+    14-byte GET_INFO frame every 500 ms, so a 7-byte cut-off reliably captured
+    half a heartbeat and none of the ack that follows it.  Idle the whole
+    window instead and let the caller scan for the frame it wants.
+    """
     resp = b""
     deadline = time.monotonic() + wait
-    while len(resp) < 7:
+    while True:
         left = deadline - time.monotonic()
         if left <= 0:
             break
         r, _, _ = select.select([fd], [], [], left)
         if not r:
-            break
+            continue          # keep waiting, do not cut the window short
         try:
-            resp += os.read(fd, 32)
+            chunk = os.read(fd, 512)
         except BlockingIOError:
             continue
+        if not chunk:
+            break
+        resp += chunk
     return resp
 
 
@@ -208,7 +239,7 @@ def _session_child(port):
             try:
                 termios.tcflush(fd, termios.TCIOFLUSH)
                 os.write(fd, bytes.fromhex(step["frame"]))
-                results.append({"resp": _read_resp(fd, step.get("wait", 0.6)).hex()})
+                results.append({"resp": _read_resp(fd, step.get("wait", 1.1)).hex()})
             except OSError as exc:
                 results.append({"resp": "", "err": str(exc)})
     finally:
@@ -216,11 +247,47 @@ def _session_child(port):
     json.dump({"results": results}, sys.stdout)
 
 
+def _split_frames(buf):
+    """Yield every complete 57 AB frame found in buf."""
+    i = 0
+    while i + 6 <= len(buf):
+        if buf[i] != 0x57 or buf[i + 1] != 0xAB:
+            i += 1
+            continue
+        # 57 AB 00 cmd len | payload[len] | sum  ->  len + 6 bytes
+        total = 5 + buf[i + 4] + 1
+        if i + total > len(buf):
+            break
+        yield buf[i:i + total]
+        i += total
+
+
+def _find_ack(resp, cmd):
+    """Scan resp for a checksum-valid response frame for `cmd`.
+
+    Returns (ok, status, frame):
+      * normal response `cmd | 0x80`, status in payload[0] (0x00 = success)
+      * error response  `cmd | 0xC0`, status in payload[0] (e.g. 0xE5 = param)
+      * (None, None, None) if no valid response frame was found
+
+    The board pushes an unsolicited 14-byte GET_INFO telemetry frame every
+    500 ms, so the ack is usually NOT the first frame in the buffer.
+    """
+    ok_cmd, err_cmd = cmd | 0x80, cmd | 0xC0
+    for f in _split_frames(resp):
+        if len(f) < 7 or (sum(f[:-1]) & 0xFF) != f[-1]:
+            continue
+        if f[3] == ok_cmd:
+            return (f[5] == 0x00, f[5], f)
+        if f[3] == err_cmd:
+            return (False, f[5], f)
+    return (None, None, None)
+
+
 def _acked(step, resp):
-    """The board answers `57 AB 00 <cmd|0x80> 01 <state> <sum>`."""
-    return (len(resp) >= 7 and resp[0] == 0x57 and resp[1] == 0xAB
-            and resp[3] == (step.cmd[3] | 0x80)
-            and (sum(resp[:6]) & 0xFF) == resp[6])
+    """True if resp contains a successful ack frame for step."""
+    ok, _, _ = _find_ack(resp, step.cmd[3])
+    return ok is True
 
 
 def run_plan(port, steps, retries=2):
@@ -267,10 +334,15 @@ def run_plan(port, steps, retries=2):
             if step.label:
                 print(f"  {step.label}")
             resp = bytes.fromhex(res.get("resp") or "")
-            if _acked(step, resp):
-                print(f"    ack {resp[:7].hex().upper()}")
+            ack_ok, status, frm = _find_ack(resp, step.cmd[3])
+            detail = resp.hex().upper() if resp else (res.get("err") or "-")
+            if ack_ok is True:
+                print(f"    ack {frm.hex().upper()}")
+            elif frm is not None:
+                print(f"    error ack {frm.hex().upper()} "
+                      f"(status 0x{status:02X}, full {detail})")
+                ok = False
             else:
-                detail = resp.hex().upper() if resp else (res.get("err") or "-")
                 print(f"    no ack (attempt {attempt}, got {detail})")
                 ok = False
         if ok:

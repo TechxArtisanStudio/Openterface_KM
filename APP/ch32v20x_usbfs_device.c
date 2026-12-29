@@ -16,6 +16,7 @@
 #include "wch_irq.h"
 #include "include/ch32v20x_usbfs_device.h"
 #include "usbd_composite_km.h"
+#include "include/midi_bridge.h"
 #include "peripheral.h"
 #include "RingMem.h"
 #include "include/keyboard_handler.h"
@@ -141,6 +142,18 @@ static void USBFS_ModeHid_FillReport(uint8_t *report)
     report[36] = USBFS_Endp_Busy[DEF_UEP6];
     report[37] = USBFSD->UEP6_TX_CTRL;
 #endif
+#endif
+
+#if USB_WORK_MODE_COMPILES_HOST_ACM_AND_ECM && USB_WORK_MODE_COMPILES_BRIDGE_ECM
+    /* Host USBLIB EP6 diagnostics (combined ACM+ECM builds only). */
+    USBFS_ModeHid_WriteU32LE(report, 38, g_host_ep6_out_irq_count);
+    USBFS_ModeHid_WriteU32LE(report, 42, g_host_ep6_rx_rearm_count);
+    USBFS_ModeHid_WriteU32LE(report, 46, g_host_ep6_tx_recover_count);
+    {
+        uint16_t ep6r = ECM_Bridge_HostEp6RegSnapshot();
+        report[50] = (uint8_t)ep6r;
+        report[51] = (uint8_t)(ep6r >> 8);
+    }
 #endif
 
     /* Append-only diagnostics (do not change existing offsets above). */
@@ -332,6 +345,11 @@ volatile uint16_t g_usbfs_ep5_in_count = 0;   /* total EP5 IN (ECM notification)
  * a lost chunk in the middle of an NTB discards the whole NTB, because the
  * reassembler only resyncs on the 'NCMH' signature. */
 volatile uint16_t g_usbfs_ep5_tog_bad_count = 0;
+#if USB_WORK_MODE_COMPILES_TARGET_CDC_ECM
+/* Set when EP7 OUT was left NAKed because the host-bound queue is full
+ * (USB backpressure); cleared on re-arm / reset. */
+volatile uint8_t g_target_ep7_rx_held = 0;
+#endif
 volatile uint32_t g_usbfs_set_interface_if5_count = 0;  /* total SET_INTERFACE for IF5 */
 
 /* NCM bridge diagnostic variables (from ncm_bridge.c) */
@@ -535,7 +553,7 @@ void USBFS_RCC_Init( void )
  */
 void USBFS_Device_Endp_Init( void )
 {
-#if USB_WORK_MODE_HAS_HOST_ACM_AND_ECM
+#if USB_WORK_MODE_COMPILES_HOST_ACM_AND_ECM
     /* Combined ACM+ECM mode with USBFS stack (target-facing controller):
      * EP1: Keyboard HID IN (TX)
      * EP2: Mouse HID IN (TX)
@@ -552,7 +570,7 @@ void USBFS_Device_Endp_Init( void )
     USBFSD->UEP2_3_MOD = USBFS_UEP2_TX_EN | USBFS_UEP3_TX_EN;
 #endif
 
-#if defined(ENABLE_UAC) || USB_WORK_MODE_COMPILES_TARGET_CDC_ACM || USB_WORK_MODE_COMPILES_TARGET_CDC_ECM || USB_WORK_MODE_HAS_HOST_ACM_AND_ECM || USB_WORK_MODE_COMPILES_BRIDGE_NCM
+#if defined(ENABLE_UAC) || USB_WORK_MODE_COMPILES_TARGET_CDC_ACM || USB_WORK_MODE_COMPILES_TARGET_CDC_ECM || USB_WORK_MODE_COMPILES_HOST_ACM_AND_ECM || USB_WORK_MODE_COMPILES_BRIDGE_NCM
     /* EP5: ISO IN  (Target→Host audio) or ACM interrupt IN (Host→Target).
      * EP6: ISO OUT (Host→Target audio) or ACM data OUT (Host→Target).
      * EP7: ACM data IN (Host→Target).
@@ -564,18 +582,38 @@ void USBFS_Device_Endp_Init( void )
 #ifdef ENABLE_UAC
     if (USB_ModeConfig_ActiveModeHasTargetUac() && !USB_ModeConfig_ActiveModeHasTargetCdcEcm()) {
         USBFSD->UEP5_6_MOD = USBFS_UEP5_TX_EN | USBFS_UEP6_RX_EN;
+#if USB_WORK_MODE_HOST_UAC_MIDI
+        /* Mode 2 + embedded USB-MIDI: EP7 is bulk bidirectional for the
+         * IF7 MIDI-Streaming interface (RX=0x07 MIDI OUT, TX=0x87 MIDI IN). */
+        USBFSD_UEP_MOD( 3 ) = USBFS_UEP7_TX_EN | USBFS_UEP7_RX_EN;
+#else
         USBFSD_UEP_MOD( 3 ) = 0;
+#endif
     }
     else
 #endif
-#if USB_WORK_MODE_HAS_HOST_ACM_AND_ECM
+#if defined(ENABLE_UAC) && USB_WORK_MODE_COMPILES_TARGET_CDC_ECM
+    if (USB_ModeConfig_ActiveModeHasTargetUac() && USB_ModeConfig_ActiveModeHasTargetCdcEcm()) {
+        /* Mode 5 (HID+UAC+ECM): UAC ISO IN EP5 + ISO OUT EP6, Target ECM
+         * notification on EP6 IN (the idle IN direction of EP6) and
+         * bidirectional EP7 for the Target ECM data pair. */
+        USBFSD->UEP5_6_MOD = USBFS_UEP5_TX_EN | USBFS_UEP6_RX_EN | USBFS_UEP6_TX_EN;
+        USBFSD_UEP_MOD( 3 ) = USBFS_UEP7_TX_EN | USBFS_UEP7_RX_EN;
+    }
+    else
+#endif
+#if USB_WORK_MODE_COMPILES_HOST_ACM_AND_ECM
     if (USB_ModeConfig_ActiveModeHasHostCdcAcm() && USB_ModeConfig_ActiveModeHasHostCdcEcm()) {
         /* Combined ACM+ECM: Host ACM/ECM are on the USBLIB controller, so USBFS
          * only needs EP5 (Target ECM notification). EP6 is unused here.
          * Mode 7 adds Target ECM data on bidirectional EP7. */
         USBFSD->UEP5_6_MOD = USBFS_UEP5_TX_EN;
-#if USB_WORK_MODE_HAS_TARGET_CDC_ECM
-        USBFSD_UEP_MOD( 3 ) = USBFS_UEP7_TX_EN | USBFS_UEP7_RX_EN;  /* Target ECM: EP7 bidirectional */
+#if USB_WORK_MODE_COMPILES_TARGET_CDC_ECM
+        if (USB_ModeConfig_ActiveModeHasTargetCdcEcm()) {
+            USBFSD_UEP_MOD( 3 ) = USBFS_UEP7_TX_EN | USBFS_UEP7_RX_EN;  /* Target ECM: EP7 bidirectional */
+        } else {
+            USBFSD_UEP_MOD( 3 ) = 0;  /* Mode 6: no Target ECM, EP7 unused */
+        }
 #else
         USBFSD_UEP_MOD( 3 ) = 0;  /* Mode 6: no Target ECM, EP7 unused */
 #endif
@@ -607,15 +645,30 @@ void USBFS_Device_Endp_Init( void )
     USBFSD->UEP2_DMA = (uint32_t)USBFS_EP2_Buf;
     USBFSD->UEP3_DMA = (uint32_t)USBFS_EP3_Buf;  /* HID AbsMouse IN */
     USBFSD->UEP4_DMA = (uint32_t)USBFS_EP4_Buf;
-#if defined(ENABLE_UAC) || USB_WORK_MODE_COMPILES_TARGET_CDC_ACM || USB_WORK_MODE_COMPILES_TARGET_CDC_ECM || USB_WORK_MODE_HAS_HOST_ACM_AND_ECM || USB_WORK_MODE_COMPILES_BRIDGE_NCM
+#if defined(ENABLE_UAC) || USB_WORK_MODE_COMPILES_TARGET_CDC_ACM || USB_WORK_MODE_COMPILES_TARGET_CDC_ECM || USB_WORK_MODE_COMPILES_HOST_ACM_AND_ECM || USB_WORK_MODE_COMPILES_BRIDGE_NCM
 #ifdef ENABLE_UAC
     if (USB_ModeConfig_ActiveModeHasTargetUac() && !USB_ModeConfig_ActiveModeHasTargetCdcEcm()) {
         USBFSD->UEP5_DMA = (uint32_t)USBFS_EP5_Buf;
         USBFSD->UEP6_DMA = (uint32_t)USBFS_EP6_Buf;
+#if USB_WORK_MODE_HOST_UAC_MIDI
+        /* EP7_DatabufHD: +0..63 RX (MIDI OUT), +64..127 TX (MIDI IN, DataUp
+         * buf_load_offset==64 path for TX|RX enabled endpoints). */
+        USBFSD->UEP7_DMA = (uint32_t)EP7_DatabufHD;
+#endif
     }
     else
 #endif
-#if USB_WORK_MODE_HAS_HOST_ACM_AND_ECM
+#if defined(ENABLE_UAC) && USB_WORK_MODE_COMPILES_TARGET_CDC_ECM
+    if (USB_ModeConfig_ActiveModeHasTargetUac() && USB_ModeConfig_ActiveModeHasTargetCdcEcm()) {
+        /* Mode 5: EP6 buffer holds UAC ISO OUT (RX, +0..63) and the Target ECM
+         * notification (TX at +64, DataUp TX|RX offset); EP7 is bidirectional. */
+        USBFSD->UEP5_DMA = (uint32_t)EP5_DatabufHD;
+        USBFSD->UEP6_DMA = (uint32_t)EP6_DatabufHD;
+        USBFSD->UEP7_DMA = (uint32_t)EP7_DatabufHD;
+    }
+    else
+#endif
+#if USB_WORK_MODE_COMPILES_HOST_ACM_AND_ECM
     if (USB_ModeConfig_ActiveModeHasHostCdcAcm() && USB_ModeConfig_ActiveModeHasHostCdcEcm()) {
         /* Combined ACM+ECM: EP5 notification + EP7 Target ECM data.
          * Host ACM/ECM buffers belong to the USBLIB controller. */
@@ -647,27 +700,57 @@ void USBFS_Device_Endp_Init( void )
     USBFSD->UEP2_TX_CTRL = USBFS_UEP_T_RES_NAK;
     USBFSD->UEP3_TX_CTRL = USBFS_UEP_T_RES_NAK;  /* HID AbsMouse IN */
     USBFSD->UEP4_TX_CTRL = USBFS_UEP_T_RES_NAK;
-#if defined(ENABLE_UAC) || USB_WORK_MODE_COMPILES_TARGET_CDC_ACM || USB_WORK_MODE_COMPILES_TARGET_CDC_ECM || USB_WORK_MODE_HAS_HOST_ACM_AND_ECM || USB_WORK_MODE_COMPILES_BRIDGE_NCM
+#if defined(ENABLE_UAC) || USB_WORK_MODE_COMPILES_TARGET_CDC_ACM || USB_WORK_MODE_COMPILES_TARGET_CDC_ECM || USB_WORK_MODE_COMPILES_HOST_ACM_AND_ECM || USB_WORK_MODE_COMPILES_BRIDGE_NCM
     /* EP5 ISO IN: NAK until alt-setting 1 activated; TX_LEN=0 initially */
 #ifdef ENABLE_UAC
     if (USB_ModeConfig_ActiveModeHasTargetUac() && !USB_ModeConfig_ActiveModeHasTargetCdcEcm()) {
         USBFSD->UEP5_TX_LEN  = 0;
         USBFSD->UEP5_TX_CTRL = USBFS_UEP_T_RES_NAK;
         USBFSD->UEP6_RX_CTRL = USBFS_UEP_R_RES_NAK;
+#if USB_WORK_MODE_HOST_UAC_MIDI
+        /* EP7 MIDI: TX NAK until midi_bridge uploads; RX armed (ACK) so
+         * Target PC MIDI OUT packets are accepted right after enumeration. */
+        USBFSD->UEP7_TX_LEN  = 0;
+        USBFSD->UEP7_TX_CTRL = USBFS_UEP_T_RES_NAK;
+        USBFSD->UEP7_RX_CTRL = USBFS_UEP_R_RES_ACK;
+#endif
     }
     else
 #endif
-#if USB_WORK_MODE_HAS_HOST_ACM_AND_ECM
+#if defined(ENABLE_UAC) && USB_WORK_MODE_COMPILES_TARGET_CDC_ECM
+    if (USB_ModeConfig_ActiveModeHasTargetUac() && USB_ModeConfig_ActiveModeHasTargetCdcEcm()) {
+        /* Mode 5: UAC IN idle (EP5), UAC OUT idle (EP6 RX), ECM notification
+         * idle (EP6 IN TX), ECM data EP7 RX armed + TX idle. */
+        USBFSD->UEP5_TX_LEN  = 0;
+        USBFSD->UEP5_TX_CTRL = USBFS_UEP_T_RES_NAK;
+        USBFSD->UEP6_RX_CTRL = USBFS_UEP_R_RES_NAK;
+        USBFSD->UEP6_TX_LEN  = 0;
+        USBFSD->UEP6_TX_CTRL = USBFS_UEP_T_RES_NAK;
+        USBFSD->UEP7_TX_LEN  = 0;
+        USBFSD->UEP7_TX_CTRL = USBFS_UEP_T_RES_NAK;
+        USBFSD->UEP7_RX_CTRL = USBFS_UEP_R_RES_ACK;
+#if USB_WORK_MODE_COMPILES_TARGET_CDC_ECM
+        g_target_ep7_rx_held = 0;
+#endif
+    }
+    else
+#endif
+#if USB_WORK_MODE_COMPILES_HOST_ACM_AND_ECM
     if (USB_ModeConfig_ActiveModeHasHostCdcAcm() && USB_ModeConfig_ActiveModeHasHostCdcEcm()) {
         /* Combined ACM+ECM: EP5 notification TX, EP6 unused.
          * Mode 7 adds Target ECM data on bidirectional EP7. */
         USBFSD->UEP5_TX_LEN  = 0;
         USBFSD->UEP5_TX_CTRL = USBFS_UEP_T_RES_NAK;
-#if USB_WORK_MODE_HAS_TARGET_CDC_ECM
-        /* Target ECM: EP7 bidirectional */
-        USBFSD->UEP7_TX_LEN  = 0;
-        USBFSD->UEP7_TX_CTRL = USBFS_UEP_T_RES_NAK;
-        USBFSD->UEP7_RX_CTRL = USBFS_UEP_R_RES_ACK;
+#if USB_WORK_MODE_COMPILES_TARGET_CDC_ECM
+        if (USB_ModeConfig_ActiveModeHasTargetCdcEcm()) {
+            /* Target ECM: EP7 bidirectional */
+            USBFSD->UEP7_TX_LEN  = 0;
+            USBFSD->UEP7_TX_CTRL = USBFS_UEP_T_RES_NAK;
+            USBFSD->UEP7_RX_CTRL = USBFS_UEP_R_RES_ACK;
+#if USB_WORK_MODE_COMPILES_HOST_ACM_AND_ECM
+            g_target_ep7_rx_held = 0;
+#endif
+        }
 #endif
     }
     else
@@ -700,7 +783,11 @@ void USBFS_Device_Endp_Init( void )
     for(uint8_t i=0; i<DEF_UEP_NUM; i++ )
     {
         USBFS_Endp_Busy[ i ] = 0;
-    }    
+    }
+#if USB_WORK_MODE_HOST_UAC_MIDI
+    /* Fresh enumeration: flush any stale MIDI events / statistics. */
+    MIDI_Bridge_Init();
+#endif
 }
 
 /*********************************************************************
@@ -904,6 +991,31 @@ uint8_t USBFS_Endp_DataUp(uint8_t endp, uint8_t *pbuf, uint16_t len, uint8_t mod
     return READY;
 }
 
+#if (USB_WORK_MODE == USB_WORK_MODE_HID_ACM_ECM_BRIDGE) || USB_WORK_MODE_RUNTIME_PROFILES
+/* Find the HID descriptor (bDescriptorType 0x21) belonging to interface
+ * `if_num` inside the currently active configuration descriptor set.
+ * Needed because the HID descriptors no longer sit at the legacy fixed
+ * offsets of MyCfgDescr for every mode (mode 7 advertises 4 HID interfaces
+ * from USBFS_StaticMode7CfgDescr / the runtime builder). */
+static const uint8_t *USBFS_FindHidDescriptor(const uint8_t *cfg, uint16_t cfg_len, uint8_t if_num)
+{
+    uint16_t pos = 0;
+    uint8_t cur_if = 0xFF;
+    while (pos + 2 <= cfg_len) {
+        uint8_t blen  = cfg[pos];
+        uint8_t btype = cfg[pos + 1];
+        if (blen == 0) break;
+        if (btype == 0x04 && blen >= 9) {
+            cur_if = cfg[pos + 2];               /* interface number */
+        } else if (btype == 0x21 && cur_if == if_num) {
+            return &cfg[pos];
+        }
+        pos = (uint16_t)(pos + blen);
+    }
+    return 0;
+}
+#endif
+
 /*********************************************************************
  * @fn      USBFS_IRQHandler
  *
@@ -1062,8 +1174,11 @@ void USBFS_IRQHandler( void )
                         }
                         break;
 
-#if (USB_WORK_MODE_COMPILES_TARGET_CDC_ACM || USB_WORK_MODE_COMPILES_TARGET_CDC_ECM) && !USB_WORK_MODE_COMPILES_BRIDGE_NCM
+#if USB_WORK_MODE_HOST_UAC_MIDI || USB_WORK_MODE_COMPILES_TARGET_CDC_ACM || USB_WORK_MODE_COMPILES_TARGET_CDC_ECM || USB_WORK_MODE_COMPILES_BRIDGE_NCM
                     case USBFS_UIS_TOKEN_IN | DEF_UEP7:
+                        /* Shared by Target ACM/ECM (modes 2/3/4/5/6/7), NCM
+                         * (mode 8) and static MIDI: the transfer is done, so
+                         * clear busy and NAK the endpoint until the next arm. */
                         g_usbfs_ep7_in_count++;
                         USBFSD->UEP7_TX_CTRL = ( USBFSD->UEP7_TX_CTRL & ~USBFS_UEP_T_RES_MASK ) | USBFS_UEP_T_RES_NAK;
                         USBFSD->UEP7_TX_CTRL ^= USBFS_UEP_T_TOG;
@@ -1071,25 +1186,20 @@ void USBFS_IRQHandler( void )
                         break;
 #endif
 
-#if USB_WORK_MODE_COMPILES_BRIDGE_NCM
+#if USB_WORK_MODE_COMPILES_BRIDGE_NCM || USB_WORK_MODE_COMPILES_TARGET_CDC_ECM
                     case USBFS_UIS_TOKEN_IN | DEF_UEP6:
-                        /* NCM bridge mode: EP6 interrupt IN (link notification) */
-                        if (USB_ModeConfig_ActiveModeBridgeNcm()) {
+                        /* EP6 IN completion: NCM bridge link notification, or
+                         * mode 5 Target ECM notification (EP6 IN; UAC uses the
+                         * OUT direction of EP6 only). */
+                        if (USB_ModeConfig_ActiveModeBridgeNcm() ||
+                            (USB_ModeConfig_ActiveModeHasTargetUac() &&
+                             USB_ModeConfig_ActiveModeHasTargetCdcEcm())) {
                             USBFSD->UEP6_TX_CTRL = ( USBFSD->UEP6_TX_CTRL & ~USBFS_UEP_T_RES_MASK ) | USBFS_UEP_T_RES_NAK;
                             USBFSD->UEP6_TX_CTRL ^= USBFS_UEP_T_TOG;
                             USBFS_Endp_Busy[ DEF_UEP6 ] = 0;
                         }
                         break;
 
-                    case USBFS_UIS_TOKEN_IN | DEF_UEP7:
-                        /* NCM bridge mode: EP7 bulk IN (NTB data to host) */
-                        if (USB_ModeConfig_ActiveModeBridgeNcm()) {
-                            g_usbfs_ep7_in_count++;
-                            USBFSD->UEP7_TX_CTRL = ( USBFSD->UEP7_TX_CTRL & ~USBFS_UEP_T_RES_MASK ) | USBFS_UEP_T_RES_NAK;
-                            USBFSD->UEP7_TX_CTRL ^= USBFS_UEP_T_TOG;
-                            USBFS_Endp_Busy[ DEF_UEP7 ] = 0;
-                        }
-                        break;
 #endif
 #endif
 
@@ -1228,15 +1338,47 @@ void USBFS_IRQHandler( void )
                         }
                         break;
 
-#if USB_WORK_MODE_HAS_TARGET_CDC_ECM && USB_WORK_MODE_HAS_HOST_ACM_AND_ECM
+#if USB_WORK_MODE_HOST_UAC_MIDI
                     case USBFS_UIS_TOKEN_OUT | DEF_UEP7:
-                        /* Target ECM data OUT (target to device) - mode 7: ACM+ECM+Target ECM */
+                        /* Mode 2 MIDI-Streaming: EP7 OUT (0x07) from Target PC.
+                         * RX_LEN should be 4n bytes; MIDI_T2H_Push only keeps
+                         * whole Event Packets and drops the remainder. */
+                        if( intst & USBFS_UIS_TOG_OK )
+                        {
+                            MIDI_T2H_Push( EP7_DatabufHD, (uint16_t)USBFSD->RX_LEN );
+                            USBFSD->UEP7_RX_CTRL ^= USBFS_UEP_R_TOG;
+                        }
+                        USBFSD->UEP7_RX_CTRL = ( USBFSD->UEP7_RX_CTRL & ~USBFS_UEP_R_RES_MASK ) | USBFS_UEP_R_RES_ACK;
+                        break;
+#endif
+#if USB_WORK_MODE_COMPILES_TARGET_CDC_ECM && (USB_WORK_MODE_COMPILES_HOST_ACM_AND_ECM || USB_WORK_MODE_COMPILES_TARGET_UAC)
+                    case USBFS_UIS_TOKEN_OUT | DEF_UEP7:
+                        /* Target ECM data OUT (target to device) on bidirectional
+                         * EP7: combined host ACM+ECM modes (6/7) and mode 5
+                         * (Target UAC + Target ECM, where EP5/EP6 belong to UAC). */
+                        if (!(USB_ModeConfig_ActiveModeHasTargetCdcEcm() &&
+                              ((USB_ModeConfig_ActiveModeHasHostCdcAcm() &&
+                                USB_ModeConfig_ActiveModeHasHostCdcEcm()) ||
+                               USB_ModeConfig_ActiveModeHasTargetUac()))) {
+                            break;
+                        }
                         if( intst & USBFS_UIS_TOG_OK )
                         {
                             ECM_Bridge_TargetRxDone( EP7_DatabufHD, USBFSD->RX_LEN );
                             USBFSD->UEP7_RX_CTRL ^= USBFS_UEP_R_TOG;
                         }
-                        USBFSD->UEP7_RX_CTRL = ( USBFSD->UEP7_RX_CTRL & ~USBFS_UEP_R_RES_MASK ) | USBFS_UEP_R_RES_ACK;
+                        /* Flow control: re-arm EP7 OUT only while the host-bound
+                         * queue has room; otherwise leave it NAKed so the target
+                         * PC's bulk OUT URBs wait instead of frames being dropped.
+                         * USBFS_ECM_RxFlowPoll() re-arms it once the queue drains. */
+                        if (ECM_Bridge_TargetRxCanAccept()) {
+                            USBFSD->UEP7_RX_CTRL = ( USBFSD->UEP7_RX_CTRL & ~USBFS_UEP_R_RES_MASK ) | USBFS_UEP_R_RES_ACK;
+                            g_target_ep7_rx_held = 0;
+                        }
+                        else {
+                            USBFSD->UEP7_RX_CTRL = ( USBFSD->UEP7_RX_CTRL & ~USBFS_UEP_R_RES_MASK ) | USBFS_UEP_R_RES_NAK;
+                            g_target_ep7_rx_held = 1;
+                        }
                         break;
 #endif
 #endif
@@ -1265,6 +1407,44 @@ void USBFS_IRQHandler( void )
                     if( ( USBFS_SetupReqType & USB_REQ_TYP_MASK ) == USB_REQ_TYP_CLASS )
                     {
                         /* Class Request */
+                        /* Class Request.  Endpoint-recipient class requests are UAC
+                         * sampling-frequency controls; HID/CDC/NCM class requests are
+                         * all interface-recipient.  HID request code GET_REPORT (0x01)
+                         * collides numerically with UAC SET_CUR (0x01), so endpoint
+                         * requests must be dispatched by recipient before the bRequest
+                         * switch below, or the HID case would swallow SET_CUR and STALL. */
+#if defined(ENABLE_UAC)
+                        if( ( USBFS_SetupReqType & USB_REQ_RECIP_MASK ) == USB_REQ_RECIP_ENDP )
+                        {
+                            /* UAC 1.0 endpoint sampling-frequency control. */
+                            if( USB_ModeConfig_ActiveModeHasTargetUac() &&
+                                ( (uint8_t)( USBFS_SetupReqIndex & 0xFF ) == UAC_USBFS_EP_IN_ADDR ||
+                                  (uint8_t)( USBFS_SetupReqIndex & 0xFF ) == UAC_USBFS_EP_OUT_ADDR ) &&
+                                ( (uint8_t)( USBFS_SetupReqValue >> 8 ) == 0x01 ) )
+                            {
+                                if( USBFS_SetupReqCode >= 0x81 && USBFS_SetupReqCode <= 0x84 )
+                                {
+                                    USBFS_EP0_Buf[0] = 0x80;  /* 16000 Hz = 0x003E80, LSB first */
+                                    USBFS_EP0_Buf[1] = 0x3E;
+                                    USBFS_EP0_Buf[2] = 0x00;
+                                    if( USBFS_SetupReqLen > 3 ) USBFS_SetupReqLen = 3;
+                                }
+                                else if( USBFS_SetupReqCode == 0x01 )
+                                {
+                                    /* SET_CUR data stage is accepted in the EP0 OUT handler. */
+                                }
+                                else
+                                {
+                                    errflag = 0xFF;
+                                }
+                            }
+                            else
+                            {
+                                errflag = 0xFF;
+                            }
+                        }
+                        else
+#endif /* ENABLE_UAC */
                         switch( USBFS_SetupReqCode )
                         {
                             case HID_SET_REPORT:
@@ -1600,34 +1780,7 @@ void USBFS_IRQHandler( void )
 #endif
 
                             default:
-#ifdef ENABLE_UAC
-                                                                /* UAC 1.0 endpoint sampling-frequency control. */
-                                                                if( USB_ModeConfig_ActiveModeHasTargetUac() &&
-                                                                    ( ( USBFS_SetupReqType & USB_REQ_RECIP_MASK ) == USB_REQ_RECIP_ENDP ) &&
-                                                                        ( (uint8_t)( USBFS_SetupReqIndex & 0xFF ) == UAC_USBFS_EP_IN_ADDR ||
-                                                                            (uint8_t)( USBFS_SetupReqIndex & 0xFF ) == UAC_USBFS_EP_OUT_ADDR ) &&
-                                                                        ( (uint8_t)( USBFS_SetupReqValue >> 8 ) == 0x01 ) &&
-                                                                        ( USBFS_SetupReqCode >= 0x81 && USBFS_SetupReqCode <= 0x84 ) )
-                                {
-                                    USBFS_EP0_Buf[0] = 0x40;  /* 16000 Hz = 0x003E40, LSB first */
-                                    USBFS_EP0_Buf[1] = 0x3E;
-                                    USBFS_EP0_Buf[2] = 0x00;
-                                    if( USBFS_SetupReqLen > 3 ) USBFS_SetupReqLen = 3;
-                                }
-                                                                else if( USB_ModeConfig_ActiveModeHasTargetUac() &&
-                                                                                 ( ( USBFS_SetupReqType & USB_REQ_RECIP_MASK ) == USB_REQ_RECIP_ENDP ) &&
-                                                                                 ( (uint8_t)( USBFS_SetupReqIndex & 0xFF ) == UAC_USBFS_EP_IN_ADDR ||
-                                                                                     (uint8_t)( USBFS_SetupReqIndex & 0xFF ) == UAC_USBFS_EP_OUT_ADDR ) &&
-                                                                                 ( (uint8_t)( USBFS_SetupReqValue >> 8 ) == 0x01 ) &&
-                                                                                 ( USBFS_SetupReqCode == 0x01 ) )
-                                {
-                                                                        /* SET_CUR data stage is accepted in the EP0 OUT handler. */
-                                }
-                                else
-#endif /* ENABLE_UAC */
-                                {
-                                    errflag = 0xFF;
-                                }
+                                errflag = 0xFF;
                                 break;
                         }
                     }
@@ -1723,6 +1876,22 @@ void USBFS_IRQHandler( void )
 
                                 /* get usb hid descriptor */
                                 case USB_DESCR_TYP_HID:
+#if (USB_WORK_MODE == USB_WORK_MODE_HID_ACM_ECM_BRIDGE) || USB_WORK_MODE_RUNTIME_PROFILES
+                                    {
+                                        uint16_t cfg_len = 0;
+                                        const uint8_t *cfg = USBFS_GetActiveConfigDescriptorData(&cfg_len);
+                                        const uint8_t *hid = USBFS_FindHidDescriptor(cfg, cfg_len, (uint8_t)USBFS_SetupReqIndex);
+                                        if (hid != 0)
+                                        {
+                                            pUSBFS_Descr = hid;
+                                            len = 9;
+                                        }
+                                        else
+                                        {
+                                            errflag = 0xFF;
+                                        }
+                                    }
+#else
                                     if( USBFS_SetupReqIndex == 0x00 )
                                     {
                                         pUSBFS_Descr = &MyCfgDescr[ 18 ];
@@ -1747,6 +1916,7 @@ void USBFS_IRQHandler( void )
                                     {
                                         errflag = 0xFF;
                                     }
+#endif
                                     break;
 
                                 /* get usb report descriptor */
@@ -2134,19 +2304,23 @@ void USBFS_IRQHandler( void )
                                          * Do NOT set UEP_R_TOG/UEP_T_TOG — bulk endpoints start at
                                          * DATA0; setting TOG would make the hardware expect DATA1
                                          * and reject the host's first DATA0 packet. */
-#if USB_WORK_MODE_HAS_HOST_ACM_AND_ECM
-                                        /* Mode 7: Target ECM uses EP7 bidirectional */
-                                        USBFSD->UEP7_RX_CTRL = USBFS_UEP_R_RES_ACK;
-                                        USBFSD->UEP7_TX_CTRL = USBFS_UEP_T_RES_NAK;
-                                        USBFSD->UEP7_TX_LEN  = 0;
-                                        USBFS_Endp_Busy[DEF_UEP7] = 0;
-#else
-                                        /* Other modes: Target ECM uses EP6 OUT + EP7 IN */
-                                        USBFSD->UEP6_RX_CTRL = USBFS_UEP_R_RES_ACK;
-                                        USBFSD->UEP7_TX_CTRL = USBFS_UEP_T_RES_NAK;
-                                        USBFSD->UEP7_TX_LEN  = 0;
-                                        USBFS_Endp_Busy[DEF_UEP7] = 0;
-#endif
+                                        if ((USB_ModeConfig_ActiveModeHasHostCdcAcm() &&
+                                             USB_ModeConfig_ActiveModeHasHostCdcEcm()) ||
+                                            USB_ModeConfig_ActiveModeHasTargetUac()) {
+                                            /* Combined host ACM+ECM (6/7) or Target UAC+ECM (5):
+                                             * Target ECM uses EP7 bidirectional */
+                                            USBFSD->UEP7_RX_CTRL = USBFS_UEP_R_RES_ACK;
+                                            g_target_ep7_rx_held = 0;
+                                            USBFSD->UEP7_TX_CTRL = USBFS_UEP_T_RES_NAK;
+                                            USBFSD->UEP7_TX_LEN  = 0;
+                                            USBFS_Endp_Busy[DEF_UEP7] = 0;
+                                        } else {
+                                            /* Other modes: Target ECM uses EP6 OUT + EP7 IN */
+                                            USBFSD->UEP6_RX_CTRL = USBFS_UEP_R_RES_ACK;
+                                            USBFSD->UEP7_TX_CTRL = USBFS_UEP_T_RES_NAK;
+                                            USBFSD->UEP7_TX_LEN  = 0;
+                                            USBFS_Endp_Busy[DEF_UEP7] = 0;
+                                        }
                                         /* Reset GARP flag so it gets re-queued on every activation. */
                                         g_target_garp_sent = 0;
                                         /* The host now polls the notification endpoint, so replay
@@ -2160,13 +2334,17 @@ void USBFS_IRQHandler( void )
                                         /* Keep RX active even on alt=0 — macOS CDC ECM
                                            may deactivate then immediately reactivate, and we
                                            need to receive ARP requests during this window. */
-#if USB_WORK_MODE_HAS_HOST_ACM_AND_ECM
-                                        /* Mode 7: Target ECM uses EP7 bidirectional */
-                                        USBFSD->UEP7_RX_CTRL = USBFS_UEP_R_RES_ACK;
-#else
-                                        /* Other modes: Target ECM uses EP6 OUT + EP7 IN */
-                                        USBFSD->UEP6_RX_CTRL = USBFS_UEP_R_RES_ACK;
-#endif
+                                        if ((USB_ModeConfig_ActiveModeHasHostCdcAcm() &&
+                                             USB_ModeConfig_ActiveModeHasHostCdcEcm()) ||
+                                            USB_ModeConfig_ActiveModeHasTargetUac()) {
+                                            /* Combined host ACM+ECM (6/7) or Target UAC+ECM (5):
+                                             * Target ECM uses EP7 bidirectional */
+                                            USBFSD->UEP7_RX_CTRL = USBFS_UEP_R_RES_ACK;
+                                            g_target_ep7_rx_held = 0;
+                                        } else {
+                                            /* Other modes: Target ECM uses EP6 OUT + EP7 IN */
+                                            USBFSD->UEP6_RX_CTRL = USBFS_UEP_R_RES_ACK;
+                                        }
                                         USBFSD->UEP7_TX_CTRL = USBFS_UEP_T_RES_NAK;
                                         USBFSD->UEP7_TX_LEN  = 0;
                                         USBFS_Endp_Busy[DEF_UEP7] = 0;
@@ -2623,3 +2801,21 @@ void USBFS_PushConnectionStatusUpdate(void)
     /* Push to response queue */
     Queue_Push_Response(packet, index);
 }
+
+#if USB_WORK_MODE_COMPILES_TARGET_CDC_ECM && (USB_WORK_MODE_COMPILES_HOST_ACM_AND_ECM || USB_WORK_MODE_COMPILES_TARGET_UAC)
+/* Main-loop side of the target-side RX backpressure: re-arm EP7 OUT once the
+ * host-bound queue has drained below the arm limit.  Called from
+ * ECM_Bridge_Poll(). */
+void USBFS_ECM_RxFlowPoll(void)
+{
+    if (!g_target_ep7_rx_held || !ECM_Bridge_TargetRxCanAccept()) {
+        return;
+    }
+    __disable_irq();
+    if (g_target_ep7_rx_held && ECM_Bridge_TargetRxCanAccept()) {
+        g_target_ep7_rx_held = 0;
+        USBFSD->UEP7_RX_CTRL = ( USBFSD->UEP7_RX_CTRL & ~USBFS_UEP_R_RES_MASK ) | USBFS_UEP_R_RES_ACK;
+    }
+    __enable_irq();
+}
+#endif

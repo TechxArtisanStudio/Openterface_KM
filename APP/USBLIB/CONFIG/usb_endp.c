@@ -23,6 +23,7 @@
 #include "../../include/ecm_bridge.h"
 #include "../../include/ncm_bridge.h"
 #include "../../include/usb_mode_config.h"
+#include "../../include/midi_bridge.h"
 #include "../../include/usbd_composite_km.h"
 
 uint8_t USBD_Endp1_Busy;
@@ -89,7 +90,7 @@ void EP1_IN_Callback (void)
  *
  * @return  none
  */
-#if USB_WORK_MODE_HAS_HOST_ACM_AND_ECM || USB_WORK_MODE_HAS_HOST_ACM_AND_NCM
+#if USB_WORK_MODE_COMPILES_HOST_ACM_AND_ECM || USB_WORK_MODE_HAS_HOST_ACM_AND_NCM
 void EP2_IN_Callback (void)
 {
     /* Mode 6/7: ECM notification EP2; mode 9: NCM notification EP2. */
@@ -117,11 +118,15 @@ void EP2_OUT_Callback (void)
 {
 
 #ifdef ENABLE_UAC
+    if (!USB_ModeConfig_ActiveModeHasHostUac()) {
+        return;
+    }
     uint16_t len = GetEPRxCount(ENDP2);
     UAC_USBD_EP4_RxDone(len);
 #else
 	uint32_t len;
     len = GetEPRxCount( EP2_OUT & 0x7F );
+    if (len > DEF_USB_FS_PACK_LEN) { len = DEF_USB_FS_PACK_LEN; }
     PMAToUserBufferCopy( &UART2_Tx_Buf[ ( Uart.Tx_LoadNum * DEF_USB_FS_PACK_LEN ) ], GetEPRxAddr( EP2_OUT & 0x7F ), len );
     Uart.Tx_PackLen[ Uart.Tx_LoadNum ] = len;
     Uart.Tx_LoadNum++;
@@ -154,7 +159,7 @@ void EP3_IN_Callback (void)
 	Uart.USB_Up_IngFlag = 0x00;
 }
 
-#if USB_WORK_MODE_COMPILES_BRIDGE_NCM && USB_WORK_MODE_NCM_ONLY
+#if USB_WORK_MODE_COMPILES_BRIDGE_NCM
 /*********************************************************************
  * @fn      EP3_OUT_Callback
  *
@@ -198,14 +203,16 @@ void EP3_OUT_Callback(void)
 void EP4_IN_Callback(void)
 {
 #ifdef ENABLE_UAC
-    UAC_USBD_EP3_TxDone();   /* loads next H→T frame into EP4 PMA buffer */
+    if (USB_ModeConfig_ActiveModeHasHostUac()) {
+        UAC_USBD_EP3_TxDone();   /* loads next H→T frame into EP4 PMA buffer */
+    }
 #endif
-#if USB_WORK_MODE_COMPILES_BRIDGE_NCM && USB_WORK_MODE_NCM_ONLY
+#if USB_WORK_MODE_COMPILES_BRIDGE_NCM
     if (USB_ModeConfig_ActiveModeBridgeNcm() &&
         !USB_ModeConfig_ActiveModeHasHostCdcAcm()) {
         USBD_Endp4_Busy = 0;
         /* Trigger next NTB transmission if pending */
-        NCM_Bridge_Poll();
+        /* diagnostic: ISR poll disabled (main loop polls) */
     }
 #endif
 }
@@ -213,6 +220,9 @@ void EP4_IN_Callback(void)
 void EP4_OUT_Callback(void)
 {
 #ifdef ENABLE_UAC
+    if (!USB_ModeConfig_ActiveModeHasHostUac()) {
+        return;
+    }
     uint16_t len = GetEPRxCount(ENDP4);
     UAC_USBD_EP4_RxDone(len);
     /* Keep ISO OUT RX status untouched, but refresh PMA receive count
@@ -229,6 +239,7 @@ void EP5_OUT_Callback(void)
      * latency. The main loop (USB_DataRx_To_KMHandle) handles parsing and routing. */
     uint32_t len;
     len = GetEPRxCount( ENDP5 );
+    if (len > DEF_USB_FS_PACK_LEN) { len = DEF_USB_FS_PACK_LEN; }
     PMAToUserBufferCopy( &UART2_Tx_Buf[ ( Uart.Tx_LoadNum * DEF_USB_FS_PACK_LEN ) ], GetEPRxAddr( ENDP5 ), len );
     Uart.Tx_PackLen[ Uart.Tx_LoadNum ] = len;
     Uart.Tx_LoadNum++;
@@ -252,7 +263,7 @@ void EP5_OUT_Callback(void)
     }
 }
 
-#if USB_WORK_MODE_COMPILES_BRIDGE_NCM && USB_WORK_MODE_NCM_ONLY
+#if USB_WORK_MODE_COMPILES_BRIDGE_NCM
 /*********************************************************************
  * @fn      EP5_IN_Callback
  *
@@ -271,42 +282,51 @@ void EP5_IN_Callback(void)
 }
 #endif
 
-#if USB_WORK_MODE_HAS_HOST_ACM_AND_ECM || USB_WORK_MODE_HAS_HOST_ACM_AND_NCM
+#if USB_WORK_MODE_COMPILES_HOST_ACM_AND_ECM || USB_WORK_MODE_HAS_HOST_ACM_AND_NCM || USB_WORK_MODE_HOST_UAC_MIDI
 /*********************************************************************
  * @fn      EP6_IN_Callback
  *
- * @brief  Endpoint 6 IN — Host ECM bulk data (mode 6/7) or Host NCM bulk
- *         data (mode 9).  EP6 is bidirectional in both combined modes: the
- *         same endpoint number carries bulk OUT and bulk IN.
+ * @brief  Endpoint 6 IN completion.
+ *         Combined ACM+ECM (mode 6/7): Host ECM bulk IN done.
+ *         ACM+NCM (mode 9): Host NCM bulk IN done; feed next NTB chunk.
+ *         Host MIDI (mode 2, static): EP6 IN bulk packet done.
  *
  * @return  none
  */
 void EP6_IN_Callback(void)
 {
+#if USB_WORK_MODE_COMPILES_HOST_ACM_AND_ECM || USB_WORK_MODE_HAS_HOST_ACM_AND_NCM
     if (USB_ModeConfig_ActiveModeHasHostCdcAcm() &&
-        USB_ModeConfig_ActiveModeHasHostCdcEcm()) {
+        (USB_ModeConfig_ActiveModeHasHostCdcEcm() ||
+         USB_ModeConfig_ActiveModeHasHostCdcNcm())) {
         USBD_Endp6_Busy = 0;
     }
+#endif
 #if USB_WORK_MODE_HAS_HOST_ACM_AND_NCM
-    else if (USB_ModeConfig_ActiveModeHasHostCdcAcm() &&
-             USB_ModeConfig_ActiveModeHasHostCdcNcm()) {
-        USBD_Endp6_Busy = 0;
+    if (USB_ModeConfig_ActiveModeHasHostCdcAcm() &&
+        USB_ModeConfig_ActiveModeHasHostCdcNcm()) {
         /* Feed the next 64-byte NTB chunk as soon as the host takes one. */
         NCM_Bridge_Poll();
     }
+#endif
+#if USB_WORK_MODE_HOST_UAC_MIDI
+    USBD_Endp6_Busy = 0;
 #endif
 }
 
 /*********************************************************************
  * @fn      EP6_OUT_Callback
  *
- * @brief  Endpoint 6 OUT — Host ECM bulk data (mode 6/7, 32 B packets) or
- *         Host NCM bulk data (mode 9, 64 B NTB packets).
+ * @brief  Endpoint 6 OUT completion.
+ *         Combined ACM+ECM (mode 6/7): Host ECM bulk data (32 B packets).
+ *         ACM+NCM (mode 9): Host NCM bulk data (64 B NTB packets).
+ *         Host MIDI (mode 2, static): push Event Packets into h2t mailbox.
  *
  * @return  none
  */
 void EP6_OUT_Callback(void)
 {
+#if USB_WORK_MODE_COMPILES_HOST_ACM_AND_ECM
     if (USB_ModeConfig_ActiveModeHasHostCdcAcm() &&
         USB_ModeConfig_ActiveModeHasHostCdcEcm()) {
         uint8_t buf[32];
@@ -316,13 +336,18 @@ void EP6_OUT_Callback(void)
             len = sizeof(buf);
         }
         PMAToUserBufferCopy( buf, GetEPRxAddr( ENDP6 ), len );
+        g_host_ep6_out_irq_count++;
         ECM_Bridge_HostRxDone( buf, (uint16_t)len );
-        SetEPRxCount( ENDP6, 32 );
-        SetEPRxValid( ENDP6 );
+        /* Flow control: re-arm EP6 OUT only while the target-bound queue has
+         * room for the next frame plus the reserved control/BLE slot;
+         * otherwise leave it NAKed so the host's bulk OUT URBs wait instead
+         * of frames being dropped. ECM_Bridge_Poll() re-arms it on drain. */
+        ECM_Bridge_HostRxArmOrHold();
     }
+#endif
 #if USB_WORK_MODE_HAS_HOST_ACM_AND_NCM
-    else if (USB_ModeConfig_ActiveModeHasHostCdcAcm() &&
-             USB_ModeConfig_ActiveModeHasHostCdcNcm()) {
+    if (USB_ModeConfig_ActiveModeHasHostCdcAcm() &&
+        USB_ModeConfig_ActiveModeHasHostCdcNcm()) {
         uint8_t buf[64];
         uint32_t len;
         len = GetEPRxCount( ENDP6 );
@@ -332,6 +357,20 @@ void EP6_OUT_Callback(void)
         PMAToUserBufferCopy( buf, GetEPRxAddr( ENDP6 ), len );
         NCM_Bridge_HostRxPacket( buf, (uint16_t)len );
         SetEPRxCount( ENDP6, 64 );
+        SetEPRxValid( ENDP6 );
+    }
+#endif
+#if USB_WORK_MODE_HOST_UAC_MIDI
+    {
+        uint8_t buf[USBD_HOST_MIDI_MPS];
+        uint16_t len = GetEPRxCount( ENDP6 );
+        if (len > sizeof(buf)) {
+            len = sizeof(buf);
+        }
+        PMAToUserBufferCopy( buf, GetEPRxAddr( ENDP6 ), len );
+        MIDI_H2T_Push( buf, len );
+        /* Re-arm for the next bulk OUT packet (32-byte PMA slot). */
+        SetEPRxCount( ENDP6, USBD_HOST_MIDI_MPS );
         SetEPRxValid( ENDP6 );
     }
 #endif
@@ -382,10 +421,16 @@ uint8_t USBD_ENDPx_DataUp( uint8_t endp, uint8_t *pbuf, uint16_t len )
 		USBD_Endp3_Busy = 1;
 		SetEPTxStatus( ENDP3, EP_TX_VALID );
 	}
-#if USB_WORK_MODE_HAS_HOST_ACM_AND_ECM || USB_WORK_MODE_HAS_HOST_ACM_AND_NCM
+#if USB_WORK_MODE_COMPILES_HOST_ACM_AND_ECM || USB_WORK_MODE_HAS_HOST_ACM_AND_NCM
     else if( endp == ENDP2 )
     {
-        /* ECM (mode 6/7) or NCM (mode 9) interrupt notification on EP2 */
+        /* ECM notification (mode 6/7) or NCM notification (mode 9) on EP2 */
+        if (!(USB_ModeConfig_ActiveModeHasHostCdcAcm() &&
+              (USB_ModeConfig_ActiveModeHasHostCdcEcm() ||
+               USB_ModeConfig_ActiveModeHasHostCdcNcm())))
+        {
+            return USB_ERROR;
+        }
         if (len > DEF_USBD_MAX_PACK_SIZE)
         {
             return USB_ERROR;
@@ -400,10 +445,15 @@ uint8_t USBD_ENDPx_DataUp( uint8_t endp, uint8_t *pbuf, uint16_t len )
     }
     else if( endp == ENDP6 )
     {
-        /* ECM (mode 6/7) or NCM (mode 9) bulk IN — same bidirectional
-         * endpoint as the bulk OUT above.  ECM uses 32-byte PMA slots;
-         * NCM uses 64-byte slots and streams NTB chunks of that size. */
+        /* ECM (mode 6/7, 32-byte slot) or NCM (mode 9, 64-byte slot) bulk
+         * IN — same bidirectional endpoint as the bulk OUT above. */
         uint16_t max_pack = USB_ModeConfig_ActiveModeHasHostCdcNcm() ? 64 : 32;
+        if (!(USB_ModeConfig_ActiveModeHasHostCdcAcm() &&
+              (USB_ModeConfig_ActiveModeHasHostCdcEcm() ||
+               USB_ModeConfig_ActiveModeHasHostCdcNcm())))
+        {
+            return USB_ERROR;
+        }
         if (len > max_pack)
         {
             return USB_ERROR;
@@ -416,11 +466,32 @@ uint8_t USBD_ENDPx_DataUp( uint8_t endp, uint8_t *pbuf, uint16_t len )
         USBD_Endp6_Busy = 1;
         SetEPTxStatus( ENDP6, EP_TX_VALID );
     }
+#elif USB_WORK_MODE_HOST_UAC_MIDI
+    else if( endp == ENDP6 )
+    {
+        /* Host MIDI-Streaming bulk IN (0x86), 32-byte PMA slot. */
+        if (len > USBD_HOST_MIDI_MPS)
+        {
+            return USB_ERROR;
+        }
+        if (USBD_Endp6_Busy)
+        {
+            return USB_ERROR;
+        }
+        USB_SIL_Write( EP6_IN, pbuf, len );
+        USBD_Endp6_Busy = 1;
+        SetEPTxStatus( ENDP6, EP_TX_VALID );
+    }
 #endif
-#if USB_WORK_MODE_COMPILES_BRIDGE_NCM && USB_WORK_MODE_NCM_ONLY
+#if USB_WORK_MODE_COMPILES_BRIDGE_NCM
     else if( endp == ENDP5 )
     {
         /* NCM interrupt notification endpoint (mode 8) */
+        if (!USB_ModeConfig_ActiveModeBridgeNcm() ||
+            USB_ModeConfig_ActiveModeHasHostCdcAcm())
+        {
+            return USB_ERROR;
+        }
         if (len > DEF_USBD_MAX_PACK_SIZE)
         {
             return USB_ERROR;
@@ -436,6 +507,11 @@ uint8_t USBD_ENDPx_DataUp( uint8_t endp, uint8_t *pbuf, uint16_t len )
     else if( endp == ENDP4 )
     {
         /* NCM bulk IN endpoint (mode 8) */
+        if (!USB_ModeConfig_ActiveModeBridgeNcm() ||
+            USB_ModeConfig_ActiveModeHasHostCdcAcm())
+        {
+            return USB_ERROR;
+        }
         if (len > NCM_NTB_MAX_SIZE)
         {
             return USB_ERROR;

@@ -1,9 +1,9 @@
 # CDC-ECM vs CDC-NCM: compatibility, throughput, and runtime switching
 
-Status: **Design**
+Status: **Design** — runtime switching implemented and verified 2026-12-28
 Applies to: mode 7 (`USB_WORK_MODE=hid_acm_ecm_bridge`) and mode 8
 (`USB_WORK_MODE=hid_ncm_bridge`), `PRODUCT=keymod-plus`
-Source tree: `f6c2892` (2026-11-26)
+Source tree: `5e5779e` + 2026-12-28 working tree (runtime modes 1–8)
 
 This note answers three questions that keep coming back:
 
@@ -32,11 +32,16 @@ them and does not repeat the per-field descriptions.
   that halves the bus ceiling (~0.6 MB/s vs ~1.2 MB/s) before any protocol
   overhead. NCM's aggregation advantage is *not* used: this firmware emits one
   datagram per NTB.
-* **Runtime 7↔8 switching is not shippable today.** The command (`0x30`), the
-  flash record and the reboot path all exist, but four firmware structures are
-  compile-time-only: the runtime-support gate, the compiled-mode priority rule,
-  the host-port descriptor table, and the endpoint initialisation. RAM also has
-  only ~1.8 KB of headroom, and the two bridges' buffers do not fit side by side.
+* **Runtime 7↔8 switching now works (2026-12-28).** A single `keymod-plus`
+  image built with `USB_WORK_MODE_RUNTIME_PROFILES=1` (opt-in: `build/makefile`,
+  `build.sh` and `tools/build_firmware.sh` default to `0`, a static single-mode
+  image) carries all eight
+  modes (`capability = 0x1FE`), honours a stored mode, and re-enumerates into
+  it after a `0x30` write + reboot. On the bench the runtime image was cycled
+  through modes 1–8 with the expected descriptors and data paths (ACM bridge,
+  ECM/NCM ping + echo, UAC 440 Hz / 880 Hz both directions, MIDI). RAM fits via
+  the overlay linker script: 62,628 B of 63,488 B, 860 B headroom to stack.
+  See §6 for what used to block it and how each item was fixed.
 
 ---
 
@@ -113,13 +118,23 @@ ECM pair, so ECM data was squeezed into 32-byte slots to stay inside the 512-byt
 PMA. Mode 8 has no ACM on this controller, which is exactly why its NCM data
 endpoints can be 64 bytes.
 
-> **Trap**: the numbers above are the *runtime* descriptor, which mode 7 selects
-> because `USB_WORK_MODE_RUNTIME_PROFILES` defaults to 1. The static
-> `USBD_ConfigDescriptor` block for ACM+ECM still advertises `EP6 OUT 64 B` +
-> `EP4 IN 64 B`, while `usb_prop.c` initialises EP6 in both directions at 32 B
-> and transmission goes out on EP6. Building mode 7 with
-> `RUNTIME_PROFILES=0` would therefore hand the host an IN endpoint that is never
-> driven. Either fix or delete that block before using that combination.
+> **Note (updated 2026-12-29)**: the numbers above are the runtime descriptor,
+> selected by runtime-profile builds (`USB_WORK_MODE_RUNTIME_PROFILES=1`,
+> opt-in; static builds compile a single mode). The static `USBD_ConfigDescriptor` block for ACM+ECM used to
+> advertise `EP6 OUT 64 B` + `EP4 IN 64 B` while `usb_prop.c` ran EP6
+> bidirectionally at 32 B; that is fixed — the static block (`#if
+> USB_WORK_MODE_STATIC_HOST_ACM_ECM`, i.e. `RUNTIME_PROFILES=0` mode 6/7) now
+> declares EP6 OUT `0x06` / EP6 IN `0x86` at 32 B. Both static and runtime
+> descriptors therefore agree with the hardware.
+>
+> The runtime image adds a second host PMA layout for modes with host UAC
+> (2, 5): `USBD_PMA_HOST_UAC()` in `APP/USBLIB/CONFIG/usb_conf.h` selects a
+> compact map (EP0 `0x30`/`0x50`, EP1 `0x70`, EP5 RX `0x80`, EP3 `0xC0`, EP4
+> ISO `0x100`/`0x140`, EP2 ISO `0x180`/`0x1C0`) and `USBD_HOST_UEP0_SIZE` is
+> 32 B for the whole runtime image (it is a compile-time descriptor field), so
+> the runtime host port enumerates with `bMaxPacketSize0 = 32` in every mode;
+> a static mode 7 build still uses 64 B. Modes 7 and 8 keep the endpoint map in
+> §4.1.
 
 ### 4.2 Target port — USBFS controller (SRAM DMA, no PMA limit)
 
@@ -195,55 +210,79 @@ report. A network-only recovery path would brick the link.
 
 ---
 
-## 6. Why 7↔8 does not work today
+## 6. What blocked 7↔8 switching — and how it was fixed
 
-Four firmware decisions are compile-time, and one is a hard resource limit.
+Six firmware decisions used to be compile-time. All six are resolved (2026-12-28);
+the RAM limit was solved separately by the overlay lanes (see Resource math).
 
-| # | Where | What blocks the switch |
-|---|---|---|
-| 1 | `APP/usb_mode_config.c`, `mode_is_runtime_supported()` | with `USB_WORK_MODE_RUNTIME_PROFILES=0` only the compiled mode is accepted, so `USB_ModeConfig_Write(7, …)` returns `STATUS_ERR_PARAM` |
-| 2 | `APP/usb_mode_config.c`, `USB_ModeConfig_Init()` | *compiled-mode priority*: a stored mode different from `USB_WORK_MODE` is treated as stale, the record is erased and the device silently boots the compiled mode |
-| 3 | `APP/USBLIB/CONFIG/usb_desc.c`, `USBD_GetActiveConfigDescriptorData()` | the `RUNTIME_PROFILES` branch has cases for ACM, ACM+ECM, ECM+UAC, ECM and UAC — but no NCM case; NCM is only reachable from the `#else` (static descriptor) path |
-| 4 | `APP/USBLIB/CONFIG/usb_prop.c` | ECM and NCM endpoint setup are `#if`/`#else` alternatives on the same endpoint numbers (EP3/EP4/EP5) with overlapping PMA addresses; nothing reprograms PMA from `active_mode` at re-enumeration |
-| 5 | `APP/USBLIB/CONFIG/usb_endp.c` | the NCM branches are guarded by `USB_WORK_MODE_COMPILES_BRIDGE_NCM`, the ECM ones by `..._BRIDGE_ECM`; with runtime profiles both compile, and the callbacks do not dispatch on the active mode |
-| 6 | `tools/build_firmware.sh:201` | hardcodes `-DUSB_WORK_MODE_RUNTIME_PROFILES=0`, so the mode 8 image can never carry the other profile even if 1–5 were fixed |
+| # | Where | What used to block the switch | Now |
+|---|---|---|---|
+| 1 | `APP/usb_mode_config.c`, `mode_is_runtime_supported()` | with `USB_WORK_MODE_RUNTIME_PROFILES=0` only the compiled mode was accepted, so `USB_ModeConfig_Write(7, …)` returned `STATUS_ERR_PARAM` | with `RUNTIME_PROFILES=1` every mode 1–8 is accepted and the capability mask reports `0x1FE` |
+| 2 | `APP/usb_mode_config.c`, `USB_ModeConfig_Init()` | *compiled-mode priority*: a stored mode different from `USB_WORK_MODE` was treated as stale, the record was erased and the device silently booted the compiled mode | in a runtime build the stored mode is honoured when `mode_is_runtime_supported()`; fallback to compiled mode only for invalid/unsupported records |
+| 3 | `APP/USBLIB/CONFIG/usb_desc.c`, `USBD_GetActiveConfigDescriptorData()` | the `RUNTIME_PROFILES` branch had cases for ACM, ACM+ECM, ECM+UAC, ECM and UAC — but no NCM case | `USBD_RuntimeNcmConfigDescriptor` (94 B, 2 IF) is selected when `USB_ModeConfig_ActiveModeBridgeNcm()`; the static NCM block remains for `RUNTIME_PROFILES=0` |
+| 4 | `APP/USBLIB/CONFIG/usb_prop.c` | ECM and NCM endpoint setup were `#if`/`#else` alternatives on the same endpoint numbers with overlapping PMA addresses | `USBD_Reset` / `SET_INTERFACE` dispatch on `USB_ModeConfig_ActiveMode*()` predicates; `usb_conf.h` gives the host UAC modes a separate compact PMA map via `USBD_PMA_HOST_UAC()` |
+| 5 | `APP/USBLIB/CONFIG/usb_endp.c` | the NCM branches were guarded by `USB_WORK_MODE_COMPILES_BRIDGE_NCM`, the ECM ones by `..._BRIDGE_ECM`; with runtime profiles both compile and the callbacks did not dispatch on the active mode | callbacks and the main-loop poll dispatch check the active mode at run time (`ActiveModeBridgeNcm()` / `ActiveModeBridgeEcm()` / `BridgeNcm`) |
+| 6 | `tools/build_firmware.sh`, `build.sh`, `build/makefile` | `build_firmware.sh` hardcoded `-DUSB_WORK_MODE_RUNTIME_PROFILES=0` and `build.sh` forced 0 for `*_bridge` | `USB_WORK_MODE_RUNTIME_PROFILES` defaults to 0 everywhere (`build/makefile` and both scripts, matching CI); the scripts also know modes 7/8/9 and pick `HAL/Link_overlay.ld` when 1; pass `USB_WORK_MODE_RUNTIME_PROFILES=1` for a runtime image (modes 1–8; mode 9 is static-only) |
+
+Two additional fixes landed while validating static mode 5 and are worth noting:
+
+* `USBD_Get_Interface_Setting()` in `APP/USBLIB/CONFIG/usb_prop.c` had no branch
+  for static mode 5 (host ECM + UAC, `RUNTIME_PROFILES=0`), so
+  `SET_INTERFACE(IF3/IF4, alt 1)` returned `USB_UNSUPPORT` and the UAC alt flags
+  never armed; the `#elif USB_WORK_MODE_HAS_HOST_CDC_ECM && USB_WORK_MODE_HAS_HOST_UAC`
+  branch accepts IF0/IF2 alt 0 and IF1/IF3/IF4 alt 0/1.
+* `UAC_USBFS_EP6_RxDone()` takes the ISO OUT frame from `EP6_DatabufHD` when the
+  active mode has both Target UAC and Target ECM (mode 5), not from the plain
+  `USBFS_EP6_Buf`. Target ECM in mode 5 uses the runtime layout: HID IF0–3 +
+  UAC IF4–6 + ECM IF7 (comm, EP6 IN 16 B) / IF8 (data, EP7 OUT/IN bulk 32 B),
+  353 B, 9 interfaces.
+* `ECM_BRIDGE_USBFS_MPS` is 32 B for the runtime image and for static mode 5
+  (matching EP7's `wMaxPacketSize = 32`); 64 B otherwise. Without it a 64 B
+  chunk on a 32 B pipe caused xHCI babble (`EOVERFLOW`) and port drops on the
+  former mode 7 bench.
 
 ### Resource math
 
 | Resource | Value |
 |---|---|
-| Flash | 440 KB total, image 226,196 B text → **two images do not fit** (≈452 KB) |
-| RAM | 64 KB total: data 1,068 + bss 60,620 = 61,688 B, stack 2,048 B → **≈1.8 KB free** |
-| NCM static buffers | 4 × 2048 B NTB buffers + two 2-deep 1514 B queues ≈ **14 KB** |
-| ECM static queues | comparable per-direction queues ≈ **7.7 KB** |
+| Flash | 444 KB image area; a single runtime image is **269,236 B** (59.22%) — no second image is needed because one build carries all modes |
+| RAM | 64 KB total, 2 KB stack reserved: the runtime image uses **62,628 B** of the 63,488 B below the stack → **860 B headroom** |
+| Runtime image layout | `HAL/Link_overlay.ld` + `APP/include/ram_lanes.h`: ECM lane at the shared lane base (co-runs with ACM in mode 7 and UAC in mode 5), ACM and UAC lanes start after the ECM lane, NCM shares the base (mode 8 runs alone) |
 
-Compiling both bridges side by side overshoots the free RAM by roughly 6 KB
-before any descriptor table is added. A union of the frame buffers and queues is
-a prerequisite, not an optimisation.
+The union is no longer optional: compiling both bridges side by side without the
+overlay overshoots RAM by roughly 6 KB before any descriptor table is added.
 
 ---
 
 ## 7. Recommendation
 
-**Ship mode 8. Keep mode 7 as a separate build. Do not expose 7↔8 switching.**
+**The shipping default is a static single-mode image (mode 9,
+`hid_acm_ncm_bridge`, for `keymod-plus`/`keymod-plus-beta`); the runtime image
+(modes 1–8) is an opt-in build, and within it mode 7 is one stored-mode
+selection away from mode 8.**
 
-1. **Default: mode 8.** It is the only configuration that works on a Windows
-   target with zero installation, and it is twice as fast on the same hardware.
-2. **Mode 7 stays as the compatibility build** for macOS and Linux hosts, where
-   ECM is native and the 32-byte ceiling is acceptable for console traffic. It
-   needs no maintenance beyond keeping its descriptor in sync. Since 2026-11-28
-   that build is a flag, not an edit: `./build.sh keymod-plus-beta` produces mode
-   8, `./build.sh --ecm keymod-plus-beta` produces mode 7 and writes
-   `...-keymod-plus-beta-ecm.bin`. `USB_TRANSPORT` in `build/makefile` is what
-   both read, so the local and CI images cannot diverge again.
-3. **Do not implement runtime switching unless a product requirement forces it.**
-   If it is forced, the minimum work is: (a) union the two bridges' buffers,
-   (b) let a runtime build honour `stored != compiled`, (c) add the host NCM
-   branch to the runtime descriptor table, (d) dispatch endpoint init and EP
-   callbacks on `active_mode`, (e) stop hardcoding `RUNTIME_PROFILES=0` for this
-   product. The regression matrix must include 7→8→7 on Windows 11, macOS and
-   Linux — and the 8→7 direction must be exercised with the network already
-   down, because that is the state a Windows target lands in.
+1. **Default: static mode 9.** `./build.sh keymod-plus` produces the static
+   HID + CDC-ACM + CDC-NCM image (`USB_WORK_MODE_RUNTIME_PROFILES=0`, matching
+   CI). Mode 8 is one flag away: `./build.sh --ncm keymod-plus`. Mode 8 is the
+   only configuration that works on a Windows target with zero installation and
+   it is twice as fast on the same hardware.
+2. **Runtime image is opt-in: `--make-arg USB_WORK_MODE_RUNTIME_PROFILES=1`
+   with a base mode 1–8**, e.g. `--ncm` (compiled mode 8). The image then
+   reports capability mask `0x1FE`, boots the compiled mode unless a stored
+   record says otherwise, and a `0x30` write `(7, flags)` + reboot selects
+   mode 7; `--ecm` produces a runtime image *compiled* as mode 7
+   (`USB_TRANSPORT=ecm`, output `...-keymod-plus-ecm.bin`). Mode 9 is
+   static-only (`#error` with `RUNTIME_PROFILES=1`). For a small single-mode
+   image keep `USB_WORK_MODE_RUNTIME_PROFILES=0` (~205–242 KB static builds).
+3. **Verified matrix (2026-12-28):** the runtime image was cycled through modes
+   1–8 on hardware: descriptors report `capability 0x1FE`, M1/M2 UAC 440 Hz
+   (host→target) and 880 Hz (target→host), M3 ACM bridge 64/1024 B both
+   directions, M4–M7 ping + 128–256 KiB echo byte-exact both directions, M8
+   NCM ping + 256 KiB echo 0.36 MB/s, M5 ECM + UAC simultaneously. Static
+   single-mode builds for modes 1–8 were also rebuilt and M2 (MIDI both
+   directions), M3 (`test_serial_hid.py` 5 passed), M5 (ECM + CH9329 + UAC
+   both directions) re-verified. The regression matrix should still be rerun
+   on Windows 11, macOS and Linux, including 8→7 with the network already down.
 4. **If a Windows host must be supported**, the remaining gap is the Microsoft
    OS descriptor: the host port still serves no `MSFT100`/`WINNCM` pair. The
    6-byte functional descriptor and the `bInterfaceProtocol = 0x01` matching key

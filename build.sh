@@ -59,8 +59,10 @@ show_help() {
     echo "Options:"
     echo "  --no-ble           Disable Bluetooth (saves ~14KB RAM)"
     echo "  --make-arg VAR=V   Override one build/makefile flag for this run"
-    echo "                     (NCM work modes default USB_WORK_MODE_RUNTIME_PROFILES=0,"
-    echo "                      same as CI; pass =1 explicitly to opt out)"
+    echo "                     (USB_WORK_MODE_RUNTIME_PROFILES: 0 by default, matching"
+    echo "                      CI: a static single-mode image. Pass =1 to compile"
+    echo "                      modes 1..8 into one image switchable at runtime (RAM"
+    echo "                      overlay HAL/Link_overlay.ld); mode 9 stays static-only)"
     echo "  --compiler PATH    Specify RISC-V compiler path"
     echo "  --help, -h         Show this help message"
     echo ""
@@ -183,6 +185,28 @@ build_firmware() {
     if ! make -j${JOBS} ${make_args} all; then
         echo -e "${RED}✗ Build failed: ${target}${NC}"
         return 1
+    fi
+
+    # WCH libwchble.a terminates the link with 0x28 (Instant Passed) when a
+    # central's LL_CHANNEL_MAP_IND / LL_PHY_UPDATE_IND carries an instant that
+    # has already elapsed on the slave's event counter. The central has
+    # already switched at that instant, so apply the pending update instead of
+    # dropping the link (see tools/patch_ll_instant.py). Only BLE images have
+    # the symbol; skip others silently.
+    if riscv-none-embed-nm "openterface-km-firmware.elf" 2>/dev/null \
+            | grep -q " [Tt] ll_connect_action_in_connintervaltimeout$"; then
+        python3 "${SCRIPT_DIR}/tools/patch_ll_instant.py" "${BUILD_DIR}/openterface-km-firmware.elf"
+    fi
+
+    # WCH libwchble.a validates the MIC (ble_ll_chkcrc) before it checks
+    # whether a received PDU is a retransmission, so a retransmission after a
+    # lost ACK is reported as a MIC failure and 16 in a row terminate the
+    # link with 0x3d. Redirect the chkcrc call site through a hook in
+    # ble_eth_protocol.c that lets duplicates take the library's duplicate
+    # path (see tools/patch_ll_dupmic.py).
+    if riscv-none-embed-nm "openterface-km-firmware.elf" 2>/dev/null \
+            | grep -q " [Tt] ble_ll_rx_dupmic_hook$"; then
+        python3 "${SCRIPT_DIR}/tools/patch_ll_dupmic.py" "${BUILD_DIR}/openterface-km-firmware.elf"
     fi
 
     # Generate binary file

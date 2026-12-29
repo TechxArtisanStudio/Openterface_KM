@@ -276,7 +276,8 @@ decisions are what keep it there:
 ## 7. Build and verify
 
 ```sh
-./build.sh keymod-plus          # mode 8, RUNTIME_PROFILES=0 — the default
+./build.sh keymod-plus          # mode 9 (HID + ACM + NCM), static, RUNTIME_PROFILES=0 — default
+./build.sh --ncm keymod-plus    # mode 8, NCM only, static — the NCM-only bench image
 ./build.sh --ecm keymod-plus    # mode 7, CDC-ECM instead
 ./build.sh all                  # all five products
 ```

@@ -1,8 +1,8 @@
 # Mode 8 endpoint map — HID + CDC-NCM on both USB ports
 
-Status: **Reference**
+Status: **Reference** — updated 2026-12-28 (runtime profiles are now the default)
 Applies to: `USB_WORK_MODE=hid_ncm_bridge` (mode 8), `PRODUCT=keymod-plus`
-Describes: firmware tree at `977b042` (2026-12-14)
+Describes: firmware tree at `977b042` (2026-12-14) plus the runtime-profile / RAM-overlay work merged 2026-12-29
 
 This is the endpoint-level map of mode 8: which endpoint does what, in which
 buffer, behind which descriptor. It stays deliberately at that level — the
@@ -362,20 +362,27 @@ loopback.
 ```bash
 cd build
 make clean && make -j8 PRODUCT=keymod-plus \
-  USB_WORK_MODE=hid_ncm_bridge USB_WORK_MODE_RUNTIME_PROFILES=0
+  USB_WORK_MODE=hid_ncm_bridge
 riscv-none-embed-objcopy -O binary openterface-km-firmware.elf /tmp/km.bin
 ```
 
-Runtime profiles off is deliberate: it drops the ACM/ECM/UAC blocks from the
-image and leaves only the mode 8 descriptor paths.
+Runtime profiles are off by default (`USB_WORK_MODE_RUNTIME_PROFILES=0`,
+matching CI), which drops the ACM/ECM/UAC blocks from the image and leaves
+only the mode 8 descriptor paths.
 
-`build.sh` does both of those by itself — `./build.sh keymod-plus` is already mode 8 with
-`USB_WORK_MODE_RUNTIME_PROFILES=0` since CDC-NCM became the KeyMod default (2026-11-28), and
-`--ecm` builds the other transport. The raw `make` above stays spelled out so it works without
-the script. Since `977b042` the profiles pin is unconditional for all five products; it used to
-fire only for `*_bridge` modes, which left `minikvm` — not a bridge mode, and the board that
-actually broke when the NCM code landed — linking the profiles-on configuration that CI never
-uses.
+`build.sh` picks the transport for you — `./build.sh keymod-mini` is mode 8
+(KeyMod NCM-only default), `./build.sh keymod-plus --ncm` forces mode 8 for
+KeyMod Plus (whose default is now mode 9 ACM+NCM), and `--ecm` builds the ECM
+transport. The raw `make` above stays spelled out so it works without the
+script.
+
+Passing `USB_WORK_MODE_RUNTIME_PROFILES=1` (`--make-arg`) builds the runtime
+image instead: modes 1–8 are all compiled into one image linked with
+`HAL/Link_overlay.ld`, compiled mode 8 with capability mask `0x1FE`, and it
+can boot any stored mode 1–8. The endpoint map in this document is the same
+in both (mode 8 adds no UAC, so `USBD_PMA_HOST_UAC()` is false and the PMA map
+above applies unchanged; the runtime host port enumerates with
+`bMaxPacketSize0 = 32`). Mode 9 (ACM+NCM) is static-only.
 
 Flash with the device in ISP mode (USB ID `4348:55e0`):
 
@@ -442,10 +449,11 @@ are in [ncm-descriptor-debug.md](ncm-descriptor-debug.md) and
 | File | What lives there |
 |---|---|
 | `APP/usbd_desc.c` | `USBFS_RuntimeHidConfigBase`, `USBFS_RuntimeNcmBlock`, `USBFS_BuildRuntimeConfigDescriptor()` |
-| `APP/USBLIB/CONFIG/usb_desc.c` | `USBD_NcmConfigDescriptor`, `USBD_StringNcmMac` |
-| `APP/ch32v20x_usbfs_device.c` | USBFS endpoint init, `EP*_DatabufHD`, NCM class requests, MS OS descriptors, EP5 OUT dispatch |
-| `APP/USBLIB/CONFIG/usb_prop.c` | USBLIB EP3/EP4/EP5 setup for mode 8 |
-| `APP/USBLIB/CONFIG/usb_endp.c` | EP3 OUT → `NCM_Bridge_HostRxPacket`, EP4 IN completion |
+| `APP/USBLIB/CONFIG/usb_desc.c` | `USBD_NcmConfigDescriptor` (static), `USBD_RuntimeNcmConfigDescriptor` (runtime, 94 B), `USBD_StringNcmMac` |
+| `APP/ch32v20x_usbfs_device.c` | USBFS endpoint init, `EP*_DatabufHD`, NCM class requests, MS OS descriptors, EP5 OUT dispatch, `SET_INTERFACE` dispatch on the active mode |
+| `APP/USBLIB/CONFIG/usb_prop.c` | USBLIB EP3/EP4/EP5 setup for mode 8; `USBD_Reset` / `USBD_SetInterface_Impl` dispatch on `USB_ModeConfig_ActiveMode*()` |
+| `APP/USBLIB/CONFIG/usb_endp.c` | EP3 OUT → `NCM_Bridge_HostRxPacket`, EP4 IN completion; NCM/ECM callbacks dispatch on the active mode |
+| `APP/usb_mode_config.c` | runtime capability table (`0x1FE` for all 8 modes), stored-mode selection, `0x30` record handling |
 | `APP/ncm_bridge.c` | NTB build/parse, both frame handlers, both notification machines, TX streaming |
 | `APP/include/ncm_bridge.h` | API, `NCM_NTB_MAX_SIZE`, diagnostic counters |
 | `APP/include/usb_work_mode.h` | mode 8 definition and the `USB_WORK_MODE_*` feature macros |

@@ -28,13 +28,30 @@
  * header stubs the API out itself when the tunnel is disabled. */
 #include "include/ble_eth_protocol.h"
 
-#if USB_WORK_MODE_COMPILES_BRIDGE_ACM || USB_WORK_MODE_COMPILES_BRIDGE_ECM || USB_WORK_MODE_HAS_HOST_ACM_AND_ECM || USB_WORK_MODE_HAS_HOST_CDC_ACM
+#if USB_WORK_MODE_COMPILES_BRIDGE_ACM || USB_WORK_MODE_COMPILES_BRIDGE_ECM || USB_WORK_MODE_COMPILES_HOST_ACM_AND_ECM || USB_WORK_MODE_COMPILES_HOST_CDC_ACM
 /* External function from usb_endp.c - validates CH9329 command frames */
 extern uint8_t USBD_IsCh9329ModeCommandFrame(const uint8_t *buf, uint16_t len);
 #endif
 
 /* External variable from ch32v20x_usbfs_device.c - needs to be reset after STOP mode wakeup */
 extern volatile uint8_t USBFS_DevSleepStatus;
+
+/* Save/restore the WCH global interrupt enable bit (CSR 0x800 bit 3) around
+ * short ring-buffer bookkeeping critical sections. */
+static inline uint32_t km_ring_irq_save(void)
+{
+    uint32_t csr;
+    __asm volatile ("csrr %0, 0x800" : "=r"(csr));
+    __disable_irq();
+    return (csr >> 3) & 0x1u;
+}
+
+static inline void km_ring_irq_restore(uint32_t state)
+{
+    if (state) {
+        __enable_irq();
+    }
+}
 /*******************************************************************************/
 /* Global Variable Definition */
 
@@ -142,6 +159,17 @@ void CH9329_SendResponse(uint8_t addr, uint8_t cmd_code, uint8_t* pdata,
         }
     }
 #endif
+
+    /* CH9329-over-ECM: capture the reply for the TCP wrapper instead of
+     * pushing it onto resp_queue (which may contain stale entries from
+     * other consumers, shifting replies by a command). */
+    if (g_ecm_bridge_processing_ch9329) {
+        if (index <= sizeof(g_ecm_ch9329_resp_buf)) {
+            memcpy(g_ecm_ch9329_resp_buf, packet, index);
+            g_ecm_ch9329_resp_len = index;
+        }
+        return;
+    }
 
     Queue_Push_Response(packet, index);
 }
@@ -562,6 +590,7 @@ void CH9329_DispatchCommand(uint8_t addr, uint8_t cmd_code, uint8_t* pdata, uint
                 }
                 break;
 
+#if USB_WORK_MODE_COMPILES_BRIDGE_ECM || USB_WORK_MODE_COMPILES_BRIDGE_NCM
                 case 0x14:  // Read captive-portal DNS hijack config
                 {
                     uint8_t pconf[6];
@@ -581,6 +610,7 @@ void CH9329_DispatchCommand(uint8_t addr, uint8_t cmd_code, uint8_t* pdata, uint
                     }
                 }
                 break;
+#endif
 
                 case 0x16:  // BLE-Eth TX timing snapshot (32 bytes)
                 {
@@ -1092,8 +1122,19 @@ void USB_DataRx_To_KMHandle(void) {
     // Step 2: Handle data from UART2 transmit buffer (EP5 OUT ring buffer)
     while (Uart.Tx_RemainNum) {
         if (Uart.Tx_CurPackLen == 0x00) {
+            /* The EP5 OUT ISR updates Tx_LoadNum/Tx_RemainNum; take a
+             * consistent snapshot without blocking USB interrupts for long
+             * (only the ring bookkeeping below is inside the critical section).
+             * Without this, the ISR increment and the main-loop decrement of
+             * Tx_RemainNum race (load/add/store), silently losing a packet and
+             * desynchronising the ECM frame reassembler. */
+            uint32_t irq = km_ring_irq_save();
             Uart.Tx_CurPackLen = Uart.Tx_PackLen[Uart.Tx_DealNum];
             Uart.Tx_CurPackPtr = Uart.Tx_DealNum * DEF_USB_FS_PACK_LEN;
+            km_ring_irq_restore(irq);
+            if (Uart.Tx_CurPackLen == 0x00) {
+                break;
+            }
         }
 
         uint8_t temp[255];
@@ -1106,7 +1147,7 @@ void USB_DataRx_To_KMHandle(void) {
         /* Route data based on active USB mode:
          * - CH9329 command frames go to CH9329 parser
          * - Other data routes to ACM/ECM bridges per active mode */
-#if USB_WORK_MODE_COMPILES_BRIDGE_ACM || USB_WORK_MODE_COMPILES_BRIDGE_ECM || USB_WORK_MODE_HAS_HOST_ACM_AND_ECM || USB_WORK_MODE_HAS_HOST_CDC_ACM
+#if USB_WORK_MODE_COMPILES_BRIDGE_ACM || USB_WORK_MODE_COMPILES_BRIDGE_ECM || USB_WORK_MODE_COMPILES_HOST_ACM_AND_ECM || USB_WORK_MODE_COMPILES_HOST_CDC_ACM
         if (USBD_IsCh9329ModeCommandFrame(temp, copy_len)) {
             CH9329_RxBuffer_Add(temp, copy_len);
         }
@@ -1115,7 +1156,7 @@ void USB_DataRx_To_KMHandle(void) {
             ACM_Bridge_HostRxDone(temp, copy_len);
         }
 #endif
-#if USB_WORK_MODE_HAS_HOST_CDC_ACM
+#if USB_WORK_MODE_COMPILES_HOST_CDC_ACM
         else if (USB_ModeConfig_ActiveModeHasHostCdcAcm()) {
             /* Host CDC ACM mode: all non-CH9329 data goes to CH9329 parser
              * (legacy behavior — CH9329 parser handles it) */
@@ -1133,19 +1174,29 @@ void USB_DataRx_To_KMHandle(void) {
         CH9329_RxBuffer_Add(temp, copy_len);
 #endif
 
-        Uart.Tx_CurPackLen -= copy_len;
-        if (Uart.Tx_CurPackLen == 0) {
-            Uart.Tx_PackLen[Uart.Tx_DealNum] = 0;
-            Uart.Tx_DealNum = (Uart.Tx_DealNum + 1) % DEF_UARTx_TX_BUF_NUM_MAX;
-            Uart.Tx_RemainNum--;
+        {
+            uint32_t irq = km_ring_irq_save();
+            Uart.Tx_CurPackLen -= copy_len;
+            if (Uart.Tx_CurPackLen == 0) {
+                Uart.Tx_PackLen[Uart.Tx_DealNum] = 0;
+                Uart.Tx_DealNum = (Uart.Tx_DealNum + 1) % DEF_UARTx_TX_BUF_NUM_MAX;
+                if (Uart.Tx_RemainNum > 0) {
+                    Uart.Tx_RemainNum--;
+                }
+            }
+            km_ring_irq_restore(irq);
         }
     }
 
     /* Re-enable EP5 OUT if it was stopped due to buffer full */
-#if USB_WORK_MODE_HAS_HOST_ACM_AND_ECM || USB_WORK_MODE_HAS_HOST_ACM_AND_NCM
-    if ((Uart.USB_Down_StopFlag == 0x01) && (Uart.Tx_RemainNum < 2)) {
-        SetEPRxValid(ENDP5);
-        Uart.USB_Down_StopFlag = 0x00;
+#if USB_WORK_MODE_COMPILES_HOST_ACM_AND_ECM || USB_WORK_MODE_COMPILES_HOST_CDC_ACM || USB_WORK_MODE_COMPILES_BRIDGE_ACM || USB_WORK_MODE_COMPILES_BRIDGE_ECM
+    {
+        uint32_t irq = km_ring_irq_save();
+        if ((Uart.USB_Down_StopFlag == 0x01) && (Uart.Tx_RemainNum < 2)) {
+            SetEPRxValid(ENDP5);
+            Uart.USB_Down_StopFlag = 0x00;
+        }
+        km_ring_irq_restore(irq);
     }
 #endif
 }

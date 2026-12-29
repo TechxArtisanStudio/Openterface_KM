@@ -37,7 +37,10 @@
 #define STATUS_ERR_FLASH_VERIFY    0xEB  // Flash write-back verification failed (data mismatch)
 /*******************************************************************************/
 #define CH9329_MAX_DATA_LEN 100
-#define RX_BUF_SIZE   2048
+/* CH9329 frames carry a 1-byte data length, so the largest legal frame is
+ * 5 header bytes + 255 data bytes + 1 checksum = 261 bytes.  512 holds two
+ * maximum-size frames; the old 2048 only wasted RAM. */
+#define RX_BUF_SIZE   512
 // -------------------- Protocol Definitions --------------------
 #define CH9329_FRAME_HEAD1         0x57  // Frame start byte 1 (constant)
 #define CH9329_FRAME_HEAD2         0xAB  // Frame start byte 2 (constant)

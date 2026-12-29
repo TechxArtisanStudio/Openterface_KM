@@ -20,8 +20,8 @@ const uint8_t  USBD_DeviceDescriptor[] = {
     USBD_SIZE_DEVICE_DESC,           // bLength
     0x01,                           // bDescriptorType
     0x10, 0x01,                     // bcdUSB 1.10
-#if USB_WORK_MODE_HAS_HOST_CDC_ECM || USB_WORK_MODE_HAS_HOST_ACM_AND_NCM
-    /* Composite device with IAD (CDC ACM + CDC ECM/NCM) */
+#if USB_WORK_MODE_HAS_HOST_CDC_ECM || USB_WORK_MODE_RUNTIME_PROFILES || USB_WORK_MODE_HAS_HOST_ACM_AND_NCM
+    /* Composite device with IAD (CDC ACM + CDC ECM/NCM; runtime profiles may expose ACM/ECM/NCM/UAC) */
     0xEF,                           // bDeviceClass: Miscellaneous (IAD for composite)
     0x02,                           // bDeviceSubClass: Common Class
     0x01,                           // bDeviceProtocol: Interface Association Descriptor
@@ -31,7 +31,7 @@ const uint8_t  USBD_DeviceDescriptor[] = {
     0x00,                           // bDeviceSubClass: No subclass
     0x00,                           // bDeviceProtocol: No specific protocol
 #endif
-    DEF_USBD_UEP0_SIZE,             // bMaxPacketSize0
+    USBD_HOST_UEP0_SIZE,           // bMaxPacketSize0
     0x86, 0x1A,                     // idVendor
     0x0C, 0xFE,                     // idProduct
     0x04, 0x01,                     // bcdDevice
@@ -189,16 +189,20 @@ const uint8_t  USBD_ConfigDescriptor[] = {
     0x09,                           // bLength
     0x02,                           // bDescriptorType
     USBD_SIZE_CONFIG_DESC & 0xFF, USBD_SIZE_CONFIG_DESC >> 8, // wTotalLength
-#if USB_WORK_MODE_HAS_HOST_CDC_ACM && USB_WORK_MODE_HAS_HOST_CDC_ECM && USB_WORK_MODE_HAS_TARGET_CDC_ECM
+#if USB_WORK_MODE_HAS_HOST_CDC_ACM && USB_WORK_MODE_HAS_HOST_CDC_ECM && USB_WORK_MODE_HAS_TARGET_CDC_ECM && !USB_WORK_MODE_STATIC_HOST_ACM_ECM
     0x06,                           // bNumInterfaces: ACM(2) + Host ECM(2) + Target ECM(2) = 6
 #elif USB_WORK_MODE_HAS_HOST_CDC_ACM && USB_WORK_MODE_HAS_HOST_CDC_ECM
-    0x04,                           // bNumInterfaces: ACM(2) + ECM(2) = 4
+    0x04,                           // bNumInterfaces: ACM(2) + ECM(2) = 4 (static mode 7 & runtime)
 #elif USB_WORK_MODE_HAS_HOST_CDC_ECM && USB_WORK_MODE_HAS_HOST_UAC
     0x05,                           // bNumInterfaces: ECM(2) + UAC(3) = 5
 #elif USB_WORK_MODE_HAS_HOST_CDC_ECM
     0x02,                           // bNumInterfaces: CDC-ECM only
 #elif USB_WORK_MODE_HAS_HOST_UAC
+#if USB_WORK_MODE_HOST_UAC_MIDI
+    0x06,                           // bNumInterfaces: ACM(2) + UAC(3) + MIDI(1) = 6
+#else
     0x05,                           // bNumInterfaces: ACM(2) + UAC(3) = 5
+#endif
 #else
     0x02,                           // bNumInterfaces: CDC-ACM only
 #endif
@@ -259,7 +263,11 @@ const uint8_t  USBD_ConfigDescriptor[] = {
     0x05,                           // bDescriptorType (Endpoint)
     0x05,                           // bEndpointAddress (OUT/H2D)
     0x02,                           // bmAttributes (Bulk)
+#if USB_WORK_MODE_STATIC_HOST_ACM_ECM
+    0x40, 0x00,                     // wMaxPacketSize 64 (mode 7: EP5 OUT is armed with a 64-byte RX slot)
+#else
     0x10, 0x00,                     // wMaxPacketSize 16 (PMA reserved for double-buffered UAC audio)
+#endif
     0x00,                           // bInterval 0
 
     /* Endpoint descriptor — CDC bulk IN */
@@ -347,18 +355,30 @@ const uint8_t  USBD_ConfigDescriptor[] = {
     0x05,                           // bDescriptorType (Endpoint)
     0x06,                           // bEndpointAddress (OUT/H2D)
     0x02,                           // bmAttributes (Bulk)
+#if USB_WORK_MODE_STATIC_HOST_ACM_ECM
+    0x20, 0x00,                     // wMaxPacketSize 32 (EP6 PMA slot / DataUp cap; static mode 7)
+#else
     0x40, 0x00,                     // wMaxPacketSize 64 (ECM bridge transmits 64-byte bulk packets)
+#endif
     0x00,                           // bInterval
 
-    /* Endpoint descriptor — CDC ECM bulk IN — EP4 IN (0x84) */
+    /* Endpoint descriptor — CDC ECM bulk IN — EP6 IN (0x86) */
     0x07,                           // bLength
     0x05,                           // bDescriptorType (Endpoint)
+#if USB_WORK_MODE_STATIC_HOST_ACM_ECM
+    0x86,                           // bEndpointAddress (IN/D2H, same bidirectional EP6 as OUT)
+#else
     0x84,                           // bEndpointAddress (IN/D2H)
+#endif
     0x02,                           // bmAttributes (Bulk)
+#if USB_WORK_MODE_STATIC_HOST_ACM_ECM
+    0x20, 0x00,                     // wMaxPacketSize 32 (EP6 PMA slot / DataUp cap; static mode 7)
+#else
     0x40, 0x00,                     // wMaxPacketSize 64 (ECM bridge transmits 64-byte bulk packets)
+#endif
     0x00,                           // bInterval
 
-#if USB_WORK_MODE_HAS_TARGET_CDC_ECM
+#if USB_WORK_MODE_HAS_TARGET_CDC_ECM && !USB_WORK_MODE_STATIC_HOST_ACM_ECM
     /* ====== Target CDC ECM: IF4=comm + IF5=data ==========
      * Endpoints:
      *   EP7 OUT (0x07) — bulk data host→device (Target ECM)
@@ -680,7 +700,7 @@ const uint8_t  USBD_ConfigDescriptor[] = {
 
 #endif /* USB_WORK_MODE_HAS_HOST_CDC_ECM && USB_WORK_MODE_HAS_HOST_UAC */
 
-    #if USB_WORK_MODE_HAS_HOST_UAC
+    #if USB_WORK_MODE_HAS_HOST_UAC && !USB_WORK_MODE_HAS_HOST_CDC_ECM
     /* ====== UAC 1.0 — USBD (Target) side ================================
      * IF2: AudioControl (1 streaming interface: IF3 only)
      * IF3: AudioStreaming IN — EP4 ISO IN (Host audio → Target, 64 B/ms)
@@ -692,7 +712,11 @@ const uint8_t  USBD_ConfigDescriptor[] = {
     0x08,                           // bLength
     0x0B,                           // bDescriptorType (IAD)
     0x02,                           // bFirstInterface: 2
+#if USB_WORK_MODE_HOST_UAC_MIDI
+    0x04,                           // bInterfaceCount: 4 (IF2+IF3+IF4+IF5 MIDI)
+#else
     0x03,                           // bInterfaceCount: 3 (IF2+IF3+IF4)
+#endif
     0x01,                           // bFunctionClass: Audio
     0x01,                           // bFunctionSubClass: AudioControl
     0x00,                           // bFunctionProtocol
@@ -709,7 +733,19 @@ const uint8_t  USBD_ConfigDescriptor[] = {
     0x00,                           // bInterfaceProtocol
     0x00,                           // iInterface
 
-    /* CS Interface: AC Header — 2 streaming interfaces (IF3 IN, IF4 OUT) */
+    /* CS Interface: AC Header — streaming interfaces (IF3 AS IN, IF4 AS OUT,
+     * plus IF5 MIDI-Streaming when USB-MIDI is embedded in static mode 2) */
+#if USB_WORK_MODE_HOST_UAC_MIDI
+    0x0B,                           // bLength (8 fixed + 3 baInterfaceNr = 11)
+    USB_DESC_TYPE_CS_INTERFACE,     // bDescriptorType
+    UAC_AC_HEADER,                  // bDescriptorSubtype
+    0x00, 0x01,                     // bcdADC 1.00
+    0x35, 0x00,                     // wTotalLength: 11+12+9+12+9 = 53 = 0x35
+    0x03,                           // bInCollection: 3 streaming interfaces
+    0x03,                           // baInterfaceNr(1): IF3 (AudioStreaming IN)
+    0x04,                           // baInterfaceNr(2): IF4 (AudioStreaming OUT)
+    0x05,                           // baInterfaceNr(3): IF5 (MIDI-Streaming)
+#else
     0x0A,                           // bLength (8 fixed + 2 baInterfaceNr = 10)
     USB_DESC_TYPE_CS_INTERFACE,     // bDescriptorType
     UAC_AC_HEADER,                  // bDescriptorSubtype
@@ -718,6 +754,7 @@ const uint8_t  USBD_ConfigDescriptor[] = {
     0x02,                           // bInCollection: 2 streaming interfaces
     0x03,                           // baInterfaceNr(1): IF3 (AudioStreaming IN)
     0x04,                           // baInterfaceNr(2): IF4 (AudioStreaming OUT)
+#endif
 
     /* CS Interface: Input Terminal 1 — Microphone (physical input on Target side) */
     0x0C,                           // bLength
@@ -851,6 +888,33 @@ const uint8_t  USBD_ConfigDescriptor[] = {
 
     /* CS Endpoint */
     0x07, USB_DESC_TYPE_CS_ENDPOINT, UAC_EP_GENERAL, 0x01, 0x00, 0x00, 0x00,
+#if USB_WORK_MODE_HOST_UAC_MIDI
+    /* ====== Audio MIDI-Streaming 1.0 (IF5, EP6 bulk 32 B) ==============
+     * Appended after IF4 (AudioStreaming OUT); linked to the Audio function
+     * through AC Header baInterfaceNr(3)=5.  Host PC sends MIDI events on
+     * EP6 OUT (0x06) and receives them on EP6 IN (0x86).
+     * MS class-specific total = 65 = 0x41; interface block = 9 + 65 = 74 B. */
+    /* Interface Descriptor: IF5 MIDIStreaming, 2 endpoints, alt 0 only */
+    0x09, 0x04, 0x05, 0x00, 0x02, 0x01, 0x03, 0x00, 0x00,
+    /* CS Interface: MS Header (bcdMSC 1.00, wTotalLength 0x0041 = 65) */
+    0x07, 0x24, 0x01, 0x00, 0x01, 0x41, 0x00,
+    /* MIDI IN Jack  EMBEDDED id=1 (host data present, USB-MIDI OUT path) */
+    0x06, 0x24, 0x02, 0x01, 0x01, 0x00,
+    /* MIDI IN Jack  EXTERNAL id=2 */
+    0x06, 0x24, 0x02, 0x02, 0x02, 0x00,
+    /* MIDI OUT Jack EMBEDDED id=3 sources=[2] (USB-MIDI IN path) */
+    0x09, 0x24, 0x03, 0x01, 0x03, 0x01, 0x02, 0x01, 0x00,
+    /* MIDI OUT Jack EXTERNAL id=4 sources=[1] */
+    0x09, 0x24, 0x03, 0x02, 0x04, 0x01, 0x01, 0x01, 0x00,
+    /* Standard EP: EP6 OUT 0x06 bulk 32 B (Host PC -> device) */
+    0x09, 0x05, 0x06, 0x02, 0x20, 0x00, 0x00, 0x00, 0x00,
+    /* CS Endpoint: MS_GENERAL, assoc jack id=1 (Embedded MIDI IN) */
+    0x05, 0x25, 0x01, 0x01, 0x01,
+    /* Standard EP: EP6 IN 0x86 bulk 32 B (device -> Host PC) */
+    0x09, 0x05, 0x86, 0x02, 0x20, 0x00, 0x00, 0x00, 0x00,
+    /* CS Endpoint: MS_GENERAL, assoc jack id=3 (Embedded MIDI OUT) */
+    0x05, 0x25, 0x01, 0x01, 0x03,
+#endif /* USB_WORK_MODE_HOST_UAC_MIDI */
 #endif /* USB_WORK_MODE_HAS_HOST_UAC */
 
 };
@@ -948,7 +1012,7 @@ static const uint8_t USBD_RuntimeEcmConfigDescriptor[USBD_RUNTIME_ECM_CONFIG_DES
     0x09, 0x04, 0x00, 0x00, 0x01, 0x02, 0x06, 0x00, 0x00,
     0x05, 0x24, 0x00, 0x10, 0x01,
     0x05, 0x24, 0x06, 0x00, 0x01,
-    0x0D, 0x24, 0x0F, 0x04,
+    0x0D, 0x24, 0x0F, 0x05,
     0x00, 0x00, 0x00, 0x00,
     0xEA, 0x05,
     0x00, 0x00,
@@ -994,7 +1058,7 @@ static const uint8_t USBD_RuntimeCombinedEcmBlock[USBD_RUNTIME_COMBINED_ECM_BLOC
     /* Functional descriptors */
     0x05, 0x24, 0x00, 0x10, 0x01,
     0x05, 0x24, 0x06, 0x02, 0x03,   /* Union: control IF2, data IF3 */
-    0x0D, 0x24, 0x0F, 0x04,
+    0x0D, 0x24, 0x0F, 0x05,
     0x00, 0x00, 0x00, 0x00,
     0xEA, 0x05,
     0x00, 0x00,
@@ -1046,11 +1110,59 @@ static void USBD_BuildRuntimeAcmEcmConfigDescriptor(void)
     USBD_RuntimeAcmEcmConfigBuilt = 1u;
 }
 
+
+/* ====== Runtime CDC-NCM descriptor (mode 8) ======
+ * IF0 = NCM comm (EP5 IN notification), IF1 = NCM data (EP3 OUT / EP4 IN
+ * bulk).  iMACAddress=4 -> USBD_StringNcmMac.  Kept separate from the static
+ * mode-8 descriptor so a runtime image compiled as any other mode can still
+ * enumerate as NCM. */
+#define USBD_RUNTIME_NCM_CONFIG_DESC_SIZE 94u
+static const uint8_t USBD_RuntimeNcmConfigDescriptor[USBD_RUNTIME_NCM_CONFIG_DESC_SIZE] = {
+    0x09, 0x02,
+    USBD_RUNTIME_NCM_CONFIG_DESC_SIZE & 0xFF, USBD_RUNTIME_NCM_CONFIG_DESC_SIZE >> 8,
+    0x02, 0x01, 0x00, 0x80, 0x32,
+
+    /* IAD: CDC NCM (IF0=comm + IF1=data) */
+    0x08, 0x0B, 0x00, 0x02, 0x02, 0x0D, 0x00, 0x00,
+
+    /* Interface 0: CDC NCM Communication */
+    0x09, 0x04, 0x00, 0x00, 0x01, 0x02, 0x0D, 0x00, 0x00,
+    0x05, 0x24, 0x00, 0x10, 0x01,
+    0x05, 0x24, 0x06, 0x00, 0x01,
+    0x0D, 0x24, 0x0F, 0x04,
+    0x00, 0x00, 0x00, 0x00,
+    0xEA, 0x05,
+    0x00, 0x00,
+    0x00,
+    0x06, 0x24, 0x1A,
+    0x00, 0x01,
+    0x01,
+    /* EP5 IN interrupt notification */
+    0x07, 0x05, 0x85, 0x03, 0x10, 0x00, 0x10,
+
+    /* Interface 1: CDC NCM Data alt 0 / alt 1 */
+    0x09, 0x04, 0x01, 0x00, 0x00, 0x0A, 0x00, 0x01, 0x00,
+    0x09, 0x04, 0x01, 0x01, 0x02, 0x0A, 0x00, 0x01, 0x00,
+    /* EP3 OUT bulk */
+    0x07, 0x05, 0x03, 0x02, 0x40, 0x00, 0x00,
+    /* EP4 IN bulk */
+    0x07, 0x05, 0x84, 0x02, 0x40, 0x00, 0x00,
+};
+typedef char USBD_RuntimeNcmConfigDescriptor_SizeCheck[
+    (sizeof(USBD_RuntimeNcmConfigDescriptor) == USBD_RUNTIME_NCM_CONFIG_DESC_SIZE) ? 1 : -1
+];
+
 #endif
 
 const uint8_t *USBD_GetActiveConfigDescriptorData(uint16_t *len)
 {
 #if USB_WORK_MODE_RUNTIME_PROFILES
+    if (USB_ModeConfig_ActiveModeHasHostCdcNcm()) {
+        if (len != 0) {
+            *len = USBD_RUNTIME_NCM_CONFIG_DESC_SIZE;
+        }
+        return USBD_RuntimeNcmConfigDescriptor;
+    }
     if (USB_ModeConfig_ActiveModeHasHostCdcAcm() && USB_ModeConfig_ActiveModeHasHostCdcEcm()) {
         USBD_BuildRuntimeAcmEcmConfigDescriptor();
         if (len != 0) {
@@ -1218,7 +1330,7 @@ void USBD_MacString_Init(void)
 #if USB_WORK_MODE_COMPILES_HOST_CDC_ECM
     MacUid_FormatString(USBD_StringEcmMac, MAC_HOST_NIC);
 #endif
-#if USB_WORK_MODE_BRIDGE_NCM
+#if USB_WORK_MODE_BRIDGE_NCM || USB_WORK_MODE_RUNTIME_PROFILES
     MacUid_FormatString(USBD_StringNcmMac, MAC_HOST_NIC);
 #endif
 }

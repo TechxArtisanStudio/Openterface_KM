@@ -138,21 +138,24 @@ def build_ch9329_keyboard(modifier: int = 0, keys: Optional[list] = None) -> byt
     payload = bytes([modifier, 0])
     payload += bytes(keys[:6])
     payload += bytes(max(0, 6 - len(keys[:6])))  # pad key slots to 6
-    payload += bytes(2)  # trailing reserved padding (CH9329 expects 10-byte payload)
+    # Total: 2 + 6 = 8 bytes (standard CH9329 keyboard payload)
     return build_ch9329_frame(0x00, CH9329_CMD_KB_GENERAL, payload)
 
 
 def build_ch9329_media(modifier: int = 0) -> bytes:
-    return build_ch9329_frame(0x00, CH9329_CMD_KB_MEDIA, bytes([modifier, 0]))
+    if modifier == 0x02:
+        return build_ch9329_frame(0x00, CH9329_CMD_KB_MEDIA, bytes([0x02, 0x01, 0x00, 0x00]))
+    return build_ch9329_frame(0x00, CH9329_CMD_KB_MEDIA, bytes([0x01, modifier & 0xFF]))
 
 
 def build_ch9329_abs_mouse(buttons: int = 0, x: int = 0, y: int = 0) -> bytes:
-    payload = struct.pack("<BHH", buttons & 0x07, x & 0xFFFF, y & 0xFFFF)
+    payload = struct.pack("<BBHHB", 0x00, buttons & 0x07, x & 0xFFFF, y & 0xFFFF, 0x00)
     return build_ch9329_frame(0x00, CH9329_CMD_MS_ABS, payload)
 
 
 def build_ch9329_rel_mouse(buttons: int = 0, dx: int = 0, dy: int = 0, wheel: int = 0) -> bytes:
-    payload = struct.pack("<BbbB", buttons & 0x07, dx & 0xFF if dx >= 0 else -((-dx) & 0xFF),
+    payload = struct.pack("<BBbbB", 0x00, buttons & 0x07,
+                          dx & 0xFF if dx >= 0 else -((-dx) & 0xFF),
                           dy & 0xFF if dy >= 0 else -((-dy) & 0xFF), wheel & 0xFF)
     return build_ch9329_frame(0x00, CH9329_CMD_MS_REL, payload)
 

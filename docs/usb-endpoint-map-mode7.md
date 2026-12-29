@@ -203,16 +203,33 @@ Host   ECM link state ─► poll_host_notification()   ─► USBLIB EP2 IN (wI
 
 ---
 
-## 6. Open items (not yet done)
+## 6. Follow-ups (status 2026-12-28)
 
-- `GET_DESCRIPTOR(HID)` still reads data at the fixed offsets 18/43/68/93 of the
-  static `MyCfgDescr`, which does not match the runtime layout of the four HID
-  interfaces.
-- `docs/controllable-usb-endpoint-modes.md` has not yet been extended with modes
-  6/7.
-- mode 5 (HID+UAC+ECM) runtime descriptors shift the ECM endpoints by +2 overall
-  (EP6→EP8, EP7→EP9), outside the USBFS EP0~EP7 range; the UAC and ECM endpoint
-  assignment needs to be replanned.
+All three open items from the original draft are closed:
+
+- **`GET_DESCRIPTOR(HID)` fixed offsets** — fixed: HID descriptors are served
+  from the runtime HID layout rather than the fixed offsets 18/43/68/93 into the
+  static `MyCfgDescr`.
+- **`docs/controllable-usb-endpoint-modes.md` modes 6/7** — extended to modes
+  1–8 and runtime switching (see that document and
+  [cdc-ecm-vs-cdc-ncm.md](cdc-ecm-vs-cdc-ncm.md)).
+- **Mode 5 (HID+UAC+ECM) endpoint shift EP6→EP8 / EP7→EP9** — resolved: mode 5
+  uses the runtime layout HID IF0–3 (109 B) + UAC IF4–6 (165 B, EP5 IN ISO /
+  EP6 OUT ISO) + `USBFS_RuntimeEcmBlock_Uac` IF7/IF8 (79 B: EP6 IN 16 B
+  notification, EP7 OUT/IN bulk 32 B), 353 B, 9 interfaces — all inside
+  EP0–EP7. The same builder serves the runtime image with mode 5 active and the
+  static mode 5 image (`USBFS_CFG_DESC_BUILDER` is true for static mode 5).
+  Static mode 5 also needed the `USBD_Get_Interface_Setting()` host-ECM+UAC
+  branch in `APP/USBLIB/CONFIG/usb_prop.c` (IF0/IF2 alt 0, IF1/IF3/IF4 alt
+  0/1), otherwise `SET_INTERFACE(IF3/IF4, alt 1)` was rejected and the UAC
+  bridge stayed dead.
+
+Runtime build note: `USB_WORK_MODE_RUNTIME_PROFILES` is 0 by default (a static
+single-mode image). With `=1` (opt-in, base mode 1–8) the descriptor and
+endpoint map above is selected at run time when the active mode is 7; the same
+image carries all eight modes (capability `0x1FE`). The ECM
+data endpoints stay 32 B in every mode including the runtime image
+(`ECM_BRIDGE_USBFS_MPS = 32`).
 
 ---
 

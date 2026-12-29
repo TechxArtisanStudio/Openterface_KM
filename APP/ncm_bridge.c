@@ -8,6 +8,7 @@
  * Multi-frame NTB batching can be added later for performance optimization.
  *******************************************************************************/
 
+extern volatile uint32_t g_dbg_min_sp_usb;
 #include "include/ncm_bridge.h"
 #include "include/Version_selection.h"
 #include "include/usb_mode_config.h"
@@ -30,6 +31,7 @@ extern volatile uint32_t systick_ms;
 #include "include/km_ring.h"
 #include "include/ble_eth_protocol.h"
 #include "include/hid_launcher.h"
+#include "include/ram_lanes.h"
 #include <string.h>
 
 /* Debug output macro */
@@ -64,6 +66,8 @@ volatile uint32_t g_ncm_init_target_count = 0;
  * 128 bytes covers those three with room for a small encapsulated frame and
  * is far below a bulk segment, so bulk traffic can never claim the slot. */
 #define NCM_BRIDGE_SMALL_FRAME_MAX      128u
+/* DHCP reply: 14 eth + 20 ip + 8 udp + 300-byte padded DHCP message = 342 B. */
+#define NCM_DHCP_REPLY_MAX              352u
 #define NCM_BRIDGE_USBFS_PACKET_SIZE    64u
 /* Host-facing (USBLIB) bulk packet size — PMA buffers are 64 bytes. */
 #define NCM_BRIDGE_HOST_PACKET_SIZE     64u
@@ -197,6 +201,33 @@ typedef struct {
     uint16_t len;
 } NCM_Frame_t;
 
+/* Reserved small-frame queue: only frames up to NCM_BRIDGE_SMALL_FRAME_MAX
+ * (128 B) ever land here, so an entry is sized for that limit instead of
+ * paying for a full 1516-byte bulk frame. */
+typedef struct {
+    uint8_t data[NCM_BRIDGE_SMALL_FRAME_MAX];
+    uint16_t len;
+} NCM_SmallFrame_t;
+
+/* Depth of the reserved small-frame FIFO.  One slot was not enough: a TCP
+ * connect()+close() cycle puts SYN/ACK/FIN and 2-4 RSTs on the wire inside
+ * one USB frame (and the host driver aggregates several of them into one
+ * NTB, so they reach the bridge in one interrupt), the single slot stayed
+ * pending until its NTB drained (>= 1 ms), and every following small frame
+ * was dropped -- including the next connection's SYN, which then cost a 1 s
+ * TCP RTO (handshake measured at ~1049 ms instead of ~5 ms).  Six entries
+ * hold such a burst; one entry costs 130 B where a ring slot costs 1516 B. */
+#ifndef NCM_BRIDGE_SMALL_SLOT_DEPTH
+#define NCM_BRIDGE_SMALL_SLOT_DEPTH 6u
+#endif
+
+typedef struct {
+    NCM_SmallFrame_t slots[NCM_BRIDGE_SMALL_SLOT_DEPTH];
+    volatile uint8_t rd;
+    volatile uint8_t wr;
+    volatile uint8_t count;
+} NCM_SmallQueue_t;
+
 typedef struct {
     NCM_Frame_t frames[NCM_BRIDGE_QUEUE_DEPTH];
     volatile uint8_t rd;
@@ -205,12 +236,11 @@ typedef struct {
     volatile uint8_t in_flight;
     volatile uint16_t gen;
     volatile uint32_t overflow;
-    /* Optional reserved slot for a latency-critical frame that arrives when
+    /* Optional reserved FIFO for latency-critical frames that arrive when
      * the ring is full (see NCM_BRIDGE_SMALL_FRAME_MAX).  A pointer rather
-     * than an embedded frame so only the queue that needs it pays the RAM. */
-    NCM_Frame_t *small;
-    volatile uint8_t small_pending;
-    volatile uint16_t small_used;      /* frames rescued by the slot */
+     * than an embedded queue so only the queue that needs it pays the RAM. */
+    NCM_SmallQueue_t *small;
+    volatile uint16_t small_used;      /* frames rescued by the FIFO */
 } NCM_FrameQueue_t;
 
 typedef struct {
@@ -260,14 +290,14 @@ typedef struct {
 /*******************************************************************************
  * Global State Variables
  ******************************************************************************/
-static NCM_FrameQueue_t g_host_tx_queue;
+static RAM_LANE_NCM NCM_FrameQueue_t g_host_tx_queue;
 /* One reserved slot per direction.  Whichever direction carries the bulk
  * transfer saturates its 2-frame ring, so the small frames travelling against
  * it -- ICMP replies, ARP, bare ACKs -- are what get dropped.  Each slot
  * costs 1516 bytes and only ever holds a frame that would otherwise be
  * thrown away, so ordering is untouched until the ring is actually full. */
-static NCM_Frame_t g_host_tx_small;
-static NCM_RxFrame_t g_host_rx_frame;
+static RAM_LANE_NCM NCM_SmallQueue_t g_host_tx_small;
+static RAM_LANE_NCM NCM_RxFrame_t g_host_rx_frame;
 static uint16_t g_host_tx_offset;
 static uint16_t g_host_tx_gen;
 static uint8_t g_host_zlp_pending;
@@ -276,13 +306,57 @@ static uint32_t g_host_notify_last_send_ms;
 static uint32_t g_host_notify_hold_until_ms;
 
 /* Target-side NCM state (forward declarations for use in NCM_Bridge_Poll) */
-static NCM_FrameQueue_t g_target_tx_queue;
-static NCM_Frame_t g_target_tx_small;
+static RAM_LANE_NCM NCM_FrameQueue_t g_target_tx_queue;
+static RAM_LANE_NCM NCM_SmallQueue_t g_target_tx_small;
+
+/* Reserved priority ring for BLE-ETH tunnel frames (ARP/SYN/ACK and the TCP
+ * segments the tunnel emits toward the target), mirroring the ECM bridge's
+ * g_prio_to_target.  Bulk Host->Target L2 forwarding keeps the two-slot
+ * g_target_tx_queue full and EP7 busy; NCM_Bridge_SendRawFrame() used to
+ * refuse in that state, losing the tunnel's ARP request (CONNECT stuck in
+ * ARP_PENDING until the 10 s retry) or its SYN (immediate NO_ROUTE 0xE8).
+ * The tunnel frame is queued here without ever touching bulk state and is
+ * drained ahead of the bulk ring at the next NTB boundary.
+ *
+ * Two full 1514-byte slots: BLE-Eth hands BLE_Eth_SendDataToEth() reassembled
+ * messages of up to ~3.7 KB, which it splits into MSS-sized TCP segments, so
+ * a tunnel frame can be a full Ethernet MTU.  Two slots let the BLE task
+ * enqueue a burst without spinning while one NTB drains. */
+#define NCM_PRIO_FRAME_MAX   1514u
+#define NCM_PRIO_QUEUE_DEPTH 2u
+/* Up to six 304-byte frames fit in one 2048-byte NTB (20 + 7*4 + 6*304 = 1872),
+ * so one NTB drains a whole BLE send window in a single EP7 transfer. */
+#define NCM_PRIO_BATCH_MAX   1u
+
+typedef struct {
+    uint8_t data[NCM_PRIO_FRAME_MAX];
+    uint16_t len;
+} NCM_PrioFrame_t;
+
+static RAM_LANE_NCM NCM_PrioFrame_t g_prio_to_target[NCM_PRIO_QUEUE_DEPTH];
+static volatile uint8_t g_prio_rd;
+static volatile uint8_t g_prio_wr;
+static volatile uint8_t g_prio_count;
+volatile uint16_t g_prio_dbg_enq;
+volatile uint16_t g_prio_dbg_sent;
+volatile uint16_t g_prio_dbg_buildfail;
+volatile uint16_t g_prio_dbg_reject_len;
+volatile uint16_t g_prio_dbg_reject_full;
+volatile uint16_t g_prio_dbg_last_len;
+
+static void target_prio_clear(void)
+{
+    uint32_t csr = ncm_irq_save();
+    g_prio_rd = 0;
+    g_prio_wr = 0;
+    g_prio_count = 0;
+    ncm_irq_restore(csr);
+}
 
 /* USBFS TX: NTB is built here and copied into the EP7 buffer by
  * USBFS_Endp_DataUp(); the controller may transfer after NCM_Bridge_Poll
  * returns, so a stack buffer would be unsafe. */
-static uint8_t  s_target_ntb_tx[NCM_NTB_MAX_SIZE];
+static RAM_LANE_NCM uint8_t s_target_ntb_tx[NCM_NTB_MAX_SIZE];
 static uint16_t s_target_ntb_seq;
 static uint8_t  s_target_zlp_pending;
 
@@ -295,7 +369,7 @@ static uint16_t s_target_ntb_tx_off;   /* bytes already given to USBFS */
 
 /* USBFS RX: EP5 OUT delivers one 64-byte packet per interrupt, so an NTB
  * arriving as several packets must be reassembled before parsing. */
-static uint8_t  s_target_rx_buf[NCM_NTB_MAX_SIZE];
+static RAM_LANE_NCM uint8_t s_target_rx_buf[NCM_NTB_MAX_SIZE];
 static uint16_t s_target_rx_len;
 static uint16_t s_target_rx_need;
 
@@ -527,23 +601,37 @@ uint8_t NCM_ParseNtb(const uint8_t *ntb_buf, uint16_t ntb_len,
 /*******************************************************************************
  * Frame Queue Operations
  ******************************************************************************/
-/* Put a frame in the reserved slot.  Used only when the ring is already full,
- * which is exactly the case the slot exists for; callers hold the critical
- * section.  Returns 0 when the slot cannot take it, and the caller then
- * counts the drop as it always did. */
+/* Put a frame in the reserved small-frame FIFO.  Used only when the ring is
+ * already full, which is exactly the case the FIFO exists for; callers hold
+ * the critical section.  Returns 0 when the FIFO cannot take it, and the
+ * caller then counts the drop as it always did. */
 static uint8_t queue_push_small_locked(NCM_FrameQueue_t *queue,
                                        const uint8_t *data, uint16_t len)
 {
-    if (queue->small == NULL || queue->small_pending ||
+    NCM_SmallFrame_t *slot;
+
+    if (queue->small == NULL ||
+        queue->small->count >= NCM_BRIDGE_SMALL_SLOT_DEPTH ||
         len > NCM_BRIDGE_SMALL_FRAME_MAX) {
         return 0u;
     }
 
-    memcpy(queue->small->data, data, len);
-    queue->small->len = len;
-    queue->small_pending = 1u;
+    slot = &queue->small->slots[queue->small->wr];
+    memcpy(slot->data, data, len);
+    slot->len = len;
+    queue->small->wr = (uint8_t)((queue->small->wr + 1u) % NCM_BRIDGE_SMALL_SLOT_DEPTH);
+    queue->small->count++;
     queue->small_used++;
     return 1u;
+}
+
+/* The entry just written by queue_push_small_locked(); the caller still holds
+ * the critical section, so no other producer can move wr in between. */
+static NCM_SmallFrame_t *queue_small_tail(NCM_FrameQueue_t *queue)
+{
+    uint8_t idx = (uint8_t)((queue->small->wr + NCM_BRIDGE_SMALL_SLOT_DEPTH - 1u) %
+                            NCM_BRIDGE_SMALL_SLOT_DEPTH);
+    return &queue->small->slots[idx];
 }
 
 static uint8_t queue_push(NCM_FrameQueue_t *queue, const uint8_t *data, uint16_t len)
@@ -602,8 +690,9 @@ static uint8_t queue_push_bridge(NCM_FrameQueue_t *queue, const uint8_t *data,
     }
     if (queue->count >= NCM_BRIDGE_QUEUE_DEPTH) {
         if (queue_push_small_locked(queue, data, len)) {
-            memcpy(&queue->small->data[0], dst_mac, 6);
-            memcpy(&queue->small->data[6], src_mac, 6);
+            NCM_SmallFrame_t *slot = queue_small_tail(queue);
+            memcpy(&slot->data[0], dst_mac, 6);
+            memcpy(&slot->data[6], src_mac, 6);
             ncm_irq_restore(irq_state);
             return 1;
         }
@@ -727,28 +816,36 @@ static void queue_clear(NCM_FrameQueue_t *queue)
     queue->rd = 0;
     queue->wr = 0;
     queue->count = 0;
-    queue->small_pending = 0;
+    if (queue->small != NULL) {
+        queue->small->rd = 0;
+        queue->small->wr = 0;
+        queue->small->count = 0;
+    }
     queue->gen++;
     ncm_irq_restore(irq_state);
 }
 
-/* Next frame to transmit, or NULL when the queue is empty.  The reserved slot
+/* Next frame to transmit, or NULL when the queue is empty.  The reserved FIFO
  * wins whenever it holds a frame: the only way a frame lands there is that the
  * ring was already full, so it has already waited behind a full ring of bulk
  * segments and the alternative is dropping it.
  *
  * The head frame cannot be overwritten while it is being read: the ring head
- * is still counted, and a push refuses at count == DEPTH; the reserved slot
- * stays marked pending until queue_release(). */
-static NCM_Frame_t *queue_peek(NCM_FrameQueue_t *queue, uint8_t *from_small)
+ * is still counted, and a push refuses at count == DEPTH; the reserved FIFO
+ * stays counted until queue_release(). */
+static const uint8_t *queue_peek(NCM_FrameQueue_t *queue, uint16_t *len,
+                                 uint8_t *from_small)
 {
-    if (queue->small_pending) {
+    if (queue->small != NULL && queue->small->count > 0u) {
+        NCM_SmallFrame_t *slot = &queue->small->slots[queue->small->rd];
         *from_small = 1u;
-        return queue->small;
+        *len = slot->len;
+        return slot->data;
     }
     if (queue->count > 0u) {
         *from_small = 0u;
-        return &queue->frames[queue->rd];
+        *len = queue->frames[queue->rd].len;
+        return queue->frames[queue->rd].data;
     }
     return NULL;
 }
@@ -757,7 +854,11 @@ static void queue_release(NCM_FrameQueue_t *queue, uint8_t from_small)
 {
     uint32_t irq_state = ncm_irq_save();
     if (from_small) {
-        queue->small_pending = 0;
+        if (queue->small != NULL && queue->small->count > 0u) {
+            queue->small->rd = (uint8_t)((queue->small->rd + 1u) %
+                                         NCM_BRIDGE_SMALL_SLOT_DEPTH);
+            queue->small->count--;
+        }
     } else {
         queue->count--;
         queue->rd = (uint8_t)((queue->rd + 1u) % NCM_BRIDGE_QUEUE_DEPTH);
@@ -903,7 +1004,7 @@ static uint8_t handle_icmp_packet(const uint8_t *frame, uint16_t frame_len)
     const uint8_t *icmp;
     uint16_t icmp_len;
     uint8_t icmp_type;
-    static uint8_t reply[1514];
+    static RAM_LANE_NCM uint8_t reply[NCM_BRIDGE_MTU_FRAME_SIZE];
     uint16_t off;
     uint16_t ip_start;
     uint16_t icmp_start;
@@ -1051,7 +1152,7 @@ static uint8_t handle_dhcp_packet(const uint8_t *frame, uint16_t frame_len)
     uint8_t dhcp_msg_type;
     uint8_t requested_ip[4];
     uint8_t has_requested_ip = 0;
-    static uint8_t reply[576];
+    static RAM_LANE_NCM uint8_t reply[NCM_DHCP_REPLY_MAX];  /* 342 bytes used (14+20+8+300) */
     uint16_t off;
     uint16_t dhcp_off;
     uint16_t udp_payload_len;
@@ -1548,7 +1649,7 @@ static uint8_t handle_dns_hijack(const uint8_t *data, uint16_t len,
                                  NCM_FrameQueue_t *queue,
                                  const uint8_t *dev_mac)
 {
-    static uint8_t reply[NCM_PORTAL_MAX_REPLY];
+    static RAM_LANE_NCM uint8_t reply[NCM_PORTAL_MAX_REPLY];
     uint8_t enabled, mode, portal_ip[4], host_ip[4];
     const uint8_t *answer_ip;
     uint16_t eth_type, ihl, udp_off, dns_off, src_port, dst_port;
@@ -1865,7 +1966,7 @@ static void poll_host_notification(void)
  * Public API
  ******************************************************************************/
 /* Static NTB buffers and stream state for the host-facing (USBD) NCM path. */
-static uint8_t s_host_ntb_tx[NCM_NTB_MAX_SIZE];
+static RAM_LANE_NCM uint8_t s_host_ntb_tx[NCM_NTB_MAX_SIZE];
 static uint16_t s_host_ntb_tx_len;   /* current host NTB length, 0 = idle */
 static uint16_t s_host_ntb_tx_off;   /* bytes already handed to the PMA */
 static uint8_t  s_host_ntb_zlp_pending;
@@ -1880,13 +1981,14 @@ static uint8_t  s_host_armed_valid;    /* 1 when the two fields above are set */
 static uint8_t  s_host_armed_is_zlp;   /* in-flight chunk is a terminating ZLP */
 static uint16_t s_host_ntb_inst;       /* bumped every time an NTB is built */
 static volatile uint16_t g_host_feed_dup_blocks;  /* same-offset re-arms refused */
-static uint8_t s_host_rx_buf[NCM_NTB_MAX_SIZE];
+static RAM_LANE_NCM uint8_t s_host_rx_buf[NCM_NTB_MAX_SIZE];
 static uint16_t s_host_rx_len;
 static uint16_t s_host_rx_need;
 
 void NCM_Bridge_Init(void)
 {
     memset(&g_host_tx_queue, 0, sizeof(g_host_tx_queue));
+    memset(&g_host_tx_small, 0, sizeof(g_host_tx_small));
     g_host_tx_queue.small = &g_host_tx_small;
     memset(&g_host_rx_frame, 0, sizeof(g_host_rx_frame));
     g_host_tx_offset = 0;
@@ -1960,6 +2062,7 @@ void NCM_Bridge_HostLinkReset(void)
 
 void NCM_Bridge_HostRxDone(const uint8_t *data, uint16_t len)
 {
+    { uint32_t sp_; __asm volatile ("mv %0, sp" : "=r"(sp_)); if (sp_ < g_dbg_min_sp_usb) g_dbg_min_sp_usb = sp_; }
     /* Parse NTB and process frames */
     NCM_ParseNtb(data, len, handle_host_frame);
 }
@@ -2447,6 +2550,7 @@ static void target_watchdog(void)
             /* Queued replies are stale by now; drop them so the queue
              * cannot feed the wedge again. */
             queue_clear(&g_target_tx_queue);
+            target_prio_clear();
             /* Link bounce so NDIS restarts the data pipe and re-issues
              * SET_INTERFACE, which resyncs the peer's toggles. */
             g_target_ncm_notify_state = NCM_NOTIFY_DOWN;
@@ -2539,13 +2643,14 @@ static void ncm_bridge_poll_body(void)
     else if (!NCM_USBD_BULK_IN_BUSY) {
         /* Build NTB from one frame (single-frame NTBs for Phase 1) */
         uint8_t from_small = 0;
-        NCM_Frame_t *frame = queue_peek(&g_host_tx_queue, &from_small);
+        uint16_t frame_len = 0;
+        const uint8_t *frame = queue_peek(&g_host_tx_queue, &frame_len, &from_small);
         uint8_t popped = 0;
 
         if (frame != NULL) {
-            if (frame->len > 0) {
-                const uint8_t *frame_ptrs[1] = { frame->data };
-                uint16_t frame_lens[1] = { frame->len };
+            if (frame_len > 0) {
+                const uint8_t *frame_ptrs[1] = { frame };
+                uint16_t frame_lens[1] = { frame_len };
                 uint16_t ntb_len = NCM_BuildNtb(s_host_ntb_tx, sizeof(s_host_ntb_tx),
                                                  frame_ptrs, frame_lens,
                                                  1, g_ncm_ntb_sequence);
@@ -2585,23 +2690,79 @@ static void ncm_bridge_poll_body(void)
         return;
     }
 
-    if (s_target_ntb_tx_len == 0 && g_target_tx_queue.count > 0) {
+    if (s_target_ntb_tx_len == 0) {
         uint8_t from_small = 0;
-        NCM_Frame_t *frame = queue_peek(&g_target_tx_queue, &from_small);
-        if (frame->len > 0) {
-            const uint8_t *frame_ptrs[1] = { frame->data };
-            uint16_t frame_lens[1] = { frame->len };
-            uint16_t ntb_len = NCM_BuildNtb(s_target_ntb_tx, sizeof(s_target_ntb_tx),
-                                            frame_ptrs, frame_lens,
-                                            1, s_target_ntb_seq++);
+        const uint8_t *frame = NULL;
+        uint16_t frame_len = 0;
+
+        /* BLE-ETH tunnel frames are served before the bulk ring: while
+         * Host->Target traffic saturates EP7 the ring stays full, and losing
+         * an ARP request or SYN there costs the whole CONNECT attempt.
+         * Up to NCM_PRIO_BATCH_MAX queued frames share one NTB so a whole BLE
+         * send window leaves in one EP7 transfer instead of one NTB each:
+         * one-frame NTBs drained slower than the BLE side queued them under
+         * bulk load, filled the ring, and then the BLE task's retry loop spun
+         * with interrupts masked until the host dropped the link. */
+        if (g_prio_count > 0) {
+            uint8_t n = g_prio_count;
+            uint8_t idx = g_prio_rd;
+            const uint8_t *frame_ptrs[NCM_PRIO_BATCH_MAX];
+            uint16_t frame_lens[NCM_PRIO_BATCH_MAX];
+            uint16_t ntb_len = 0;
+
+            if (n > NCM_PRIO_BATCH_MAX) {
+                n = NCM_PRIO_BATCH_MAX;
+            }
+            for (uint8_t i = 0; i < n; i++) {
+                frame_ptrs[i] = g_prio_to_target[idx].data;
+                frame_lens[i] = g_prio_to_target[idx].len;
+                idx = (uint8_t)((idx + 1u) % NCM_PRIO_QUEUE_DEPTH);
+            }
+            ntb_len = NCM_BuildNtb(s_target_ntb_tx, sizeof(s_target_ntb_tx),
+                                   frame_ptrs, frame_lens, n, s_target_ntb_seq);
+            while (ntb_len == 0 && n > 1u) {
+                n--;
+                ntb_len = NCM_BuildNtb(s_target_ntb_tx, sizeof(s_target_ntb_tx),
+                                       frame_ptrs, frame_lens, n, s_target_ntb_seq);
+            }
             if (ntb_len > 0) {
+                g_prio_dbg_sent = (uint16_t)(g_prio_dbg_sent + n);
+                s_target_ntb_seq++;
                 s_target_ntb_tx_len = ntb_len;
                 s_target_ntb_tx_off = 0;
-                queue_release(&g_target_tx_queue, from_small);
+                /* Release the slots only after the NTB owns a copy, so a
+                 * concurrent SendRawFrame cannot overwrite them mid-build. */
+                uint32_t csr = ncm_irq_save();
+                g_prio_rd = (uint8_t)((g_prio_rd + n) % NCM_PRIO_QUEUE_DEPTH);
+                g_prio_count = (uint8_t)(g_prio_count - n);
+                ncm_irq_restore(csr);
+            } else {
+                g_prio_dbg_buildfail++;
+                /* Unbuildable head entry: drop one slot so the ring advances. */
+                uint32_t csr = ncm_irq_save();
+                g_prio_rd = (uint8_t)((g_prio_rd + 1u) % NCM_PRIO_QUEUE_DEPTH);
+                g_prio_count--;
+                ncm_irq_restore(csr);
             }
-        } else {
-            /* Zero-length frame: nothing to send, just drop it. */
-            queue_release(&g_target_tx_queue, from_small);
+        } else if (g_target_tx_queue.count > 0) {
+            frame = queue_peek(&g_target_tx_queue, &frame_len, &from_small);
+            if (frame != NULL) {
+                if (frame_len > 0) {
+                    const uint8_t *frame_ptrs[1] = { frame };
+                    uint16_t frame_lens[1] = { frame_len };
+                    uint16_t ntb_len = NCM_BuildNtb(s_target_ntb_tx, sizeof(s_target_ntb_tx),
+                                                    frame_ptrs, frame_lens,
+                                                    1, s_target_ntb_seq++);
+                    if (ntb_len > 0) {
+                        s_target_ntb_tx_len = ntb_len;
+                        s_target_ntb_tx_off = 0;
+                        queue_release(&g_target_tx_queue, from_small);
+                    }
+                } else {
+                    /* Zero-length frame: nothing to send, just drop it. */
+                    queue_release(&g_target_tx_queue, from_small);
+                }
+            }
         }
     }
 
@@ -2784,6 +2945,7 @@ void NCM_Bridge_Target_SetDataAlt(uint8_t alt)
     s_target_zlp_pending = 0;
     s_target_ntb_tx_len = 0;
     s_target_ntb_tx_off = 0;
+    target_prio_clear();
 
     /* Stay open in both alts: hosts toggle alt 0/1 quickly and ARP/DHCP
      * must still flow during that window. */
@@ -2903,7 +3065,7 @@ static uint8_t handle_target_dhcp_packet(const uint8_t *frame, uint16_t frame_le
     uint16_t ip_header_len;
     uint16_t udp_len;
     uint8_t dhcp_msg_type;
-    static uint8_t reply[576];
+    static RAM_LANE_NCM uint8_t reply[NCM_DHCP_REPLY_MAX];  /* 342 bytes used (14+20+8+300) */
     uint16_t off;
     uint16_t dhcp_off;
     uint16_t udp_payload_len;
@@ -3224,7 +3386,7 @@ static uint8_t handle_target_dhcp_packet(const uint8_t *frame, uint16_t frame_le
  ******************************************************************************/
 static uint8_t handle_target_icmp_packet(const uint8_t *frame, uint16_t frame_len)
 {
-    static uint8_t reply[NCM_BRIDGE_MTU_FRAME_SIZE];
+    static RAM_LANE_NCM uint8_t reply[NCM_BRIDGE_MTU_FRAME_SIZE];
     const uint8_t *ip;
     const uint8_t *icmp;
     uint16_t eth_offset;
@@ -3432,6 +3594,7 @@ static uint8_t handle_target_frame(const uint8_t *data, uint16_t len)
  */
 void NCM_Bridge_TargetRxDone(const uint8_t *data, uint16_t len)
 {
+    { uint32_t sp_; __asm volatile ("mv %0, sp" : "=r"(sp_)); if (sp_ < g_dbg_min_sp_usb) g_dbg_min_sp_usb = sp_; }
     if (data == NULL || len == 0) {
         return;
     }
@@ -3477,7 +3640,11 @@ void NCM_Bridge_InitTarget(void)
 {
     USB_DEBUG("NCM: InitTarget called\r\n");
     memset(&g_target_tx_queue, 0, sizeof(g_target_tx_queue));
+    memset(&g_target_tx_small, 0, sizeof(g_target_tx_small));
     g_target_tx_queue.small = &g_target_tx_small;
+    g_prio_rd = 0;
+    g_prio_wr = 0;
+    g_prio_count = 0;
     s_target_ntb_seq = 0;
     s_target_zlp_pending = 0;
     s_target_ntb_tx_len = 0;
@@ -3516,22 +3683,30 @@ void NCM_Bridge_InitTarget(void)
 
 uint8_t NCM_Bridge_SendRawFrame(const uint8_t *data, uint16_t len)
 {
-    if (USBFS_Endp_Busy[DEF_UEP7] != 0 || g_target_tx_queue.count >= NCM_BRIDGE_QUEUE_DEPTH) {
+    if (data == NULL || len == 0u || len > NCM_PRIO_FRAME_MAX) {
+        g_prio_dbg_reject_len++;
+        g_prio_dbg_last_len = len;
         return 0;
     }
 
-    NCM_Frame_t *frame = &g_target_tx_queue.frames[g_target_tx_queue.wr];
-    if (len > sizeof(frame->data)) {
-        len = sizeof(frame->data);
+    /* Reserved ring drained ahead of the bulk ring (see the declaration).
+     * No EP7-busy or ring check here: those are bulk conditions, and refusing
+     * on them is what lost the tunnel's ARP/SYN frames.  The caller is the
+     * BLE task, so this must stay non-blocking. */
+    uint32_t csr = ncm_irq_save();
+    if (g_prio_count >= NCM_PRIO_QUEUE_DEPTH) {
+        g_prio_dbg_reject_full++;
+        ncm_irq_restore(csr);
+        return 0;
     }
+    NCM_PrioFrame_t *frame = &g_prio_to_target[g_prio_wr];
     memcpy(frame->data, data, len);
     frame->len = len;
-
-    uint32_t csr = ncm_irq_save();
-    g_target_tx_queue.count++;
-    g_target_tx_queue.wr = (g_target_tx_queue.wr + 1) % NCM_BRIDGE_QUEUE_DEPTH;
+    g_prio_wr = (uint8_t)((g_prio_wr + 1u) % NCM_PRIO_QUEUE_DEPTH);
+    g_prio_count++;
+    g_prio_dbg_enq++;
+    g_prio_dbg_last_len = len;
     ncm_irq_restore(csr);
-
     return 1;
 }
 

@@ -676,6 +676,41 @@ riscv-none-elf-nm -S --defined-only build/openterface-km-firmware.elf
 riscv-none-elf-objdump -d --disassemble=NCM_Bridge_Poll /tmp/ci8/*.elf
 ```
 
+### The reserved slot became a FIFO (measured 2026-12-28)
+
+One slot per direction is not enough for a *burst* of small frames. The
+`test_tcp_handshake_latency` regression case — a plain TCP `connect()` plus
+banner read through the bridge, limit 50 ms — failed on the Linux bench with
+`handshake took 1045–1056 ms`, almost exactly one SYN retransmission
+(`RTO = 1 s`). Host-side capture showed the first SYN of roughly every second
+connection retransmitted after 1 s; target-side capture showed only the
+retransmit, so the frame was lost inside the bridge. Reading `0x33/0x13`
+across a loop of 20 rapid connections gave `tq_overflow += 19` for 9 slow
+connections and `hq_overflow += 3`: the 2-frame ring plus the single reserved
+slot (3 small frames) cannot hold one connect/close cycle. The host `cdc_ncm`
+driver aggregates the cycle's frames (SYN, ACK, FIN, 2–4 RSTs — 5.7 frames per
+connection measured in one direction) into the same NTB and hands them to the
+bridge in one EP3 interrupt, while the drain needs ~1–2 ms per NTB.
+
+The reserved slot is now a `NCM_BRIDGE_SMALL_SLOT_DEPTH`-entry FIFO (6 entries
+× 130 B) per direction (`NCM_SmallQueue_t`), still reachable only when the ring
+is full and still drained before the ring. In the runtime image the NCM lane
+grows from 23 364 B to 24 668 B, which exactly meets (does not exceed) the
+ECM+aux bound, so total RAM is unchanged (61 832 B, 1 656 B headroom); the
+static mode 8 build grows from 60 716 B to 62 020 B of 64 KB.
+
+| metric | 1 slot | 6-entry FIFO |
+|---|---|---|
+| rapid connect loop, connections slower than 100 ms | 9 / 20 | **0 / 200** |
+| `tq_overflow` (host→target queue) | +19 per 20 connections | 0 per 100 connections |
+| `hq_overflow` (target→host queue) | +3 per 20 connections | 0 per 100 connections |
+| `tq_small` rescues | — | ~3.5 per connection |
+| `tests/regression/test_ncm_data.py` | 1 failed (`1049 ms`), 4 passed | 5 passed; 3 full `--layer ncm` runs: 10 passed, 5 skipped, 0 failed |
+
+`small_used` (bytes 19 and 38 of `0x13`) counts frames rescued by the FIFO, so
+several rescues per connection are expected and are not a sign of a saturated
+ring.
+
 ## How to verify
 
 1. Idle link, no load: `ping` both ways must stay at 0% loss, 1–2 ms (any loss
@@ -684,11 +719,12 @@ riscv-none-elf-objdump -d --disassemble=NCM_Bridge_Poll /tmp/ci8/*.elf
    expect 40–60% loss and RTT equal to the 2-frame drain time (~5 ms). This is the
    baseline behaviour, not a fault.
 3. Repeat with the probe in the **opposite** direction: expect 0–2% loss and
-   RTT 110–230 ms. This relies on the reserved small-frame slot
-   (§One reserved slot for small frames); before it existed a slower build lost
+   RTT 110–230 ms. This relies on the reserved small-frame FIFO
+   (§One reserved slot for small frames, §The reserved slot became a FIFO);
+   before it existed a slower build lost
    most of those replies (81 %) because they lost the race for the full ring.
    If this shows loss now, check `small_used` at `0x13` byte 19 — zero means the
-   replies never reached the slot, which points at the host→target leg instead.
+   replies never reached the FIFO, which points at the host→target leg instead.
 4. If a change claims to reduce loss, it has to move item 2 below ~40%, and it
    has to do so across at least four runs — the run-to-run spread on this metric
    is 15 points wide, wide enough to make a two-run comparison lie.
