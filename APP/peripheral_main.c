@@ -6,6 +6,7 @@
 #include "UART.h"
 #include "debug.h"
 #include "usb_lib.h"
+#include "usb_prop.h"
 #ifdef ENABLE_BLE
 #include "config.h"
 #include "HAL.h"
@@ -109,6 +110,10 @@ void Main_Circulation(void)
          * interrupt is lost due to EMI or other issues.
          */
         USBFS_CheckEndpointBusyTimeout();
+        /* Same recovery for the host-facing USBLIB endpoints (ACM EP3, NCM
+         * EP2/EP6 in mode 9 and EP4/EP5 in mode 8): a lost completion there
+         * would leave USBD_EndpN_Busy set and stall the endpoint for good. */
+        USBD_CheckEndpointBusyTimeout();
 
         /* Push connection status update if changed (event-driven notification) */
         USBFS_PushConnectionStatusUpdate();

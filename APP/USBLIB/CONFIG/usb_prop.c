@@ -97,6 +97,10 @@ extern uint8_t USBD_Endp3_Busy;
 extern uint8_t USBD_Endp1_Busy;
 extern uint8_t USBD_Endp2_Busy;
 extern uint8_t USBD_Endp6_Busy;
+#if USB_WORK_MODE_COMPILES_BRIDGE_NCM
+extern uint8_t USBD_Endp4_Busy;
+extern uint8_t USBD_Endp5_Busy;
+#endif
 
 /* Re-arm EP3 (CDC-ACM / ECM bulk IN) after abandoning whatever transfer was
  * pending on it.
@@ -258,7 +262,129 @@ void USBD_SetDeviceFeature (void)
  */
 void USBD_ClearFeature(void)
 {
+    uint8_t epaddr = pInformation->USBwIndex0;
+    uint8_t ep = (uint8_t)(epaddr & 0x0Fu);
+    uint8_t tx_dis;
 
+    if (ep == 0 || ep >= EP_NUM)
+    {
+        return;
+    }
+
+    if (epaddr & 0x80u)
+    {
+        /* IN endpoint.  USB 2.0: CLEAR_FEATURE(ENDPOINT_HALT) resets the data
+         * toggle to DATA0 and leaves the endpoint ready.  The library's
+         * Standard_ClearFeature() only clears the toggle when the endpoint
+         * was in STALL, so a host clearing halt after an error (Windows
+         * clear-halt) or restarting its pipe would keep the firmware on the
+         * old parity and the first packet after the clear would be ACKed by
+         * the controller and discarded.  Reset the device toggle here, drop
+         * any pending transfer and resync the software state; the next
+         * USBD_ENDPx_DataUp() then starts cleanly at DATA0. */
+        tx_dis = (GetEPTxStatus(ep) == EP_TX_DIS) ? 1u : 0u;
+        _ClearDTOG_TX(ep);
+        if (tx_dis)
+        {
+            return;
+        }
+
+        switch (ep)
+        {
+        case ENDP1:
+            USBD_Endp1_Busy = 0;
+            SetEPTxStatus(ENDP1, EP_TX_NAK);
+#if USB_WORK_MODE_COMPILES_BRIDGE_ECM
+            if (USB_ModeConfig_ActiveModeBridgeEcm() &&
+                !USB_ModeConfig_ActiveModeHasHostCdcAcm())
+            {
+                ECM_Bridge_HostLinkReset();
+            }
+#endif
+            break;
+
+        case ENDP2:
+            USBD_Endp2_Busy = 0;
+            SetEPTxStatus(ENDP2, EP_TX_NAK);
+            break;
+
+        case ENDP3:
+            /* USBD_EP3_AbortTx clears Endp3 busy + Uart upload flag. */
+            USBD_EP3_AbortTx(EP_TX_NAK);
+            USB_RespTxAbort();
+#if USB_WORK_MODE_COMPILES_BRIDGE_ECM
+            if (USB_ModeConfig_ActiveModeBridgeEcm() &&
+                !USB_ModeConfig_ActiveModeHasHostCdcAcm())
+            {
+                ECM_Bridge_HostLinkReset();
+            }
+#endif
+            break;
+
+        case ENDP6:
+            USBD_Endp6_Busy = 0;
+            SetEPTxStatus(ENDP6, EP_TX_NAK);
+#if USB_WORK_MODE_COMPILES_HOST_ACM_AND_ECM
+            if (USB_ModeConfig_ActiveModeHasHostCdcAcm() &&
+                USB_ModeConfig_ActiveModeHasHostCdcEcm())
+            {
+                ECM_Bridge_HostLinkReset();
+                break;
+            }
+#endif
+#if USB_WORK_MODE_HAS_HOST_ACM_AND_NCM
+            if (USB_ModeConfig_ActiveModeHasHostCdcAcm() &&
+                USB_ModeConfig_ActiveModeHasHostCdcNcm())
+            {
+                USBD_Endp2_Busy = 0;
+                SetEPTxStatus(ENDP2, EP_TX_NAK);
+                NCM_Bridge_HostLinkReset();
+            }
+#endif
+            break;
+
+#if USB_WORK_MODE_COMPILES_BRIDGE_NCM
+        case ENDP4:
+            /* In runtime-profile images EP4 may be a UAC ISO IN endpoint. */
+            if (!USB_ModeConfig_ActiveModeBridgeNcm() ||
+                USB_ModeConfig_ActiveModeHasHostCdcAcm())
+            {
+                break;
+            }
+            USBD_Endp4_Busy = 0;
+            USBD_Endp5_Busy = 0;
+            SetEPTxStatus(ENDP4, EP_TX_NAK);
+            SetEPTxStatus(ENDP5, EP_TX_NAK);
+            NCM_Bridge_HostLinkReset();
+            break;
+
+        case ENDP5:
+            if (!USB_ModeConfig_ActiveModeBridgeNcm() ||
+                USB_ModeConfig_ActiveModeHasHostCdcAcm())
+            {
+                break;
+            }
+            USBD_Endp5_Busy = 0;
+            SetEPTxStatus(ENDP5, EP_TX_NAK);
+            break;
+#endif
+
+        default:
+            break;
+        }
+    }
+    else
+    {
+        /* OUT endpoint: reset the receive toggle to DATA0.  If it was halted,
+         * Standard_ClearFeature() has already re-validated it; otherwise
+         * leave the status alone (disabled endpoints stay disabled, and the
+         * ACM EP5 re-arm is flow-controlled by Uart.USB_Down_StopFlag). */
+        _ClearDTOG_RX(ep);
+        if (_GetRxStallStatus(ep))
+        {
+            SetEPRxValid(ep);
+        }
+    }
 }
 
 

@@ -25,6 +25,7 @@
 #include "../../include/usb_mode_config.h"
 #include "../../include/midi_bridge.h"
 #include "../../include/usbd_composite_km.h"
+#include "../../include/km_ring.h"
 
 uint8_t USBD_Endp1_Busy;
 uint8_t USBD_Endp3_Busy;
@@ -531,4 +532,177 @@ uint8_t USBD_ENDPx_DataUp( uint8_t endp, uint8_t *pbuf, uint16_t len )
 		return USB_ERROR;
 	}
 	return USB_SUCCESS;
+}
+
+/*******************************************************************************
+ * USBLIB host-facing endpoint busy-flag watchdog
+ *
+ * Each USBD_ENDPx_DataUp() sets USBD_EndpN_Busy and relies on the endpoint's
+ * CTR completion interrupt to clear it.  If that interrupt is ever lost, or
+ * the pending packet is cancelled by a register write without a CTR, the
+ * flag stays set forever and the endpoint never arms again (NCM stream stalls,
+ * ACM replies, notifications).  Unlike the target-facing USBFS controller,
+ * this host-facing stack had no recovery.
+ *
+ * Main-loop watchdog: an endpoint that reports busy for longer than
+ * USBLIB_ENDPOINT_BUSY_TIMEOUT_MS is aborted (TX status forced to NAK, busy
+ * flag cleared, bridge staging resynchronised).  The data toggle is left
+ * untouched so the next packet stays in sync with the host.  The timeout is
+ * deliberately generous: a healthy host polls bulk/interrupt IN within
+ * milliseconds, so this only fires on a genuinely lost completion.
+ ******************************************************************************/
+#define USBLIB_ENDPOINT_BUSY_TIMEOUT_MS  2000u
+static uint32_t s_usbd_busy_since[8];
+volatile uint32_t g_usbd_busy_timeout_count[8];
+
+extern volatile uint32_t systick_ms;
+
+static uint8_t usbd_ep_busy_get(uint8_t ep)
+{
+    switch (ep)
+    {
+    case ENDP1: return USBD_Endp1_Busy;
+    case ENDP2: return USBD_Endp2_Busy;
+    case ENDP3: return USBD_Endp3_Busy;
+    case ENDP6: return USBD_Endp6_Busy;
+#if USB_WORK_MODE_COMPILES_BRIDGE_NCM
+    case ENDP4: return USBD_Endp4_Busy;
+    case ENDP5: return USBD_Endp5_Busy;
+#endif
+    default:    return 0;
+    }
+}
+
+static void usbd_ep_recover_tx(uint8_t ep)
+{
+    switch (ep)
+    {
+    case ENDP1:
+        USBD_Endp1_Busy = 0;
+        SetEPTxStatus(ENDP1, EP_TX_NAK);
+#if USB_WORK_MODE_COMPILES_BRIDGE_ECM
+        /* Pure ECM/UAC+ECM modes use EP1 for the link notification. */
+        if (USB_ModeConfig_ActiveModeBridgeEcm() &&
+            !USB_ModeConfig_ActiveModeHasHostCdcAcm())
+        {
+            ECM_Bridge_HostLinkReset();
+        }
+#endif
+        break;
+
+    case ENDP2:
+        /* Combined ACM+ECM (EP2 = ECM notify) or mode 9 (EP2 = NCM notify):
+         * the poll re-arms the pending notification by itself. */
+        USBD_Endp2_Busy = 0;
+        SetEPTxStatus(ENDP2, EP_TX_NAK);
+        break;
+
+    case ENDP3:
+        /* ACM / CH9329 response path (and pure ECM bulk IN in ECM modes).
+         * Keep the data toggle: the host never took the aborted packet. */
+        USBD_Endp3_Busy = 0;
+        Uart.USB_Up_IngFlag = 0x00;
+        SetEPTxStatus(ENDP3, EP_TX_NAK);
+        USB_RespTxAbort();
+#if USB_WORK_MODE_COMPILES_BRIDGE_ECM
+        if (USB_ModeConfig_ActiveModeBridgeEcm() &&
+            !USB_ModeConfig_ActiveModeHasHostCdcAcm())
+        {
+            ECM_Bridge_HostLinkReset();
+        }
+#endif
+        break;
+
+    case ENDP6:
+        USBD_Endp6_Busy = 0;
+        SetEPTxStatus(ENDP6, EP_TX_NAK);
+#if USB_WORK_MODE_COMPILES_HOST_ACM_AND_ECM
+        if (USB_ModeConfig_ActiveModeHasHostCdcAcm() &&
+            USB_ModeConfig_ActiveModeHasHostCdcEcm())
+        {
+            ECM_Bridge_HostLinkReset();
+            break;
+        }
+#endif
+#if USB_WORK_MODE_HAS_HOST_ACM_AND_NCM
+        if (USB_ModeConfig_ActiveModeHasHostCdcAcm() &&
+            USB_ModeConfig_ActiveModeHasHostCdcNcm())
+        {
+            /* Drop the half-streamed NTB, abort the matching notification and
+             * replay DOWN/UP/SPEED/BEACON so the host re-opens the pipes. */
+            USBD_Endp2_Busy = 0;
+            SetEPTxStatus(ENDP2, EP_TX_NAK);
+            NCM_Bridge_HostLinkReset();
+        }
+#endif
+        break;
+
+#if USB_WORK_MODE_COMPILES_BRIDGE_NCM
+    case ENDP4:
+        /* Mode 8 NCM bulk IN; the notification shares the resync. */
+        USBD_Endp4_Busy = 0;
+        USBD_Endp5_Busy = 0;
+        SetEPTxStatus(ENDP4, EP_TX_NAK);
+        SetEPTxStatus(ENDP5, EP_TX_NAK);
+        NCM_Bridge_HostLinkReset();
+        break;
+
+    case ENDP5:
+        /* Mode 8 NCM notification: next poll resends it. */
+        USBD_Endp5_Busy = 0;
+        SetEPTxStatus(ENDP5, EP_TX_NAK);
+        break;
+#endif
+
+    default:
+        break;
+    }
+}
+
+/*********************************************************************
+ * @fn      USBD_CheckEndpointBusyTimeout
+ *
+ * @brief   Recover host-facing endpoints whose busy flag is stuck.
+ *          Call from the main loop every iteration.
+ *
+ * @return  number of endpoints recovered this call (0 = none stuck)
+ */
+uint32_t USBD_CheckEndpointBusyTimeout(void)
+{
+    uint32_t now = systick_ms;
+    uint32_t recovered = 0;
+    uint8_t ep;
+
+    for (ep = ENDP1; ep <= ENDP6; ep++)
+    {
+        if (!usbd_ep_busy_get(ep))
+        {
+            s_usbd_busy_since[ep] = 0;
+            continue;
+        }
+        if (s_usbd_busy_since[ep] == 0)
+        {
+            s_usbd_busy_since[ep] = (now != 0) ? now : 1u;
+            continue;
+        }
+        if ((uint32_t)(now - s_usbd_busy_since[ep]) < USBLIB_ENDPOINT_BUSY_TIMEOUT_MS)
+        {
+            continue;
+        }
+
+        /* Serialise against the USBLIB completion ISR: it may have completed
+         * the transfer between the check above and the abort. */
+        NVIC_DisableIRQ(USB_LP_CAN1_RX0_IRQn);
+        __asm volatile("" ::: "memory");
+        if (usbd_ep_busy_get(ep))
+        {
+            usbd_ep_recover_tx(ep);
+            g_usbd_busy_timeout_count[ep]++;
+            recovered++;
+        }
+        NVIC_EnableIRQ(USB_LP_CAN1_RX0_IRQn);
+        s_usbd_busy_since[ep] = 0;
+    }
+
+    return recovered;
 }
