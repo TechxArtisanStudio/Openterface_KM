@@ -26,7 +26,9 @@ MEMORY
    FLASH-144K + RAM-48K
    FLASH-160K + RAM-32K
 */
-	FLASH (rx) : ORIGIN = 0x00000000, LENGTH = 440K
+	/* Route I partition map (see APP/include/ota.h): the application is linked
+	   at OTA_APP_BASE = 0x7000.  BOOT (24K) and META (4K) sit below it. */
+	FLASH (rx) : ORIGIN = 0x00007000, LENGTH = 240K
 	BLENAMECFG (rx) : ORIGIN = 0x0006D000, LENGTH = 4K
 	DEFTCFG (rx) : ORIGIN = 0x0006E000, LENGTH = 4K
 	USBMODECFG (rx) : ORIGIN = 0x0006F000, LENGTH = 4K

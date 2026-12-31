@@ -23,6 +23,9 @@ OUTPUT_DIR="${SCRIPT_DIR}/output"
 # overrides that table.
 EXTRA_MAKE_ARGS=""
 TARGET_NAME=""
+# Optional signed OTA package: empty OTA_VERSION = only build the full image.
+OTA_VERSION=""
+OTA_SEED="${SCRIPT_DIR}/tools/ota_devkey.seed"
 
 # macOS ships no nproc, and an empty substitution turned this into a bare -j
 # (unbounded parallel jobs), which stalls the machine on a full LTO build.
@@ -64,6 +67,10 @@ show_help() {
     echo "                      modes 1..8 into one image switchable at runtime (RAM"
     echo "                      overlay HAL/Link_overlay.ld); mode 9 stays static-only)"
     echo "  --compiler PATH    Specify RISC-V compiler path"
+    echo "  --ota-version N    Also pack a signed OTA package (.ota) with monotonic"
+    echo "                     fw_version N for this product's bootloader image"
+    echo "  --ota-seed FILE    32-byte hex Ed25519 seed file for --ota-version"
+    echo "                     (default: tools/ota_devkey.seed, a DEVELOPMENT key)"
     echo "  --help, -h         Show this help message"
     echo ""
     echo "Examples:"
@@ -75,10 +82,13 @@ show_help() {
     echo "  ./build.sh all                      # Build all versions"
     echo "  ./build.sh --compiler /opt/risc-none-embed-gcc-8.2.0-3.1.1/bin kvmgo"
     echo ""
-    echo "Output files: <product> keeps the bare name (the product's default"
-    echo "transport: mode 9 for keymod-plus/-beta, mode 8 for keymod-mini); a"
-    echo "non-default transport is written as <product>-ncm, <product>-ecm or"
-    echo "<product>-acm-ncm so all of them can coexist."
+    echo "Output files: <product>.bin is the app only (linked at 0x7000, input to"
+    echo "tools/ota_pack.py pack); <product>-full.bin is the image to write from"
+    echo "address 0 via ROM ISP/wchisp: [IAP bootloader 24K][erased META 4K][app]."
+    echo "<product> keeps the bare name (the product's default transport: mode 9"
+    echo "for keymod-plus/-beta, mode 8 for keymod-mini); a non-default transport"
+    echo "is written as <product>-ncm, <product>-ecm or <product>-acm-ncm so all"
+    echo "of them can coexist."
     echo ""
     echo "Output directory: ${OUTPUT_DIR}/"
 }
@@ -242,8 +252,53 @@ build_firmware() {
     cp "openterface-km-firmware.elf" "${OUTPUT_DIR}/${output_name}.elf"
     cp "openterface-km-firmware.map" "${OUTPUT_DIR}/${output_name}.map"
 
+    # --- Route I IAP: bootloader + full reprogramming image ----------------
+    # The image written from address 0 (ROM ISP / wchisp) is
+    # [boot 24K][META erased 4K][app @ 0x7000].  BOOT is product-specific
+    # (BOOT_HW_ID = BOARD_VERSION is compiled in), so rebuild it per product.
+    local hw_id full_bin
+    hw_id=$(printf '%s\n' "${config}" | sed -n 's/.*BOARD_VERSION=\([0-9][0-9]*\).*/\1/p')
+    if [[ -z "${hw_id}" ]]; then
+        echo -e "${RED}✗ Could not resolve BOARD_VERSION from show-config${NC}"
+        return 1
+    fi
+    echo -e "${YELLOW}Building IAP bootloader (HW_ID=${hw_id}) + full image...${NC}"
+    if ! make -C "${SCRIPT_DIR}/boot" HW_ID="${hw_id}" clean all; then
+        echo -e "${RED}✗ Bootloader build failed: ${target}${NC}"
+        return 1
+    fi
+    full_bin="${BUILD_DIR}/openterface-km-firmware-full.bin"
+    if ! python3 "${SCRIPT_DIR}/tools/ota_pack.py" combine \
+            --boot "${SCRIPT_DIR}/boot/boot.bin" \
+            --app "${BUILD_DIR}/openterface-km-firmware.bin" \
+            -o "${full_bin}"; then
+        echo -e "${RED}✗ Full image combine failed: ${target}${NC}"
+        return 1
+    fi
+    cp "${full_bin}" "${OUTPUT_DIR}/${output_name}-full.bin"
+
+    # Optional signed OTA package (tools/ota_pack.py pack).  The version is the
+    # monotonic fw_version the bootloader checks against the rollback floor, so
+    # the release caller has to supply it, and so does the signing seed unless
+    # the dev key is acceptable.
+    if [[ -n "${OTA_VERSION}" ]]; then
+        local ota_file="${OUTPUT_DIR}/${output_name}-v${OTA_VERSION}.ota"
+        if ! python3 "${SCRIPT_DIR}/tools/ota_pack.py" pack \
+                --app "${BUILD_DIR}/openterface-km-firmware.bin" \
+                --hw-id "${hw_id}" --version "${OTA_VERSION}" \
+                --seed "${OTA_SEED}" -o "${ota_file}"; then
+            echo -e "${RED}✗ OTA package failed: ${target}${NC}"
+            return 1
+        fi
+        echo -e "${GREEN}  OTA package: ${ota_file}${NC}"
+        if [[ "${OTA_SEED}" == "${SCRIPT_DIR}/tools/ota_devkey.seed" ]]; then
+            echo -e "${YELLOW}  ⚠ signed with the repository DEVELOPMENT key (tools/ota_devkey.seed)${NC}"
+        fi
+    fi
+
     echo -e "${GREEN}✓ Build succeeded: ${target}${NC}"
-    echo -e "${GREEN}  Output file: ${OUTPUT_DIR}/${output_name}.bin${NC}"
+    echo -e "${GREEN}  Flash image (0x0): ${OUTPUT_DIR}/${output_name}-full.bin${NC}"
+    echo -e "${GREEN}  App-only image   : ${OUTPUT_DIR}/${output_name}.bin${NC}"
     echo ""
     echo "Firmware size:"
     echo "${size_info}"
@@ -277,6 +332,14 @@ while [[ $# -gt 0 ]]; do
             ;;
         --compiler)
             RISC_COMPILER_PATH="$2"
+            shift 2
+            ;;
+        --ota-version)
+            OTA_VERSION="$2"
+            shift 2
+            ;;
+        --ota-seed)
+            OTA_SEED="$2"
             shift 2
             ;;
         kvmgo|minikvm|keymod-plus|keymod-plus-beta|keymod-mini|all)

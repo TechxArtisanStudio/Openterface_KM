@@ -19,6 +19,7 @@
 #include "include/acm_bridge.h"
 #include "include/flash_isp_debug.h"
 #include "include/ncm_bridge.h"
+#include "ota.h"
 /* 0x33/0x11, 0x33/0x12, 0x33/0x16 and 0x33/0x17 diagnostics call
  * BLE_Eth_GetDebugStats / BLE_Eth_GetConnSnapshot / BLE_Eth_GetTxTimingStats /
  * BLE_Eth_GetTxTimingHist. Without this include those were implicit
@@ -970,6 +971,25 @@ void CH9329_DispatchCommand(uint8_t addr, uint8_t cmd_code, uint8_t* pdata, uint
             uint8_t st = STATUS_ERR_CMD;
             CH9329_SendResponse(addr, cmd_code, &st, 1, 0);
 #endif
+        }
+        break;
+
+        /* Route I firmware update (app-side DFU into the STAGING partition).
+         * Host USB (ACM) only, with the same authority gate as the other
+         * privileged commands; OTA_SourceAllowed() also rejects BLE and the
+         * network-bridge tunnel. */
+        case CMD_OTA_INFO:
+        case CMD_OTA_START:
+        case CMD_OTA_DATA:
+        case CMD_OTA_APPLY:
+        case CMD_OTA_ABORT:
+        {
+            if (!OTA_SourceAllowed()) {
+                uint8_t denied = STATUS_ERR_DENIED;
+                CH9329_SendResponse(addr, cmd_code, &denied, 1, 0);
+                break;
+            }
+            OTA_HandleCommand(addr, cmd_code, pdata, data_len);
         }
         break;
 

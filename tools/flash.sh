@@ -109,27 +109,35 @@ resolve_firmware() {
     fi
 
     local targets=("output" "build")
-    local bin="" hex=""
+    local full="" bin="" hex=""
 
+    # Route I IAP: the image to write from address 0 is the full image
+    # (bootloader + erased META + app at 0x7000).  The bare app-only bin is
+    # linked at 0x7000 and must NOT be flashed at address 0.
     for dir in "${targets[@]}"; do
+        full="$ROOT_DIR/$dir/openterface-km-firmware-${TARGET}-full.bin"
         bin="$ROOT_DIR/$dir/openterface-km-firmware-${TARGET}.bin"
         hex="$ROOT_DIR/$dir/openterface-km-firmware-${TARGET}.hex"
-        [[ -f "$bin" || -f "$hex" ]] && break
+        [[ -f "$full" ]] && break
     done
 
-    if [[ ! -f "$bin" && ! -f "$hex" ]]; then
-        err "Firmware not found for target: $TARGET"
-        err "Build first: ./build.sh $TARGET"
-        err "Searched in: output/ and build/"
+    if [[ -f "$full" ]]; then
+        FIRMWARE_FILE="$full"
+        return
+    fi
+
+    if [[ -f "$bin" || -f "$hex" ]]; then
+        err "Found only the app-only image for ${TARGET}, no ${TARGET}-full.bin."
+        err "The app is linked at 0x7000; flashing it at address 0 would brick the boot:"
+        err "  rebuild with ./build.sh ${TARGET} (also produces -full.bin), or"
+        err "  pass --firmware <openterface-km-firmware-${TARGET}-full.bin>."
         exit 1
     fi
 
-    # Prefer .bin for wchisp, .hex for WCHISPTool_CMD
-    if [[ -f "$bin" ]]; then
-        FIRMWARE_FILE="$bin"
-    else
-        FIRMWARE_FILE="$hex"
-    fi
+    err "Firmware not found for target: $TARGET"
+    err "Build first: ./build.sh $TARGET"
+    err "Searched in: output/ and build/"
+    exit 1
 }
 
 # --- Detect available tool ---

@@ -36,6 +36,8 @@ C_SRCS += \
 ../APP/uac_handler.c \
 ../APP/usb_mode_config.c \
 ../APP/usbd_compostie_km.c \
+../APP/ota.c \
+../APP/ota_shared.c \
 ../APP/usbd_desc.c
 
 C_DEPS += \
@@ -70,6 +72,8 @@ C_DEPS += \
 ./APP/uac_handler.d \
 ./APP/usb_mode_config.d \
 ./APP/usbd_compostie_km.d \
+./APP/ota.d \
+./APP/ota_shared.d \
 ./APP/usbd_desc.d
 
 OBJS += \
@@ -104,6 +108,8 @@ OBJS += \
 ./APP/uac_handler.o \
 ./APP/usb_mode_config.o \
 ./APP/usbd_compostie_km.o \
+./APP/ota.o \
+./APP/ota_shared.o \
 ./APP/usbd_desc.o
 
 # Each subdirectory must supply rules for building sources it contributes
