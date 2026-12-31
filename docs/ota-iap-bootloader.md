@@ -177,6 +177,9 @@ ota_upload.py upload  fw.ota [--chunk 128] [--timeout 3.0] [--reboot-timeout 60]
                       [--pubkey HEX] [--xhci-rebind 0000:00:15.0]
 ```
 
+`tools/ota_update.sh` wraps build + `ota_upload.py upload` + post-reboot verification into one
+command (see "Upgrading a running device to v2" in §8).
+
 Flow: OTA_INFO -> OTA_START -> OTA_DATA* (retries an ambiguous frame at the same offset; accepts
 ERR_OFFSET with `received == offset+n` as already-applied) -> OTA_APPLY (reply loss tolerated) ->
 polls every `/dev/ttyACM*` until `installed_version == fw_version`. `--xhci-rebind` is a bench
@@ -202,6 +205,21 @@ HW_ID mapping: kvmgo 1, minikvm 2, keymod-plus / keymod-plus-beta / keymod-mini 
 
 Requires a device already running the Route I firmware (BOOT + DFU-capable app, e.g. v1).
 Nothing is unplugged, no BOOT button, no wchisp: the device resets itself after APPLY.
+
+**One-shot helper:** `./tools/ota_update.sh` does steps 1-4 below in one go. With no
+arguments it reads the device's `installed_version` / `rollback_floor` and uses the next
+version; `--version 2` pins it, `--no-build` reuses the existing package, `--pkg FILE`
+uploads a package as-is, `--dry-run` only prints the commands. It auto-selects the MRS GCC
+on bbot / `~/tools/wch-wrappers` on the Mac and auto-detects the bench xHCI controller
+(`0000:00:15.0`) for the post-reset rebind. Validated on the bench for v1 -> v2:
+
+```
+cd ~/projects/Openterface/Openterface_KM
+./tools/ota_update.sh
+# installed_version=2 rollback_floor=2 meta=OK seq=4 ok_state=2
+```
+
+Manual steps (what the helper runs):
 
 1. Build the app, bootloader, full image and the signed v2 package on the bench host:
 
