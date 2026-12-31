@@ -261,7 +261,7 @@ all:
 # Print the flags a product resolves to. Entry points echo this instead of
 # restating the table, which is how build.sh and CI drifted from each other.
 show-config:
-	@echo "PRODUCT=$(PRODUCT) BOARD_VERSION=$(BOARD_VERSION) USB_WORK_MODE=$(USB_WORK_MODE) (mode $(USB_WORK_MODE_ID)) USB_TRANSPORT=$(USB_TRANSPORT) ENABLE_BLE=$(ENABLE_BLE) ENABLE_OSCILLATOR=$(ENABLE_OSCILLATOR) USE_LTO=$(USE_LTO) BLE_NAME=$(BLE_NAME) ENABLE_STYLUS=$(ENABLE_STYLUS)"
+	@echo "PRODUCT=$(PRODUCT) BOARD_VERSION=$(BOARD_VERSION) USB_WORK_MODE=$(USB_WORK_MODE) (mode $(USB_WORK_MODE_ID)) USB_TRANSPORT=$(USB_TRANSPORT) ENABLE_BLE=$(ENABLE_BLE) ENABLE_OSCILLATOR=$(ENABLE_OSCILLATOR) USE_LTO=$(USE_LTO) BLE_NAME=$(BLE_NAME) ENABLE_STYLUS=$(ENABLE_STYLUS) BLE_SLIM=$(BLE_SLIM)"
 
 # Board targets: convenience wrappers over the product table above, for the
 # MounRiver IDE and manual builds. They run cp/objcopy locally, so the CI
@@ -338,6 +338,44 @@ endif
 CFLAGS += -include stdint.h -include stddef.h
 CFLAGS += -Dversion=$(BOARD_VERSION)
 CFLAGS += -DUSB_WORK_MODE=$(USB_WORK_MODE_ID)
+
+# libwchble.a is a single all-role archive (peripheral + central + observer,
+# periodic advertising, PAwR, initiator SMP, HCI test modes, CTE, resolving
+# list). The firmware only ever runs as a bonded GATT-server peripheral, yet
+# the library's internal cross-member references keep that dead code alive
+# past --gc-sections. BLE_SLIM=1 links APP/bleslim_stubs.c through
+# -Wl,--wrap=<entry> for the 25 peripheral-unused entry points, so
+# --gc-sections can drop those archive members whole (gap_central, ll_master,
+# ll_periodic, ll_scan, ll_sync, sm_initiator) and the image shrinks by ~19 KB.
+# Default 0 (stock library). Re-run the BLE regression after bumping
+# libwchble.a or adding GAPRole calls:
+#   make PRODUCT=keymod-plus BLE_SLIM=1
+#   ./build.sh --make-arg BLE_SLIM=1 keymod-plus
+BLE_SLIM ?= 0
+ifeq ($(BLE_SLIM),1)
+ifeq ($(ENABLE_BLE),0)
+$(error BLE_SLIM=1 requires ENABLE_BLE=1)
+endif
+CFLAGS += -DBLE_SLIM=1
+BLE_SLIM_WRAPPED := \
+	GAP_CentConnRegister GAP_CentDevMgrInit GAP_CentralParamInit \
+	gapProcessPeriodicAdvertisingSyncEstablishedEvt \
+	gapProcessPeriodicAdvertisingSyncLostEvt gapSendDevDiscEvent \
+	smpInitiatorProcessIncoming smInitiatorSendNextKeyInfo \
+	LL_ScanSetRF LL_ScanToStandby ll_scan_start_periodic_advertising \
+	LL_SetPeriodicAdvertisingEnable LL_SetPeriodicAdvertisingData \
+	LL_SetPeriodicAdvertisingParameters \
+	LL_TransmitterTest LL_TransmitterTestV3 LL_TestEnd CreatePRBS9 CreatePRBS15 \
+	LL_SetConnectionlessCTETransmitParameters \
+	LL_SetConnectionlessCTETransmitEnable \
+	LL_AddDeviceToResolvingList LL_SetAddressResolvableEnable \
+	LL_ClearResolvingList LL_SetResolvableAddressTimeout
+LDFLAGS += $(foreach s,$(BLE_SLIM_WRAPPED),-Wl,--wrap=$(s))
+USER_OBJS += ./APP/bleslim_stubs.o
+./APP/bleslim_stubs.o: ../APP/bleslim_stubs.c
+	@echo 'Building file: $<'
+	riscv-none-embed-gcc -march=rv32imac -mabi=ilp32 -mcmodel=medany -msmall-data-limit=8 -mno-save-restore -Os -fmessage-length=0 -fsigned-char -ffunction-sections -fdata-sections -fno-common -c -o "$@" "$<"
+endif
 
 # All firmware versions: disable runtime profile switching to prevent
 # accidental mode changes. Each board uses its compiled work mode.
@@ -427,6 +465,7 @@ $(BUILD_CONFIG_STAMP): FORCE
 		printf 'BOARD_VERSION=%s\n' "$(BOARD_VERSION)"; \
 		printf 'USB_WORK_MODE=%s\n' "$(USB_WORK_MODE)"; \
 		printf 'USB_WORK_MODE_RUNTIME_PROFILES=%s\n' "$(USB_WORK_MODE_RUNTIME_PROFILES)"; \
+		printf 'BLE_SLIM=%s\n' "$(BLE_SLIM)"; \
 		printf 'ENABLE_UAC=%s\n' "$(ENABLE_UAC)"; \
 		printf 'ENABLE_BLE=%s\n' "$(ENABLE_BLE)"; \
 			printf 'ENABLE_STYLUS=%s\n' "$(ENABLE_STYLUS)"; \
@@ -475,7 +514,7 @@ openterface-km-firmware.siz: openterface-km-firmware.elf
 
 # Other Targets
 clean:
-	-$(RM) $(OBJS)$(SECONDARY_FLASH)$(SECONDARY_LIST)$(SECONDARY_SIZE)$(S_DEPS)$(S_UPPER_DEPS)$(ASM_DEPS)$(ASM_UPPER_DEPS)$(C_DEPS) openterface-km-firmware.elf openterface-km-firmware.hex openterface-km-firmware.bin openterface-km-firmware-plus.elf openterface-km-firmware-plus.hex openterface-km-firmware-plus.bin openterface-km-firmware-mini.elf openterface-km-firmware-mini.hex openterface-km-firmware-mini.bin $(BUILD_CONFIG_STAMP)
+	-$(RM) $(OBJS) $(USER_OBJS) $(SECONDARY_FLASH)$(SECONDARY_LIST)$(SECONDARY_SIZE)$(S_DEPS)$(S_UPPER_DEPS)$(ASM_DEPS)$(ASM_UPPER_DEPS)$(C_DEPS) openterface-km-firmware.elf openterface-km-firmware.hex openterface-km-firmware.bin openterface-km-firmware-plus.elf openterface-km-firmware-plus.hex openterface-km-firmware-plus.bin openterface-km-firmware-mini.elf openterface-km-firmware-mini.hex openterface-km-firmware-mini.bin $(BUILD_CONFIG_STAMP)
 
 secondary-outputs: $(SECONDARY_FLASH) $(SECONDARY_LIST) $(SECONDARY_SIZE)
 
