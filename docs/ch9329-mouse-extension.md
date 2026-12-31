@@ -9,9 +9,8 @@ This document is the reference for the mouse extension carried inside the
 standard CH9329 `0x04` (absolute) and `0x05` (relative) frames: **Button 4
 (Back)**, **Button 5 (Forward)** and **horizontal scrolling (AC Pan)**.
 
-The extension deliberately adds no bytes to the frames. It reuses two fields
-that the legacy protocol kept fixed at zero, so frame length, checksum, ACK
-payload and parser behaviour are unchanged.
+The extension reuses existing payload fields. Frame length, checksum
+calculation, ACK payload and parser behaviour are unchanged.
 
 ## 1. Wire format
 
@@ -110,16 +109,25 @@ descriptor and its length macro drift apart.
 | New app (sends bits 3/4, `data[0]` hpan) | Full Button 4/5 + AC Pan | Frame accepted with ACK; extra bits ignored (relative descriptor has no Button 4/5; old absolute path masks buttons with `& 0x07`; `data[0]` was unused) | Frame accepted with ACK; extension bits are not exposed as Button 4/5 or AC Pan |
 | Legacy app (`data[0] = 0`, bits 3/4 clear) | Identical to legacy firmware | Identical to legacy firmware | Normal behaviour |
 
-The host chooses the safe path by reading the capability bit; the firmware
-keeps legacy behaviour for legacy frames.
+Some older builders put a mode byte in `data[0]`. With bit 0 set, the mouse
+handlers interpret `0x02` (absolute) and `0x01` (relative) as pan +2 and +1.
+Use the extended builder for every report, including moves, clicks, drags,
+vertical wheel events and releases. Set pan to zero unless horizontal
+movement is intended.
+
+The following payloads release all buttons on the selected interface without scrolling.
+
+| Command | Payload (hex) | Pointer effect |
+| --- | --- | --- |
+| `0x04` absolute mouse | `00 00 23 01 56 04 00` | Sets X to `0x123` and Y to `0x456`. Reuse your last position to avoid a jump to the origin. |
+| `0x05` relative mouse | `00 00 00 00 00` | Zero X and Y movement. |
 
 ## 5. Host app checklist
 
 * Keep `0x05` payloads at 5 bytes and `0x04` payloads at 7 bytes; do not use
   longer payloads to carry the extension.
-* `buttons` is a full state bitmap, not an edge: send a following mouse frame
-  (usually all-zero) to release a pressed Button 4/5, the same way Left/Right
-  are released.
+* `buttons` is a full state bitmap. Clear the released button's bit in the
+  next report on the same interface. Keep any other held buttons set.
 * `hpan` is a per-report signed delta: send `0x00` when there is no horizontal
   movement; do not leave a stale non-zero value in `data[0]`.
 * Send `dx`/position fields exactly as before. The extension does not change
