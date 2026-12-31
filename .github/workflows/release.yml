@@ -36,6 +36,7 @@ jobs:
     outputs:
       tag: ${{ steps.bump.outputs.tag }}
       prev: ${{ steps.bump.outputs.prev }}
+      ota_version: ${{ steps.bump.outputs.ota_version }}
     steps:
       - name: Checkout (full history for tags)
         uses: actions/checkout@v5
@@ -72,9 +73,20 @@ jobs:
           esac
 
           new="v${M}.${m}.${p}"
-          echo "Bump: $bump -> $prev  ->  $new"
+          # Route I OTA packages carry a monotonic numeric fw_version that the
+          # bootloader checks against its rollback floor (an installed build
+          # refuses anything <= the highest version it has already run).
+          # Map X.Y.Z -> X*10000 + Y*100 + Z (v1.2.3 = 10203), which keeps
+          # tag order and fails loudly if minor/patch ever reach 100.
+          if (( 10#$m >= 100 || 10#$p >= 100 )); then
+            echo "::error::Cannot map tag $new to a monotonic OTA fw_version: minor and patch must stay below 100"
+            exit 1
+          fi
+          ota=$(( 10#$M * 10000 + 10#$m * 100 + 10#$p ))
+          echo "Bump: $bump -> $prev  ->  $new  (OTA fw_version $ota)"
           echo "tag=$new" >> "$GITHUB_OUTPUT"
           echo "prev=$prev" >> "$GITHUB_OUTPUT"
+          echo "ota_version=$ota" >> "$GITHUB_OUTPUT"
 
   build:
     name: Build firmware
@@ -82,6 +94,10 @@ jobs:
     uses: ./.github/workflows/build.yml
     with:
       enable_ble: ${{ inputs.enable_ble }}
+      ota_version: ${{ needs.version.outputs.ota_version }}
+    # Forward OTA_SIGNING_SEED (when configured) to the build workflow so the
+    # release .ota packages are signed with the production key, not the dev one.
+    secrets: inherit
 
   release:
     name: Create GitHub Release
@@ -125,9 +141,13 @@ jobs:
           files: |
             artifacts/kvmgo/*.hex
             artifacts/kvmgo/*.bin
+            artifacts/kvmgo/*.ota
             artifacts/mini-kvm/*.hex
             artifacts/mini-kvm/*.bin
+            artifacts/mini-kvm/*.ota
             artifacts/keymod-plus/*.hex
             artifacts/keymod-plus/*.bin
+            artifacts/keymod-plus/*.ota
             artifacts/keymod-mini/*.hex
             artifacts/keymod-mini/*.bin
+            artifacts/keymod-mini/*.ota

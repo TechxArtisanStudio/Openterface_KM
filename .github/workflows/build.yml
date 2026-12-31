@@ -16,6 +16,11 @@ on:
         required: false
         default: '1'
         type: string
+      ota_version:
+        description: Monotonic numeric fw_version for Route I OTA packages (release tag vX.Y.Z -> X*10000+Y*100+Z); empty = no .ota
+        required: false
+        default: ''
+        type: string
   workflow_dispatch:
     inputs:
       enable_ble:
@@ -26,6 +31,11 @@ on:
         options:
           - '1'
           - '0'
+      ota_version:
+        description: 'Optional numeric fw_version (release v1.2.3 = 10203). When set, also pack a signed .ota per product. Leave empty for no .ota.'
+        required: false
+        default: ''
+        type: string
 
 env:
   SOURCE_DIR: ${{ github.workspace }}
@@ -298,6 +308,58 @@ jobs:
         Copy-Item "${{ env.BUILD_DIR }}\openterface-km-firmware.map" "${{ env.OUTPUT_DIR }}\openterface-km-firmware-keymod-mini.map"
         Copy-Item "${{ env.BUILD_DIR }}\openterface-km-firmware.siz" "${{ env.OUTPUT_DIR }}\openterface-km-firmware-keymod-mini.siz"
 
+    # Route I (IAP bootloader) images.  The app .bin produced by the steps above
+    # is linked at 0x7000 and is NOT bootable on its own: flashing it at 0x0
+    # leaves the device dead.  Assemble the real ROM-ISP image
+    # [boot][erased META][app] (-full.bin, write at 0x0) for every product, and
+    # when an OTA version was supplied also pack the signed .ota package the
+    # bootloader accepts over the air.  Product -> hardware id:
+    # kvmgo 1, minikvm 2, keymod-plus / keymod-mini 3 (BOARD_VERSION).
+    - name: Build bootloaders, assemble full images and OTA packages
+      shell: bash
+      env:
+        OTA_VERSION: ${{ inputs.ota_version }}
+        OTA_SIGNING_SEED: ${{ secrets.OTA_SIGNING_SEED }}
+      run: |
+        set -euo pipefail
+        # The choco `make` is native Windows GNU make and would otherwise use
+        # cmd.exe for the POSIX recipes in boot/Makefile.  Hand it the sh that
+        # Git Bash ships (Windows path, so make can CreateProcess it).
+        export SHELL="$(cygpath -w "$(command -v sh)")"
+        export PATH="/c/tools/risc-none-embed-gcc/bin:$PATH"
+
+        seed_args=()
+        seed_file=""
+        if [[ -n "${OTA_SIGNING_SEED:-}" ]]; then
+          # Production signing key: 32-byte hex seed stored as the repository
+          # secret OTA_SIGNING_SEED (one line, no comments).  Never echo it.
+          seed_file="ota_signing.seed"
+          printf '%s\n' "${OTA_SIGNING_SEED}" | tr -d '\r' > "${seed_file}"
+          echo "Signing OTA packages with the OTA_SIGNING_SEED repository secret"
+        else
+          echo "::warning::OTA_SIGNING_SEED secret is not set; OTA packages will be signed with the DEVELOPMENT key (tools/ota_devkey.seed)"
+        fi
+
+        for spec in kvmgo:1 mini-kvm:2 keymod-plus:3 keymod-mini:3; do
+          product="${spec%%:*}"
+          hw_id="${spec##*:}"
+          app="output/openterface-km-firmware-${product}.bin"
+          full="output/openterface-km-firmware-${product}-full.bin"
+
+          echo "== ${product} (hw_id ${hw_id}) =="
+          make -C boot HW_ID="${hw_id}" clean all
+          python tools/ota_pack.py combine --boot boot/boot.bin --app "${app}" -o "${full}"
+
+          if [[ -n "${OTA_VERSION:-}" ]]; then
+            ota="output/openterface-km-firmware-${product}-v${OTA_VERSION}.ota"
+            if [[ -n "${seed_file}" ]]; then seed_args=(--seed "${seed_file}"); fi
+            python tools/ota_pack.py pack --app "${app}" --hw-id "${hw_id}" \
+              --version "${OTA_VERSION}" "${seed_args[@]}" -o "${ota}"
+            python tools/ota_pack.py info "${ota}"
+          fi
+        done
+        if [[ -n "${seed_file}" ]]; then rm -f "${seed_file}"; fi
+
     - name: Upload KVMGo firmware
       uses: actions/upload-artifact@v6
       with:
@@ -311,6 +373,8 @@ jobs:
         path: |
           ${{ env.OUTPUT_DIR }}\openterface-km-firmware-kvmgo.hex
           ${{ env.OUTPUT_DIR }}\openterface-km-firmware-kvmgo.bin
+          ${{ env.OUTPUT_DIR }}\openterface-km-firmware-kvmgo-full.bin
+          ${{ env.OUTPUT_DIR }}\openterface-km-firmware-kvmgo-v*.ota
           ${{ env.OUTPUT_DIR }}\openterface-km-firmware-kvmgo.elf
           ${{ env.OUTPUT_DIR }}\openterface-km-firmware-kvmgo.map
 
@@ -323,6 +387,8 @@ jobs:
         path: |
           ${{ env.OUTPUT_DIR }}\openterface-km-firmware-mini-kvm.hex
           ${{ env.OUTPUT_DIR }}\openterface-km-firmware-mini-kvm.bin
+          ${{ env.OUTPUT_DIR }}\openterface-km-firmware-mini-kvm-full.bin
+          ${{ env.OUTPUT_DIR }}\openterface-km-firmware-mini-kvm-v*.ota
           ${{ env.OUTPUT_DIR }}\openterface-km-firmware-mini-kvm.elf
           ${{ env.OUTPUT_DIR }}\openterface-km-firmware-mini-kvm.map
 
@@ -335,6 +401,8 @@ jobs:
         path: |
           ${{ env.OUTPUT_DIR }}\openterface-km-firmware-keymod-plus.hex
           ${{ env.OUTPUT_DIR }}\openterface-km-firmware-keymod-plus.bin
+          ${{ env.OUTPUT_DIR }}\openterface-km-firmware-keymod-plus-full.bin
+          ${{ env.OUTPUT_DIR }}\openterface-km-firmware-keymod-plus-v*.ota
           ${{ env.OUTPUT_DIR }}\openterface-km-firmware-keymod-plus.elf
           ${{ env.OUTPUT_DIR }}\openterface-km-firmware-keymod-plus.map
 
@@ -347,6 +415,8 @@ jobs:
         path: |
           ${{ env.OUTPUT_DIR }}\openterface-km-firmware-keymod-mini.hex
           ${{ env.OUTPUT_DIR }}\openterface-km-firmware-keymod-mini.bin
+          ${{ env.OUTPUT_DIR }}\openterface-km-firmware-keymod-mini-full.bin
+          ${{ env.OUTPUT_DIR }}\openterface-km-firmware-keymod-mini-v*.ota
           ${{ env.OUTPUT_DIR }}\openterface-km-firmware-keymod-mini.elf
           ${{ env.OUTPUT_DIR }}\openterface-km-firmware-keymod-mini.map
 
