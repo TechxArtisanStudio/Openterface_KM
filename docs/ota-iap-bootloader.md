@@ -198,6 +198,66 @@ Optional OTA package: `./build.sh --ota-version N [--ota-seed FILE] <product>` a
 
 HW_ID mapping: kvmgo 1, minikvm 2, keymod-plus / keymod-plus-beta / keymod-mini 3.
 
+### Upgrading a running device to v2 (no power cycle)
+
+Requires a device already running the Route I firmware (BOOT + DFU-capable app, e.g. v1).
+Nothing is unplugged, no BOOT button, no wchisp: the device resets itself after APPLY.
+
+1. Build the app, bootloader, full image and the signed v2 package on the bench host:
+
+   ```
+   cd ~/projects/Openterface/Openterface_KM
+   export MRS=$HOME/tools/MRS-linux-x64/resources/app/resources/linux/components/WCH/Toolchain/RISC-V\ Embedded\ GCC/bin
+   ./build.sh --compiler "$MRS" --ota-version 2 keymod-plus
+   ```
+
+   On the Mac: `./build.sh --compiler ~/tools/wch-wrappers --ota-version 2 keymod-plus`.
+   Outputs: `output/openterface-km-firmware-keymod-plus-v2.ota` (signed, ~150 KB) and
+   `output/openterface-km-firmware-keymod-plus-full.bin` (factory/ROM-ISP image, 274,432 B).
+   `make -C boot` must see the MRS compiler in `PATH`; `build.sh` exports it from `--compiler`.
+
+2. Sanity-check the package and the device state:
+
+   ```
+   python3 tools/ota_pack.py info output/openterface-km-firmware-keymod-plus-v2.ota
+   python3 tools/ota_upload.py info      # expect installed_version=1 rollback_floor=1
+   ```
+
+   `info` scans `/dev/ttyACM*` and picks the port that answers `OTA_INFO`, so no `--port` is
+   required; `--port` is only tried first, the scan still covers the other ACM nodes.
+
+3. Upload over the host ACM port:
+
+   ```
+   python3 tools/ota_upload.py upload output/openterface-km-firmware-keymod-plus-v2.ota \
+       --xhci-rebind 0000:00:15.0
+   ```
+
+   `--xhci-rebind` is only for the bbot bench (its xHCI controller wedges when the device reset
+   re-enumerates); drop it on a normal host. Expected sequence: START -> DATA x ~1176 ->
+   APPLY (~36 s upload at 4.16 KB/s) -> app appends PENDING and resets -> BOOT verifies, inflates
+   into APP (~21 s on the bench incl. rebind) -> app re-enumerates -> tool reports
+   `installed_version=2`.
+
+4. Verify after the reboot:
+
+   ```
+   python3 tools/ota_upload.py info
+   # installed_version=2 rollback_floor=2, meta state=OK
+   ```
+
+   Optional: full regression on the new build (`tests/run_regression.py --layer all ...`).
+
+Notes:
+- `fw_version` must be strictly above the current rollback floor; a package with `<= floor`
+  is rejected at START with `ERR_ROLLBACK` and the device keeps running v1.
+- The dev key in `tools/ota_devkey.seed` signs these test packages. A package signed with a
+  different key passes upload (the app cannot verify Ed25519) and is rejected by BOOT, which
+  appends FAIL and boots the old v1 app.
+- If the upload is interrupted, re-run step 3 (the staged copy is ignored until APPLY, and a
+  partial one is overwritten by the next START). Recovery when in doubt: ROM ISP reflash of
+  the `-full.bin` via `tools/flash.sh`.
+
 ## 9. Security properties and open items
 
 - Signature is **mandatory and checked in BOOT before any APP erase** (a tampered package can
