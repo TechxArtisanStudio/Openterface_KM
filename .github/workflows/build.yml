@@ -54,6 +54,11 @@ env:
   # (ENDP3_NCM_RXADDR is guarded by USB_WORK_MODE_BRIDGE_NCM) and overflows the
   # 64 KB RAM at link time. Runtime USB switching is validated on hardware.
   PROFILES_OVERRIDE: ' USB_WORK_MODE_RUNTIME_PROFILES=0'
+  # Route I gives the app a 240K partition and the KVMGo image (BLE, mode 9)
+  # is ~247K without the cut-outs, so the BLE-capable products are built with
+  # BLE_SLIM=1 (drops ~19 KB of peripheral-unused libwchble.a code).  Not for
+  # mini-kvm (no BLE) and not when enable_ble was forced to '0'.
+  SLIM_OVERRIDE: ${{ (github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call') && inputs.enable_ble == '0' && '' || ' BLE_SLIM=1' }}
   # The BLE-Eth tunnel runs over the CDC-NCM bridge, and the keymod-plus step
   # below pins USB_TRANSPORT=acm-ncm (mode 9: NCM bridge beside the ACM port).
   # keymod-mini stays on USB_TRANSPORT=ncm (mode 8, NCM only) from the table.
@@ -146,7 +151,7 @@ jobs:
           Write-Host "✗ KVMGo must resolve to USB_WORK_MODE=hid_acm_ncm_bridge (mode 9, HID + CDC-ACM + CDC-NCM)" -ForegroundColor Red
           exit 1
         }
-        make -j4 PRODUCT=kvmgo${{ env.BLE_OVERRIDE }}${{ env.PROFILES_OVERRIDE }} all
+        make -j4 PRODUCT=kvmgo${{ env.BLE_OVERRIDE }}${{ env.PROFILES_OVERRIDE }}${{ env.SLIM_OVERRIDE }} all
         if ($LASTEXITCODE -ne 0) {
           Write-Host "✗ KVMGo build failed with exit code $LASTEXITCODE" -ForegroundColor Red
           exit 1
@@ -238,7 +243,7 @@ jobs:
         $env:RISC_COMPILER_PATH = "C:\tools\risc-none-embed-gcc"
         make clean
         make --no-print-directory PRODUCT=keymod-plus USB_TRANSPORT=acm-ncm show-config
-        make -j4 PRODUCT=keymod-plus USB_TRANSPORT=acm-ncm${{ env.BLE_OVERRIDE }}${{ env.PROFILES_OVERRIDE }} all
+        make -j4 PRODUCT=keymod-plus USB_TRANSPORT=acm-ncm${{ env.BLE_OVERRIDE }}${{ env.PROFILES_OVERRIDE }}${{ env.SLIM_OVERRIDE }} all
         if ($LASTEXITCODE -ne 0) {
           Write-Host "✗ KeyMod Plus build failed with exit code $LASTEXITCODE" -ForegroundColor Red
           exit 1
@@ -278,7 +283,7 @@ jobs:
         $env:RISC_COMPILER_PATH = "C:\tools\risc-none-embed-gcc"
         make clean
         make --no-print-directory PRODUCT=keymod-mini show-config
-        make -j4 PRODUCT=keymod-mini${{ env.BLE_OVERRIDE }}${{ env.PROFILES_OVERRIDE }} all
+        make -j4 PRODUCT=keymod-mini${{ env.BLE_OVERRIDE }}${{ env.PROFILES_OVERRIDE }}${{ env.SLIM_OVERRIDE }} all
         if ($LASTEXITCODE -ne 0) {
           Write-Host "✗ KeyMod Mini build failed with exit code $LASTEXITCODE" -ForegroundColor Red
           exit 1
