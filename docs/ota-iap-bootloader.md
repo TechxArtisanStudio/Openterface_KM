@@ -4,6 +4,8 @@ Status: implemented and validated on the KeyMod bench (hw_id 3), 2026-12-31 / 20
 Supersedes the fallback plan in `product-isp-entry-design.md` §5; the partition numbers below are
 the ones actually built.
 
+Operator's guide (how to run the update): [`docs/ota-update-guide.md`](ota-update-guide.md).
+
 ## 1. Overview
 
 ```

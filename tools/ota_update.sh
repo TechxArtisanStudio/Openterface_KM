@@ -231,7 +231,9 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
     ok "dry-run complete"
     exit 0
 fi
-"${up_cmd[@]}"
+if ! "${up_cmd[@]}"; then
+    die "upload failed: the device keeps its current firmware. Fix the cause and re-run the same command."
+fi
 
 # --- 5. Verify ----------------------------------------------------------------
 if [[ "$SKIP_VERIFY" -eq 0 ]]; then
@@ -242,7 +244,7 @@ if [[ "$SKIP_VERIFY" -eq 0 ]]; then
     fin_floor="$(printf '%s' "$FINAL" | json_field rollback_floor)"
     fin_meta="$(printf '%s' "$FINAL" | json_field meta_state_name)"
     fin_seq="$(printf '%s' "$FINAL" | json_field meta_seq)"
-    fin_ok="$(printf '%s' "$FINAL" | json_field ok_state)"
+    fin_ok="$(printf '%s' "$FINAL" | json_field ok_state_name)"
     if [[ "$fin_ver" == "$VERSION" ]]; then
         ok "installed_version=${fin_ver} rollback_floor=${fin_floor} meta=${fin_meta} seq=${fin_seq} ok_state=${fin_ok}"
         ok "device is running v${VERSION}"

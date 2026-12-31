@@ -197,7 +197,8 @@ def parse_info(payload):
         "rollback_floor": floor, "max_comp_size": max_comp, "max_raw_size": max_raw,
         "received": received, "meta_state": meta_state, "meta_flags": meta_flags,
         "meta_state_name": META_STATE_NAMES.get(meta_state, str(meta_state)),
-        "ok_state": ok_state, "meta_seq": meta_seq,
+        "ok_state": ok_state, "ok_state_name": META_STATE_NAMES.get(ok_state, str(ok_state)),
+        "meta_seq": meta_seq,
     }
 
 
