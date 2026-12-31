@@ -63,11 +63,16 @@ void USB_RespTxAbort(void) {
 }
 
 //Keyboard message queue
-void Queue_Push_Keyboard(uint8_t *data) {
+bool Queue_Push_Keyboard(uint8_t *data) {
+    static const uint8_t release[8] = {0};
     int next = (kb_queue.tail + 1) % KB_QUEUE_SIZE;
-    if (next == kb_queue.head) kb_queue.head = (kb_queue.head + 1) % KB_QUEUE_SIZE;
+    /* Keep one usable slot for an all-keys-up report; never evict accepted work. */
+    if (next == kb_queue.head ||
+        ((next + 1) % KB_QUEUE_SIZE == kb_queue.head && memcmp(data, release, sizeof(release)) != 0))
+        return false;
     memcpy(kb_queue.buf[kb_queue.tail].data, data, sizeof(kb_queue.buf[kb_queue.tail].data));
     kb_queue.tail = next;
+    return true;
 }
 //MouseRel message queue
 void Queue_Push_MouseRel(uint8_t *data) {

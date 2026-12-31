@@ -288,9 +288,8 @@ void CH9329_DispatchCommand(uint8_t addr, uint8_t cmd_code, uint8_t* pdata, uint
                 st = STATUS_ERR_PARAM;
                 CH9329_SendResponse(addr, cmd_code, &st, 1, 0);
             } else {
-                Keyboard_HandleData(addr, cmd_code, pdata, data_len);
-                st = STATUS_SUCCESS;
-                CH9329_SendResponse(addr, cmd_code, &st, 1, 1);
+                st = Keyboard_HandleData(addr, cmd_code, pdata, data_len) ? STATUS_SUCCESS : STATUS_ERR_FRAME;
+                CH9329_SendResponse(addr, cmd_code, &st, 1, st == STATUS_SUCCESS);
             }
         }
         break;

@@ -62,10 +62,12 @@ void Keyboard_Init(void) {
  *
  * @param   data - 8-byte keyboard HID report
  *
- * @return  none
+ * @return  true if accepted, false if the keyboard queue has no capacity
  */
-void Keyboard_SendDataToUSB(uint8_t* data) {
-    Queue_Push_Keyboard(data);
+bool Keyboard_SendDataToUSB(uint8_t* data) {
+    if (!Queue_Push_Keyboard(data)) return false;
+    memcpy(kb_last_data, data, sizeof(kb_last_data));
+    return true;
 }
 
 /*********************************************************************
@@ -79,9 +81,9 @@ void Keyboard_SendDataToUSB(uint8_t* data) {
  * @param   data     - 8-byte keyboard data
  * @param   data_len - Length of data (should be 8)
  *
- * @return  none
+ * @return  true if accepted, false if the keyboard queue has no capacity
  */
-void Keyboard_HandleData(uint8_t addr, uint8_t cmd_code, uint8_t* data, uint8_t data_len)
+bool Keyboard_HandleData(uint8_t addr, uint8_t cmd_code, uint8_t* data, uint8_t data_len)
 {
 
 
@@ -113,26 +115,12 @@ void Keyboard_HandleData(uint8_t addr, uint8_t cmd_code, uint8_t* data, uint8_t 
     hid_report[1] = 0x00;    // reserved
     memcpy(&hid_report[2], keys, 6);
 
-    bool is_release = true;
-    for (int i = 0; i < 8; ++i) {
-        if (hid_report[i] != 0) {
-            is_release = false;
-            break;
-        }
-    }
-
-    if (memcmp(hid_report, kb_last_data, 8) != 0) {
-        Keyboard_SendDataToUSB(hid_report);
-
-        memcpy(kb_last_data, hid_report, 8);
-    }
-
-    if (is_release) {
-        memset(kb_last_data, 0, sizeof(kb_last_data));
-    }
+    if (memcmp(hid_report, kb_last_data, 8) != 0 &&
+        !Keyboard_SendDataToUSB(hid_report)) return false;
 
     mod_keys = hid_report[0];
     memcpy(normal_keys, &hid_report[2], 6);
+    return true;
 }
 
 

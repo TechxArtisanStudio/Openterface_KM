@@ -99,9 +99,9 @@ void Keyboard_ResetAutoDetection(void);
  * @param   data - Keyboard data (8 bytes)
  * @param   data_len - Length of data
  *
- * @return  none
+ * @return  true if accepted, false if the keyboard queue has no capacity
  */
-void Keyboard_HandleData(uint8_t addr, uint8_t cmd_code, uint8_t* data, uint8_t data_len);
+bool Keyboard_HandleData(uint8_t addr, uint8_t cmd_code, uint8_t* data, uint8_t data_len);
 
 /*********************************************************************
  * @fn      Keyboard_HandleMediaData
@@ -125,9 +125,9 @@ void Keyboard_HandleMediaData(uint8_t addr, uint8_t cmd_code, uint8_t* data, uin
  *
  * @param   data - Keyboard data to send
  *
- * @return  none
+ * @return  true if accepted, false if the keyboard queue has no capacity
  */
-void Keyboard_SendDataToUSB(uint8_t* data);
+bool Keyboard_SendDataToUSB(uint8_t* data);
 
 /*********************************************************************
  * @fn      Keyboard_ProcessAutoRelease

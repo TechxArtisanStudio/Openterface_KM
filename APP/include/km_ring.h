@@ -101,7 +101,8 @@ extern Media_Queue_t media_queue;
 void Queue_Init(void);
 
 /* Push functions */
-void Queue_Push_Keyboard(uint8_t *data);
+/* false means not queued; nonzero reports leave one all-zero release slot. */
+bool Queue_Push_Keyboard(uint8_t *data);
 void Queue_Push_MouseRel(uint8_t *data);
 void Queue_Push_MouseAbs(uint8_t *data);
 void Queue_Push_Response(uint8_t *data, uint8_t len);

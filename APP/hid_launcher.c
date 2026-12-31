@@ -65,10 +65,10 @@ static bool needs_shift(uint8_t ch)
             (ch >= 'A' && ch <= 'Z'));
 }
 
-static void send_report(uint8_t mod, uint8_t key)
+static bool send_report(uint8_t mod, uint8_t key)
 {
     uint8_t rpt[8] = { mod, 0, key, 0, 0, 0, 0, 0 };
-    Keyboard_SendDataToUSB(rpt);
+    return Keyboard_SendDataToUSB(rpt);
 }
 
 static void go(launch_state_t next, uint16_t delay_ms)
@@ -124,19 +124,19 @@ void HIDLauncher_Poll(void)
 
     switch (s_state) {
     case ST_WIN_DOWN:
-        send_report(MOD_LGUI, 0);
+        if (!send_report(MOD_LGUI, 0)) return;
         go(ST_WIN_UP, HID_STEP_MS);
         break;
     case ST_WIN_UP:
-        send_report(0, 0);
+        if (!send_report(0, 0)) return;
         go(ST_R_DOWN, HID_STEP_MS);
         break;
     case ST_R_DOWN:
-        send_report(0, 0x15);  /* R */
+        if (!send_report(0, 0x15)) return;  /* R */
         go(ST_R_UP, HID_STEP_MS);
         break;
     case ST_R_UP:
-        send_report(0, 0);
+        if (!send_report(0, 0)) return;
         go(ST_WAIT_RUN, HID_RUN_DELAY_MS);
         break;
     case ST_WAIT_RUN:
@@ -147,21 +147,21 @@ void HIDLauncher_Poll(void)
         if (s_char_idx >= s_url_len) { go(ST_ENTER_DOWN, HID_STEP_MS); break; }
         uint8_t ch = s_url[s_char_idx];
         uint8_t key = ascii_to_hid(ch);
-        if (key) send_report(needs_shift(ch) ? MOD_LSHIFT : 0, key);
+        if (key && !send_report(needs_shift(ch) ? MOD_LSHIFT : 0, key)) return;
         go(ST_CHAR_UP, HID_STEP_MS);
         break;
     }
     case ST_CHAR_UP:
-        send_report(0, 0);
+        if (!send_report(0, 0)) return;
         s_char_idx++;
         go(ST_CHAR_DOWN, HID_STEP_MS);
         break;
     case ST_ENTER_DOWN:
-        send_report(0, 0x28);  /* Enter */
+        if (!send_report(0, 0x28)) return;  /* Enter */
         go(ST_ENTER_UP, HID_STEP_MS);
         break;
     case ST_ENTER_UP:
-        send_report(0, 0);
+        if (!send_report(0, 0)) return;
         s_triggers++;
         go(ST_DONE, 0);
         break;
