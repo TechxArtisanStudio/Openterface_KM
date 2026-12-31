@@ -2680,14 +2680,15 @@ uint8_t USBSendData(void)
 /*********************************************************************
  * @fn      USBFS_CheckEndpointBusyTimeout
  *
- * @brief   Check all USB endpoints for busy-flag timeout and recover.
+ * @brief   Check USB endpoints for busy-flag timeout and recover.
  *
  *          If a USB transfer completion interrupt is lost (due to EMI,
  *          clock jitter, etc.), the USBFS_Endp_Busy flag can remain set
  *          forever, causing the endpoint to permanently stop sending data.
  *
  *          This function detects endpoints stuck in busy state for longer
- *          than USB_ENDPOINT_BUSY_TIMEOUT_MS and force-clears the busy flag.
+ *          than USB_ENDPOINT_BUSY_TIMEOUT_MS and clears the busy flag.
+ *          EP1 requires NAK evidence that its keyboard buffer is not armed.
  *
  *          Call this from the main loop (Main_Circulation) every iteration.
  *          Zero overhead in normal path: only compares when busy flag is set.
@@ -2705,6 +2706,13 @@ uint32_t USBFS_CheckEndpointBusyTimeout( void )
         {
             if( now - USBFS_Endp_Busy_StartTime[ ep ] > USB_ENDPOINT_BUSY_TIMEOUT_MS )
             {
+                /* A keyboard polling gap is not a lost completion. Only NAK
+                 * proves EP1 is no longer armed; STALL must also stay fenced. */
+                if( ep == DEF_UEP1 &&
+                    ( USBFSD_UEP_TX_CTRL( ep ) & USBFS_UEP_T_RES_MASK ) != USBFS_UEP_T_RES_NAK )
+                {
+                    continue;
+                }
                 USBFS_Endp_Busy[ ep ] = 0;
                 USBFS_Endp_Timeout_Count[ ep ]++;
                 recovered++;
