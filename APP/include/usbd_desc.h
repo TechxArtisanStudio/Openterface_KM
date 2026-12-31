@@ -68,14 +68,27 @@
 #define DEF_USBD_DEVICE_DESC_LEN      ( (uint16_t)MyDevDescr[ 0 ] )
 #define DEF_USBD_CONFIG_DESC_LEN   ( (uint16_t)MyCfgDescr[ 2 ] + ( (uint16_t)MyCfgDescr[ 3 ] << 8 ) )
 #define DEF_USBD_REPORT_DESC_LEN_KB       0x3E
-#define DEF_USBD_REPORT_DESC_LEN_REL_MS   0x34
-#define DEF_USBD_REPORT_DESC_LEN_MEDIA    0x8D  /* ACPI + Consumer Control + vendor Feature ReportID=0x30 */
+#define DEF_USBD_REPORT_DESC_LEN_REL_MS   0x3F  /* 63 bytes: Buttons 1-5 + X/Y/Wheel + AC Pan (5-byte report) */
+#define DEF_USBD_REPORT_DESC_LEN_MEDIA    0xAE  /* ACPI + Consumer Control + Apple function row + vendor Feature ReportID=0x30 */
 
 /* EP3 report descriptor length — automatically follows EP3_USE_STYLUS */
 #ifdef EP3_USE_STYLUS
   #define DEF_USBD_REPORT_DESC_LEN_ABS_MS   0x36  /* 54 bytes: Digitizer Pen/Stylus  */
 #else
-  #define DEF_USBD_REPORT_DESC_LEN_ABS_MS   0x3F  /* 63 bytes: Generic Desktop Mouse + Absolute */
+  #define DEF_USBD_REPORT_DESC_LEN_ABS_MS   0x4A  /* 74 bytes: Mouse abs, Buttons 1-5 + X/Y/Wheel + AC Pan (7-byte report) */
+#endif
+
+/* Combined HID report descriptor length (Keyboard + RelMouse + AbsMouse + Media + Vendor)
+ * Report IDs: 0x01=KB, 0x02=RelMouse, 0x03=AbsMouse, 0x04=ACPI, 0x05=Consumer, 0x30=Vendor Feature
+ *
+ * IMPORTANT: These values MUST match the actual CombinedHidRepDesc[] array size in usbd_desc.c.
+ * A mismatch causes the host to read past the descriptor into garbage memory,
+ * resulting in HID parsing errors ("bogus close delimiter", "unknown main item tag").
+ * Counted from source: non-stylus = 324 bytes (0x144), stylus = 315 bytes (0x13B). */
+#ifdef EP3_USE_STYLUS
+  #define DEF_USBD_REPORT_DESC_LEN_COMBINED 0x013B  /* 315 bytes */
+#else
+  #define DEF_USBD_REPORT_DESC_LEN_COMBINED 0x0144  /* 324 bytes */
 #endif
 #define DEF_USBD_LANG_DESC_LEN        ( (uint16_t)MyLangDescr[ 0 ] )
 #define DEF_USBD_MANU_DESC_LEN        ( (uint16_t)MyManuInfo[ 0 ] )
@@ -96,12 +109,17 @@ extern const uint8_t KeyRepDesc[ ];
 extern const uint8_t MouseRepDesc[ ];
 extern const uint8_t AbsMouseRepDesc[ ];   /* EP3 descriptor — content depends on EP3_USE_STYLUS */
 extern const uint8_t MediaKeyRepDesc[ ];
+extern const uint8_t CombinedHidRepDesc[ ]; /* Combined HID report descriptor (KB+Mouse+AbsMouse+Media) */
 extern const uint8_t MyQuaDesc[ ];
 extern const uint8_t MyLangDescr[ ];
 extern const uint8_t MyManuInfo[ ];
 extern const uint8_t MyProdInfo[ ];
-extern const uint8_t MySerNumInfo[ ];
-extern const uint8_t MyEcmMacInfo[ ];
+extern uint8_t MySerNumInfo[ ];
+extern uint8_t MyEcmMacInfo[ ];
+extern const uint8_t MyHostEcmMacInfo[ ];
+extern uint8_t MyTargetEcmMacInfo[ ];
+extern uint8_t MyNcmMacInfo[ ];
+void MyMacInfo_Init(void);
 const uint8_t *USBFS_GetActiveConfigDescriptorData(uint16_t *len);
 uint8_t USBFS_GetActiveConfigAttributes(void);
 

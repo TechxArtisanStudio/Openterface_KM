@@ -19,15 +19,17 @@ BUILD_DIR="${SCRIPT_DIR}/build"
 OUTPUT_DIR="${SCRIPT_DIR}/output"
 
 # Default parameters
-ENABLE_BLE=1  # Enabled by default, only minikvm disables it
-USE_LTO=1     # LTO enabled for all boards
-ENABLE_OSCILLATOR=""
-BOARD_VERSION=""
-BLE_NAME=""
+# Per-board flags live in build/makefile (PRODUCT=...). Anything set here only
+# overrides that table.
+EXTRA_MAKE_ARGS=""
 TARGET_NAME=""
 
+# macOS ships no nproc, and an empty substitution turned this into a bare -j
+# (unbounded parallel jobs), which stalls the machine on a full LTO build.
+JOBS=$( (nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4) )
+
 # Compiler path - specify via --compiler or use env variable RISC_COMPILER_PATH
-RISC_COMPILER_PATH="${RISC_COMPILER_PATH:-}"
+RISC_COMPILER_PATH="/Users/txa/MRS_Toolchain_MAC_V240/Toolchain/RISC-V Embedded GCC/bin"
 
 # Help information
 show_help() {
@@ -35,24 +37,48 @@ show_help() {
     echo ""
     echo "Usage: ./build.sh [options] <product version>"
     echo ""
-    echo "Product versions:"
-    echo "  kvmgo          Build KVMGo (BOARD_VERSION=1)"
-    echo "  minikvm        Build Mini-KVM v1.2 (BOARD_VERSION=2)"
-    echo "  keymod-plus    Build KeyMod Plus (external 32KHz oscillator)"
-    echo "  keymod-mini    Build KeyMod Mini (internal RC oscillator)"
-    echo "  all            Build all versions"
+    echo "Product versions (flags come from the PRODUCT table in build/makefile):"
+    echo "  kvmgo              KVMGo (BOARD_VERSION=1, mode 9: HID + CDC-ACM + CDC-NCM, BLE)"
+    echo "  minikvm            Mini-KVM v1.2 (BOARD_VERSION=2, CDC ACM only, no BLE)"
+    echo "  keymod-plus        KeyMod Plus (BOARD_VERSION=3, external 32KHz oscillator, BLE)"
+    echo "  keymod-plus-beta   KeyMod Plus beta (BOARD_VERSION=3, internal RC oscillator, BLE)"
+    echo "  keymod-mini        KeyMod Mini (BOARD_VERSION=3, internal RC oscillator, BLE, no serial)"
+    echo "  all                Build all versions"
+    echo ""
+    echo "KeyMod USB transport:"
+    echo "  keymod-plus / keymod-plus-beta default to CDC-NCM + CDC-ACM (mode 9):"
+    echo "  the host sees the NCM NIC (Windows binds UsbNcm.sys in-box, ~1.22 MB/s"
+    echo "  bus ceiling) and the COM port at the same time."
+    echo "  keymod-mini defaults to CDC-NCM only (mode 8): no host COM port is"
+    echo "  compiled."
+    echo "  --acm-ncm          CDC-NCM + CDC-ACM, mode 9 (default for keymod-plus/-beta)."
+    echo "  --ncm              CDC-NCM only, mode 8 (default for keymod-mini)."
+    echo "  --ecm              CDC-ECM, mode 7/4: keeps the COM port, but Windows"
+    echo "                     needs a driver; ~0.61 MB/s bus ceiling."
     echo ""
     echo "Options:"
     echo "  --no-ble           Disable Bluetooth (saves ~14KB RAM)"
+    echo "  --make-arg VAR=V   Override one build/makefile flag for this run"
+    echo "                     (USB_WORK_MODE_RUNTIME_PROFILES: 0 by default, matching"
+    echo "                      CI: a static single-mode image. Pass =1 to compile"
+    echo "                      modes 1..8 into one image switchable at runtime (RAM"
+    echo "                      overlay HAL/Link_overlay.ld); mode 9 stays static-only)"
     echo "  --compiler PATH    Specify RISC-V compiler path"
     echo "  --help, -h         Show this help message"
     echo ""
     echo "Examples:"
     echo "  ./build.sh kvmgo                    # Build KVMGo firmware"
-    echo "  ./build.sh keymod-plus              # Build KeyMod Plus firmware"
+    echo "  ./build.sh keymod-plus              # KeyMod Plus, CDC-NCM + CDC-ACM (mode 9)"
+    echo "  ./build.sh --ncm keymod-plus        # KeyMod Plus, CDC-NCM only (mode 8)"
+    echo "  ./build.sh --ecm keymod-plus        # KeyMod Plus, CDC-ECM (mode 7)"
     echo "  ./build.sh --no-ble kvmgo           # Build KVMGo firmware without Bluetooth"
     echo "  ./build.sh all                      # Build all versions"
     echo "  ./build.sh --compiler /opt/risc-none-embed-gcc-8.2.0-3.1.1/bin kvmgo"
+    echo ""
+    echo "Output files: <product> keeps the bare name (the product's default"
+    echo "transport: mode 9 for keymod-plus/-beta, mode 8 for keymod-mini); a"
+    echo "non-default transport is written as <product>-ncm, <product>-ecm or"
+    echo "<product>-acm-ncm so all of them can coexist."
     echo ""
     echo "Output directory: ${OUTPUT_DIR}/"
 }
@@ -96,40 +122,98 @@ create_output_dir() {
     mkdir -p "${OUTPUT_DIR}"
 }
 
+# Is this one of the KeyMod boards whose bridge has both transports?
+is_keymod() {
+    case "$1" in
+        keymod-plus|keymod-plus-beta|keymod-mini) return 0 ;;
+    esac
+    return 1
+}
+
 # Build firmware
 build_firmware() {
     local target=$1
-    local board_version=$2
-    local enable_oscillator=$3
-    local ble_name=$4
 
     echo ""
     echo -e "${BLUE}========================================${NC}"
     echo -e "${BLUE}Building: ${target}${NC}"
     echo -e "${BLUE}========================================${NC}"
-    echo "  BOARD_VERSION:     ${board_version}"
-    echo "  ENABLE_BLE:        ${ENABLE_BLE}"
-    echo "  ENABLE_OSCILLATOR: ${enable_oscillator}"
-    echo "  BLE_NAME:          ${ble_name}"
-    echo ""
-
     cd "${BUILD_DIR}"
 
     # Clean
     make clean > /dev/null 2>&1 || true
 
-    # Build make arguments
-    local make_args="BOARD_VERSION=${board_version} ENABLE_BLE=${ENABLE_BLE} BLE_NAME=${ble_name} USE_LTO=${USE_LTO}"
-    if [ -n "${enable_oscillator}" ]; then
-        make_args="${make_args} ENABLE_OSCILLATOR=${enable_oscillator}"
+    # PRODUCT is the single flag table (build/makefile). Extra make arguments
+    # from the command line, e.g. --no-ble, override it.
+    local make_args="PRODUCT=${target} ${EXTRA_MAKE_ARGS}"
+    local config effective_mode
+
+    config=$(make --no-print-directory ${make_args} show-config)
+
+    # USB_WORK_MODE_RUNTIME_PROFILES=1 compiles every descriptor variant of the
+    # mode into the image, and the mode-8 NCM work made that overflow RAM on
+    # every board (bss runs into the stack). CI pins the flag to 0 for all five
+    # products; do the same here unless the caller asked for something else, so
+    # a local build matches the artifact that gets flashed. minikvm is pinned
+    # too: it is not a *_bridge mode, and it is the board that actually broke
+    # when the NCM code landed.
+    if [[ " ${EXTRA_MAKE_ARGS} " != *" USB_WORK_MODE_RUNTIME_PROFILES="* ]]; then
+        make_args="${make_args} USB_WORK_MODE_RUNTIME_PROFILES=0"
+        config=$(make --no-print-directory ${make_args} show-config)
+        echo -e "${YELLOW}ℹ USB_WORK_MODE_RUNTIME_PROFILES=0 (matches CI; runtime profiles overflow RAM)${NC}"
     fi
+
+    echo "  ${config}"
+
+    # Resolved USB work mode, read from the final config: it drives the NCM note
+    # below and the -ecm output suffix.
+    effective_mode=$(printf '%s\n' "${config}" \
+        | sed -n 's/.*USB_WORK_MODE=\([a-z0-9_]*\).*/\1/p')
+
+    # Mode 8 carries no CDC-ACM interface, so a KeyMod Plus image built for NCM
+    # enumerates without the host COM port that tools/kvmgo_tool.py and
+    # verify_firmware.py open. Say so here: it is a deliberate trade, not a bug
+    # discovered after flashing.
+    case "${target}:${effective_mode}" in
+        keymod-plus:hid_ncm_bridge|keymod-plus-beta:hid_ncm_bridge)
+            echo -e "${YELLOW}ℹ NCM: no CDC-ACM in mode 8 — the host COM port is absent; use --acm-ncm (default) to keep it${NC}"
+            ;;
+    esac
 
     # Compile
     echo -e "${YELLOW}Compiling...${NC}"
-    if ! make -j$(nproc) ${make_args} all; then
+    if ! make -j${JOBS} ${make_args} all; then
         echo -e "${RED}✗ Build failed: ${target}${NC}"
         return 1
     fi
+
+    # WCH libwchble.a terminates the link with 0x28 (Instant Passed) when a
+    # central's LL_CHANNEL_MAP_IND / LL_PHY_UPDATE_IND carries an instant that
+    # has already elapsed on the slave's event counter. The central has
+    # already switched at that instant, so apply the pending update instead of
+    # dropping the link (see tools/patch_ll_instant.py). Only BLE images have
+    # the symbol; skip others silently.
+    if riscv-none-embed-nm "openterface-km-firmware.elf" 2>/dev/null \
+            | grep -q " [Tt] ll_connect_action_in_connintervaltimeout$"; then
+        python3 "${SCRIPT_DIR}/tools/patch_ll_instant.py" "${BUILD_DIR}/openterface-km-firmware.elf"
+    fi
+
+    # WCH libwchble.a validates the MIC (ble_ll_chkcrc) before it checks
+    # whether a received PDU is a retransmission, so a retransmission after a
+    # lost ACK is reported as a MIC failure and 16 in a row terminate the
+    # link with 0x3d. Redirect the chkcrc call site through a hook in
+    # ble_eth_protocol.c that lets duplicates take the library's duplicate
+    # path (see tools/patch_ll_dupmic.py).
+    if riscv-none-embed-nm "openterface-km-firmware.elf" 2>/dev/null \
+            | grep -q " [Tt] ble_ll_rx_dupmic_hook$"; then
+        python3 "${SCRIPT_DIR}/tools/patch_ll_dupmic.py" "${BUILD_DIR}/openterface-km-firmware.elf"
+    fi
+
+    # The .hex target ran when the ELF was linked, i.e. before the two patches
+    # above rewrote it. Regenerate it from the patched ELF so every artifact
+    # (.bin, .hex, .elf) carries the same workarounds; flashing the stale hex
+    # would silently ship an unpatched image.
+    riscv-none-embed-objcopy -O ihex "openterface-km-firmware.elf" "openterface-km-firmware.hex"
 
     # Generate binary file
     riscv-none-embed-objcopy -O binary "openterface-km-firmware.elf" "openterface-km-firmware.bin"
@@ -137,8 +221,22 @@ build_firmware() {
     # Get firmware size
     local size_info=$(riscv-none-embed-size --format=berkeley openterface-km-firmware.elf)
 
-    # Copy to output directory
-    local output_name="openterface-km-firmware-${target}"
+    # Copy to output directory. The KeyMod bridge has three transports on this
+    # branch, and one file name would make the second build overwrite the
+    # first — yet tools/flash.sh resolves "<product>.bin", so each product's
+    # default transport has to keep the bare name: mode 9 for keymod-plus/-beta,
+    # mode 8 for keymod-mini. Every non-default transport carries a suffix
+    # (-ncm / -ecm / -acm-ncm) so all images can sit side by side.
+    local suffix=""
+    if is_keymod "${target}"; then
+        case "${target}:${effective_mode}" in
+            keymod-plus:hid_ncm_bridge|keymod-plus-beta:hid_ncm_bridge) suffix="-ncm" ;;
+            keymod-plus:hid_acm_ecm_bridge|keymod-plus-beta:hid_acm_ecm_bridge|keymod-plus:hid_ecm_bridge|keymod-plus-beta:hid_ecm_bridge) suffix="-ecm" ;;
+            keymod-mini:hid_acm_ecm_bridge|keymod-mini:hid_ecm_bridge) suffix="-ecm" ;;
+            keymod-mini:hid_acm_ncm_bridge) suffix="-acm-ncm" ;;
+        esac
+    fi
+    local output_name="openterface-km-firmware-${target}${suffix}"
     cp "openterface-km-firmware.hex" "${OUTPUT_DIR}/${output_name}.hex"
     cp "openterface-km-firmware.bin" "${OUTPUT_DIR}/${output_name}.bin"
     cp "openterface-km-firmware.elf" "${OUTPUT_DIR}/${output_name}.elf"
@@ -156,21 +254,32 @@ build_firmware() {
 
 # Parse arguments
 TARGET=""
+TRANSPORT=""
 while [[ $# -gt 0 ]]; do
     case $1 in
         --help|-h)
             show_help
             exit 0
             ;;
-        --no-ble)
-            ENABLE_BLE=0
+        --ecm|--ncm|--acm-ncm)
+            TRANSPORT="${1#--}"
             shift
+            ;;
+        --no-ble)
+            EXTRA_MAKE_ARGS="${EXTRA_MAKE_ARGS} ENABLE_BLE=0"
+            shift
+            ;;
+        --make-arg)
+            # Pass a make variable straight through, overriding the PRODUCT
+            # table, e.g. --make-arg USB_WORK_MODE=hid_acm
+            EXTRA_MAKE_ARGS="${EXTRA_MAKE_ARGS} $2"
+            shift 2
             ;;
         --compiler)
             RISC_COMPILER_PATH="$2"
             shift 2
             ;;
-        kvmgo|minikvm|keymod-plus|keymod-mini|all)
+        kvmgo|minikvm|keymod-plus|keymod-plus-beta|keymod-mini|all)
             TARGET=$1
             shift
             ;;
@@ -190,6 +299,33 @@ if [ -z "${TARGET}" ]; then
     exit 1
 fi
 
+# The transport switch only reaches the KeyMod PRODUCT entries. kvmgo and
+# minikvm have one fixed composition each (KVMGo mode 9 ACM+NCM, Mini-KVM
+# mode 1 HID + CDC-ACM) — honouring --ncm/--ecm for them would change a
+# released product's composition from a build flag, so refuse instead of
+# pretending it worked.
+if [ -n "${TRANSPORT}" ]; then
+    case ${TARGET} in
+        kvmgo|minikvm)
+            echo -e "${RED}Error: --${TRANSPORT} does not apply to ${TARGET}${NC}"
+            echo "  ${TARGET} has one fixed shipping composition (kvmgo: mode 9"
+            echo "  HID + CDC-ACM + CDC-NCM; minikvm: mode 1 HID + CDC-ACM). For"
+            echo "  the bench mode-8 image build it explicitly:"
+            echo "    ./build.sh --make-arg USB_WORK_MODE=hid_ncm_bridge ${TARGET}"
+            exit 1
+            ;;
+        keymod-mini)
+            if [ "${TRANSPORT}" = "acm-ncm" ]; then
+                echo -e "${RED}Error: --acm-ncm does not apply to keymod-mini${NC}"
+                echo "  keymod-mini has no host CDC-ACM interface; use --ncm or --ecm."
+                exit 1
+            fi
+            ;;
+    esac
+    EXTRA_MAKE_ARGS="${EXTRA_MAKE_ARGS} USB_TRANSPORT=${TRANSPORT}"
+    echo -e "${BLUE}KeyMod USB transport: ${TRANSPORT}${NC}"
+fi
+
 # Start build
 echo -e "${BLUE}Openterface KM Firmware Build${NC}"
 echo "========================"
@@ -203,11 +339,8 @@ BUILD_FAILED=0
 # Build by target
 build_one() {
     local target=$1
-    local board_version=$2
-    local enable_oscillator=$3
-    local ble_name=$4
 
-    if build_firmware "${target}" "${board_version}" "${enable_oscillator}" "${ble_name}"; then
+    if build_firmware "${target}"; then
         BUILD_SUCCESS=$((BUILD_SUCCESS + 1))
     else
         BUILD_FAILED=$((BUILD_FAILED + 1))
@@ -215,35 +348,15 @@ build_one() {
 }
 
 case ${TARGET} in
-    kvmgo)
-        ENABLE_BLE=1
-        USE_LTO=1
-        build_one "kvmgo" "1" "" "KVM-GO"
-        ;;
-    minikvm)
-        ENABLE_BLE=0
-        USE_LTO=1
-        build_one "minikvm" "2" "" "Mini-KVM"
-        ;;
-    keymod-plus)
-        ENABLE_BLE=1
-        USE_LTO=1
-        build_one "keymod-plus" "3" "1" "KeyMod"
-        ;;
-    keymod-mini)
-        ENABLE_BLE=1
-        USE_LTO=1
-        build_one "keymod-mini" "3" "0" "KeyMod"
-        ;;
     all)
-        ENABLE_BLE=1
-        USE_LTO=1
-        build_one "kvmgo" "1" "" "KVM-GO"
-        ENABLE_BLE=0
-        build_one "minikvm" "2" "" "Mini-KVM"
-        ENABLE_BLE=1
-        build_one "keymod-plus" "3" "1" "KeyMod"
-        build_one "keymod-mini" "3" "0" "KeyMod"
+        build_one "kvmgo"
+        build_one "minikvm"
+        build_one "keymod-plus"
+        build_one "keymod-plus-beta"
+        build_one "keymod-mini"
+        ;;
+    *)
+        build_one "${TARGET}"
         ;;
 esac
 

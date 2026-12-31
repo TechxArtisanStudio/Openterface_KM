@@ -2,12 +2,15 @@
 """BLE connection integration tests for KeyMod firmware.
 
 Connects to the KeyMod device over BLE and exercises the CH9329 protocol
-through the rawpass BLE service (UUID 0xFFF0).
+through the rawpass BLE service (128-bit family, legacy 0xFFF0 fallback).
 
-BLE Service layout:
-  Service UUID:  0000fff0-0000-1000-8000-00805f9b34fb
-  TX (Notify):   0000fff1-0000-1000-8000-00805f9b34fb  (device → host)
-  RX (Write):    0000fff2-0000-1000-8000-00805f9b34fb  (host → device)
+BLE Service layout (current 128-bit family):
+  Service UUID:  96508d5b-1929-b196-1b4c-ece301000000
+  TX (Notify):   96508d5b-1929-b196-1b4c-ece302000000  (device → host)
+  RX (Write):    96508d5b-1929-b196-1b4c-ece303000000  (host → device)
+
+Legacy service 0000fff0-… with notify fff1 / write fff2 is still exposed
+during the compatibility window; discovery prefers the 128-bit service.
 
 The CH9329 frame format is the same as the serial path:
   57 AB <addr> <cmd> <len> <payload...> <checksum>
@@ -40,9 +43,24 @@ except ImportError:
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
-SERVICE_UUID = "0000fff0-0000-1000-8000-00805f9b34fb"
-TX_CHAR_UUID = "0000fff1-0000-1000-8000-00805f9b34fb"  # Notify (device → host)
-RX_CHAR_UUID = "0000fff2-0000-1000-8000-00805f9b34fb"  # Write  (host → device)
+_repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _repo_root not in sys.path:
+    sys.path.insert(0, _repo_root)
+
+from tools.ble_uuids import (  # noqa: E402
+    LEGACY_NOTIFY_UUID,
+    LEGACY_SERVICE_UUID,
+    LEGACY_WRITE_UUID,
+    NOTIFY_UUID,
+    SERVICE_UUID,
+    WRITE_UUID,
+    resolve_characteristics,
+)
+
+# Resolved after connecting: the device exposes the 128-bit family and, during
+# the compatibility window, the legacy 0xFFF0 service as well.
+TX_CHAR_UUID = NOTIFY_UUID  # Notify (device → host), default for new firmware
+RX_CHAR_UUID = WRITE_UUID   # Write  (host → device), default for new firmware
 
 KNOWN_BLE_NAMES = ("KeyMod", "KVM-GO", "Mini-KVM")
 
@@ -97,6 +115,19 @@ def parse_ch9329(data: bytes):
     }
 
 
+def _assert_hid_silent(ble_client, frame: bytes, label: str) -> None:
+    """A HID report must be accepted silently and leave the link responsive."""
+    resp = ble_client.send_hid_report(frame)
+    assert len(resp) == 0, f"{label}: unexpected ACK for HID report: {resp.hex()}"
+    # Confirm the device is still alive with a command that DOES get a reply.
+    info_resp = ble_client.send_and_collect(build_ch9329(0x00, CMD_GET_INFO))
+    info = parse_ch9329(info_resp)
+    assert info is not None, f"{label}: device unresponsive after HID report"
+    assert info["cmd"] == (CMD_GET_INFO | RESP_OFFSET), (
+        f"{label}: unexpected GET_INFO cmd 0x{info['cmd']:02X}"
+    )
+
+
 # ---------------------------------------------------------------------------
 # BLE device discovery
 # ---------------------------------------------------------------------------
@@ -135,9 +166,12 @@ def _detect_ble_device():
 class BleTestClient:
     """Async BLE test client that collects notifications."""
 
-    def __init__(self, client: BleakClient, loop):
+    def __init__(self, client: BleakClient, loop, notify_uuid: str = TX_CHAR_UUID,
+                 write_uuid: str = RX_CHAR_UUID):
         self.client = client
         self.loop = loop
+        self._notify_uuid = notify_uuid
+        self._write_uuid = write_uuid
         self.notifications = bytearray()
         self._notify_event = asyncio.Event()
 
@@ -146,17 +180,17 @@ class BleTestClient:
         self._notify_event.set()
 
     async def _enable_notifications(self):
-        await self.client.start_notify(TX_CHAR_UUID, self._on_notify)
+        await self.client.start_notify(self._notify_uuid, self._on_notify)
         await asyncio.sleep(0.3)
 
     async def _disable_notifications(self):
-        await self.client.stop_notify(TX_CHAR_UUID)
+        await self.client.stop_notify(self._notify_uuid)
 
     async def _send_and_collect_async(self, frame: bytes, timeout: float = RESPONSE_TIMEOUT) -> bytes:
         """Send a frame via BLE write and collect response notifications."""
         self.notifications.clear()
         self._notify_event.clear()
-        await self.client.write_gatt_char(RX_CHAR_UUID, frame, response=False)
+        await self.client.write_gatt_char(self._write_uuid, frame, response=False)
         try:
             await asyncio.wait_for(self._wait_complete(), timeout=timeout)
         except asyncio.TimeoutError:
@@ -167,6 +201,22 @@ class BleTestClient:
     def send_and_collect(self, frame: bytes, timeout: float = RESPONSE_TIMEOUT) -> bytes:
         """Synchronous wrapper for send_and_collect."""
         return self.loop.run_until_complete(self._send_and_collect_async(frame, timeout))
+
+    def send_hid_report(self, frame: bytes, quiet_s: float = 0.4) -> bytes:
+        """Send a HID-report frame that the firmware deliberately does not ACK.
+
+        Since bf30ece the firmware routes CH9329 HID reports (0x02/0x03/0x04/
+        0x05) with BLE_CH9329_RESP_NONE: an ACK per report would crowd out the
+        inbound stream (see APP/peripheral.c ble_usb_ServiceEvt).  Silence is
+        the expected, correct behaviour.
+        """
+        async def _send():
+            self.notifications.clear()
+            self._notify_event.clear()
+            await self.client.write_gatt_char(self._write_uuid, frame, response=False)
+            await asyncio.sleep(quiet_s)
+            return bytes(self.notifications)
+        return self.loop.run_until_complete(_send())
 
     async def _wait_complete(self):
         """Wait until no new notifications arrive for 200ms."""
@@ -204,7 +254,15 @@ def ble_client(ble_device):
         except Exception as exc:
             await client.disconnect()
             raise RuntimeError(f"BLE connect to {name} ({addr}) failed: {exc}") from exc
-        tc = BleTestClient(client, loop)
+        notify_uuid, write_uuid = resolve_characteristics(client.services)
+        if notify_uuid is None or write_uuid is None:
+            await client.disconnect()
+            raise RuntimeError(
+                f"BLE connect to {name} ({addr}): neither the 128-bit service "
+                f"{SERVICE_UUID} nor the legacy service {LEGACY_SERVICE_UUID} "
+                f"exposes both notify and write characteristics"
+            )
+        tc = BleTestClient(client, loop, notify_uuid, write_uuid)
         await tc._enable_notifications()
         return tc
 
@@ -251,79 +309,53 @@ class TestBLEConnection:
         # Press 'a' (keycode 0x04)
         payload = bytes([0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00])
         frame = build_ch9329(0x00, CMD_KB_GENERAL, payload)
-        resp = ble_client.send_and_collect(frame)
-        parsed = parse_ch9329(resp)
-        assert parsed is not None, f"No response for keyboard press"
-        assert parsed["cmd"] == (CMD_KB_GENERAL | RESP_OFFSET)
-        assert parsed["payload"][0] == 0x00  # STATUS_SUCCESS
+        _assert_hid_silent(ble_client, frame, "keyboard press")
 
         # Release
         payload = bytes([0x00] * 8)
         frame = build_ch9329(0x00, CMD_KB_GENERAL, payload)
-        resp = ble_client.send_and_collect(frame)
-        parsed = parse_ch9329(resp)
-        assert parsed is not None
-        assert parsed["payload"][0] == 0x00
+        _assert_hid_silent(ble_client, frame, "keyboard release")
 
     def test_keyboard_with_modifier(self, ble_client):
         """Ctrl+A over BLE."""
         payload = bytes([0x01, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00])
         frame = build_ch9329(0x00, CMD_KB_GENERAL, payload)
-        resp = ble_client.send_and_collect(frame)
-        parsed = parse_ch9329(resp)
-        assert parsed is not None
-        assert parsed["cmd"] == (CMD_KB_GENERAL | RESP_OFFSET)
-        assert parsed["payload"][0] == 0x00
+        _assert_hid_silent(ble_client, frame, "ctrl+a press")
 
         # Release
         payload = bytes([0x00] * 8)
         frame = build_ch9329(0x00, CMD_KB_GENERAL, payload)
-        ble_client.send_and_collect(frame)
+        _assert_hid_silent(ble_client, frame, "ctrl+a release")
 
     def test_absolute_mouse(self, ble_client):
         """Absolute mouse move (0x04) over BLE — 7-byte payload."""
         payload = bytes([0x00, 0x00, 0xF4, 0x01, 0x2C, 0x01, 0x00])
         frame = build_ch9329(0x00, CMD_MS_ABS, payload)
-        resp = ble_client.send_and_collect(frame)
-        parsed = parse_ch9329(resp)
-        assert parsed is not None, f"No response for absolute mouse"
-        assert parsed["cmd"] == (CMD_MS_ABS | RESP_OFFSET)
-        assert parsed["payload"][0] == 0x00
+        _assert_hid_silent(ble_client, frame, "absolute mouse")
 
     def test_relative_mouse(self, ble_client):
         """Relative mouse move (0x05) over BLE."""
         payload = bytes([0x00, 0x00, 10, 20, 0x00])
         frame = build_ch9329(0x00, CMD_MS_REL, payload)
-        resp = ble_client.send_and_collect(frame)
-        parsed = parse_ch9329(resp)
-        assert parsed is not None
-        assert parsed["cmd"] == (CMD_MS_REL | RESP_OFFSET)
-        assert parsed["payload"][0] == 0x00
+        _assert_hid_silent(ble_client, frame, "relative mouse")
 
     def test_relative_mouse_wheel(self, ble_client):
         """Relative mouse scroll wheel over BLE."""
         payload = bytes([0x00, 0x00, 0x00, 0x00, 0x03])
         frame = build_ch9329(0x00, CMD_MS_REL, payload)
-        resp = ble_client.send_and_collect(frame)
-        parsed = parse_ch9329(resp)
-        assert parsed is not None
-        assert parsed["cmd"] == (CMD_MS_REL | RESP_OFFSET)
+        _assert_hid_silent(ble_client, frame, "relative mouse wheel")
 
     def test_media_key(self, ble_client):
         """Media key (0x03) over BLE."""
         # Volume Up
         payload = bytes([0x02, 0x01, 0x00, 0x00])
         frame = build_ch9329(0x00, CMD_KB_MEDIA, payload)
-        resp = ble_client.send_and_collect(frame)
-        parsed = parse_ch9329(resp)
-        assert parsed is not None
-        assert parsed["cmd"] == (CMD_KB_MEDIA | RESP_OFFSET)
-        assert parsed["payload"][0] == 0x00
+        _assert_hid_silent(ble_client, frame, "media key press")
 
         # Release
         payload = bytes([0x02, 0x00, 0x00, 0x00])
         frame = build_ch9329(0x00, CMD_KB_MEDIA, payload)
-        ble_client.send_and_collect(frame)
+        _assert_hid_silent(ble_client, frame, "media key release")
 
     def test_get_para_cfg(self, ble_client):
         """Get parameter config (0x08) over BLE."""
@@ -354,15 +386,12 @@ class TestBLEConnection:
             # Press
             payload = bytes([0x00, 0x00, key, 0x00, 0x00, 0x00, 0x00, 0x00])
             frame = build_ch9329(0x00, CMD_KB_GENERAL, payload)
-            resp = ble_client.send_and_collect(frame, timeout=2.0)
-            parsed = parse_ch9329(resp)
-            assert parsed is not None, f"No response for key 0x{key:02X}"
-            assert parsed["payload"][0] == 0x00
+            _assert_hid_silent(ble_client, frame, f"key 0x{key:02X} press")
 
             # Release
             payload = bytes([0x00] * 8)
             frame = build_ch9329(0x00, CMD_KB_GENERAL, payload)
-            ble_client.send_and_collect(frame, timeout=2.0)
+            _assert_hid_silent(ble_client, frame, f"key 0x{key:02X} release")
 
     def test_invalid_command(self, ble_client):
         """Invalid command should return error or be rejected."""
@@ -392,8 +421,6 @@ class TestBLEConnection:
         """Keyboard command with wrong payload length returns error."""
         payload = bytes([0x00, 0x00, 0x04])  # Only 3 bytes, need 8
         frame = build_ch9329(0x00, CMD_KB_GENERAL, payload)
-        resp = ble_client.send_and_collect(frame)
-        parsed = parse_ch9329(resp)
-        assert parsed is not None
-        assert parsed["cmd"] == (CMD_KB_GENERAL | 0xC0)  # Error
-        assert parsed["payload"][0] == 0xE5  # STATUS_ERR_PARAM
+        # Malformed HID reports are routed with BLE_CH9329_RESP_NONE too,
+        # so no error frame is emitted over BLE; just check the link survives.
+        _assert_hid_silent(ble_client, frame, "wrong-length keyboard report")

@@ -8,6 +8,8 @@
 #include "usb_conf.h"
 #include "usb_desc.h"
 #include "usb_prop.h"
+#include "include/km_ring.h"
+#include "include/ram_lanes.h"
 #include <string.h>
 
 #define ACM_BRIDGE_RING_SIZE 2048u
@@ -20,8 +22,8 @@ typedef struct {
     volatile uint32_t overflow;
 } ACM_BridgeRing_t;
 
-static ACM_BridgeRing_t g_host_to_target;
-static ACM_BridgeRing_t g_target_to_host;
+static RAM_LANE_ACM ACM_BridgeRing_t g_host_to_target;
+static RAM_LANE_ACM ACM_BridgeRing_t g_target_to_host;
 static volatile uint8_t g_usbfs_ep7_zlp_pending;
 static volatile uint8_t g_usbd_ep3_zlp_pending;
 
@@ -135,7 +137,7 @@ void ACM_Bridge_Poll(void)
         }
     }
 
-    if (USBD_Endp3_Busy == 0) {
+    if (USBD_Endp3_Busy == 0 && !USB_RespTxBusy()) {
         len = ring_peek(&g_target_to_host, packet, DEF_USBD_MAX_PACK_SIZE);
         if (len > 0) {
             if (USBD_ENDPx_DataUp(ENDP3, packet, len) == USB_SUCCESS) {

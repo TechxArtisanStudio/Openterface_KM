@@ -14,10 +14,17 @@ The protocol runs on the CH32V208 / CH32V20x MCU firmware and communicates with 
 
 The protocol uses the existing BLE USB service characteristics:
 
-| Characteristic | UUID   | Direction | Description |
-|---------------|--------|-----------|-------------|
-| RX            | 0xFFF2 | Host->Dev | Write / Write-no-response for commands and data |
-| TX            | 0xFFF1 | Dev->Host | Notify for responses and incoming data |
+| Characteristic | UUID | Direction | Description |
+|---------------|------|-----------|-------------|
+| Service       | `00000001-e3ec-4c1b-96b1-29195b8d5096` | GATT service | Primary rawpass service (all BLE products) |
+| RX (write)    | `00000003-e3ec-4c1b-96b1-29195b8d5096` | Host->Dev | Write / Write-no-response for commands and data |
+| TX (notify)   | `00000002-e3ec-4c1b-96b1-29195b8d5096` | Dev->Host | Notify for responses and incoming data |
+
+Legacy compatibility window: current firmware also exposes the old WCH rawpass
+service `0xFFF0` with write `0xFFF2` and notify `0xFFF1` on the same link.
+Hosts should resolve the 128-bit service first and fall back to the legacy
+service when it is absent (pre-migration firmware). The frame format below is
+unchanged. See [ble-gatt-uuid-migration-plan.md](ble-gatt-uuid-migration-plan.md).
 
 The BLE MTU is negotiated at connection time. The protocol fragments messages to fit within the MTU limit.
 
@@ -78,6 +85,7 @@ Behavior notes:
 
 - The firmware reports **success only after the TCP handshake is established** (SYN+ACK received). This prevents the host from sending SSH bytes before the target-side TCP state exists.
 - The firmware retries TCP SYN a small number of times and returns a deterministic timeout (`0xE1`) instead of hanging without a response.
+- The SYN carries a **MSS option of 1460** (`02 04 05 B4`, TCP header 24 B, data offset `0x60`) and only the SYN does. Without it the target falls back to the RFC 1122 default of 536 B, whose segments cost 3 fragments of 235/235/66 B instead of 7 × 235 B — 179 B of payload per notification instead of 207, and a segment count the advertised window cannot predict. The advertised receive window is derived from that geometry: `win_for_free_chunks()` in `APP/ble_eth_protocol.c`.
 
 **Example:**
 
@@ -109,6 +117,159 @@ When the remote TCP side closes the connection, the device pushes:
 ```
 57 AB 00 D2 01 <conn_id> CS
 ```
+
+#### NET_PING (`0x24`) - ICMP Echo to a Target IP
+
+Unlike PING (`0x1E`), which only echoes bytes back over BLE to test the radio
+path, NET_PING sends real ICMP echo requests out of the target-side CDC ECM
+link and reports what came back. This is how a phone or laptop with only a BLE
+connection checks whether the machine behind the cable is reachable.
+
+**Request payload (5 bytes):**
+
+| Offset | Field | Size | Description |
+|--------|-------|------|-------------|
+| 0-3 | Destination IP | 4 | Big-endian IPv4 address |
+| 4 | Echo Count | 1 | 1-50; `0x00` selects the default of 4 |
+
+**Response (`0xA4`) payload (5 bytes):**
+
+| Offset | Field | Size | Description |
+|--------|-------|------|-------------|
+| 0 | Status | 1 | `0x00` if at least one reply arrived, else `0xE1` TIMEOUT / `0xE8` NO_ROUTE / `0xE5` PARAM_ERR / `0xE7` CONN_FULL |
+| 1 | Echoes Sent | 1 | Requests transmitted |
+| 2 | Echoes Received | 1 | Replies matched by ICMP id and sequence |
+| 3-4 | Mean RTT | 2 | Big-endian milliseconds, `0` when no reply |
+
+Behavior notes:
+
+- One echo per second, one in flight at a time (the cadence is the 1 s
+  `SBP_PERIODIC_EVT` tick, `1600 × 0.625 ms`).
+- **ARP resolution comes first and can take up to 10 s**: 2 s per attempt, 4
+  retries, then a `TIMEOUT` response with `Echoes Sent = 0`. So the host must
+  allow roughly `10 + count + 1` seconds, not `count + 1`. Declaring failure
+  earlier just produces a false negative.
+- `Echoes Sent = 0` plus `TIMEOUT` means the target-side link never resolved
+  that IP — the machine is absent, off-subnet, or the target ECM link is down.
+  This is a different fault from `Sent = 4 / Recv = 1`, which means L2 was fine
+  and the host itself ignored echoes.
+- The ping occupies a connection slot for its whole lifetime, so with
+  `BLE_ETH_MAX_CONNECTIONS = 2` only one CONNECT tunnel can run alongside it.
+- Replies are matched on ICMP id plus sequence, and the ICMP id is unique per
+  NET_PING request, so a late answer to a previous ping cannot be credited to
+  the next one.
+
+**Example:**
+
+```
+Ping 192.168.30.2 four times
+  payload = C0 A8 1E 02 04
+  checksum = 57+AB+00+24+05+C0+A8+1E+02+04 = 0x2B7 -> low byte 0xB7
+Request : 57 AB 00 24 05 C0 A8 1E 02 04 B7
+Response: 57 AB 00 A4 05 00 04 04 00 02 B5   (success, 4/4, mean RTT 2 ms)
+```
+
+### Configuration
+
+#### SET_DEFAULT (`0x20`) / GET_DEFAULT (`0x21`) - Default SSH Target
+
+`SET_DEFAULT` stores the auto-connect target in flash. `GET_DEFAULT` reads it
+back.
+
+- SET_DEFAULT request payload (6 bytes): `[IP 4][port 2]`, response `0xA0` with
+  a 1-byte status.
+- GET_DEFAULT request has no payload, response `0xA1` with a 7-byte payload:
+  `[IP 4][port 2][enabled 1]`.
+- SET_DEFAULT is authority-gated: over BLE it is refused with `0xEA` while the
+  device is shared (two or more bonds). GET_DEFAULT stays readable.
+
+#### SET_ECM_IP (`0x22`) / GET_ECM_IP (`0x23`) - ECM Network Configuration
+
+These commands change the ECM bridge addressing at runtime (persisted to the
+dual-page flash record).
+
+**SET_ECM_IP request payload:**
+
+| sub_cmd | Name | Payload |
+|---------|------|---------|
+| `0x00` | Set all | `[host 4][dev 4][mask 4][target_host 4][target_dev 4]` (21 bytes total) |
+| `0x01` | Set host side | `[host 4][dev 4][mask 4]` (13 bytes total) |
+| `0x02` | Set target side | `[target_host 4][target_dev 4]` (9 bytes total) |
+| `0x04` | Reset to default | 1 byte |
+
+Response `0xA2` with a 1-byte status (`0x00` success, `0xE5` invalid
+parameters, `0xE9` flash error).
+
+SET_ECM_IP is accepted over USB and over an **owner** BLE link (M2, 2026-12-09:
+pairing with the long-term code is the credential, no unlock step). A **guest**
+link — one that paired with a one-time invite — is refused with
+`BLE_ETH_STATUS_DENIED` (`0xEA`). GET_ECM_IP stays readable to everyone. The
+CH9329 `0x26` path behaves the same.
+
+**GET_ECM_IP request payload:** 1 byte `[sub_cmd]` — `0x00` all, `0x01` host
+side, `0x02` target side, `0x03` bridge link status, `0x05` target-side
+re-enumeration / DHCP diagnostics, `0x06` target ECM link-notification
+diagnostics.
+
+Response `0xA3`:
+
+| sub_cmd | Payload |
+|---------|---------|
+| `0x00` | `[host 4][dev 4][mask 4][target_host 4][target_dev 4]` (21 bytes) |
+| `0x01` | `[host 4][dev 4][mask 4]` (13 bytes) |
+| `0x02` | `[target_host 4][target_dev 4]` (9 bytes) |
+| `0x03` | `[host_ecm_active 1][target_ecm_active 1]` (2 bytes) |
+| `0x05` | Diagnostics, see below (12 bytes) |
+| `0x06` | Link-notification diagnostics, see below (9 bytes) |
+
+The `0x05` diagnostics reply is laid out as:
+
+| Offset | Field | Size | Description |
+|--------|-------|------|-------------|
+| 0 | Status | 1 | `0x00` on success |
+| 1 | Detach D+ level | 1 | D+ sampled at the end of the last target detach: `0x00` = target host saw the disconnect, `0x01` = line stayed high (no disconnect), `0xFF` = no re-enumeration yet |
+| 2-3 | Re-enum count | 2 | Little-endian, number of target detach/attach cycles |
+| 4-5 | Bus reset count | 2 | Little-endian, number of USBFS bus resets seen from the target |
+| 6-7 | DHCP requests | 2 | Little-endian, DISCOVER/REQUEST frames handled for the target |
+| 8-9 | DHCP NAKs | 2 | Little-endian, out-of-scope REQUESTs answered with NAK |
+| 10 | Target ECM data if | 1 | `1` when the target ECM data interface is active |
+| 11 | Host ECM data if | 1 | `1` when the host ECM data interface is active |
+
+The `0x06` link-notification diagnostics reply is laid out as:
+
+| Offset | Field | Size | Description |
+|--------|-------|------|-------------|
+| 0 | Status | 1 | `0x00` on success |
+| 1 | Notify state | 1 | Target link notification machine: `0` idle, `1` link-down pending, `2` link-up pending, `3` speed-change pending, `4` beaconing link-up |
+| 2 | EP5 busy | 1 | `1` while a notification is still latched in USBFS EP5 IN, i.e. the target host has not read it |
+| 3-4 | Notifications sent | 2 | Little-endian, `NETWORK_CONNECTION`/`SPEED_CHANGE` packets handed to EP5 |
+| 5-6 | EP5 IN completions | 2 | Little-endian, interrupt-IN transactions the target host actually consumed |
+| 7-8 | ECM frames sent | 2 | Little-endian, `g_ecm_tx_count` |
+
+`Notifications sent` growing while `EP5 IN completions` stays at zero means the
+target host never polls the notification endpoint — its ECM interface is not
+open, so no carrier and no link. Both growing while the host still reports
+`NO-CARRIER` means the host is consuming the packets and not acting on them.
+
+> **Overlapping command bytes:** CH9329 defines `0x22` (BLE security, payload
+> `[sub_cmd]` with sub-commands `0x01..0x03`) and `0x23` (BLE set-name, payload
+> is the name text). The firmware distinguishes the two protocols by payload
+> shape: `0x23` with a single payload byte in `0x00..0x06` is treated as
+> BLE-Eth GET_ECM_IP, and `0x22` with 9/13/21 payload bytes (or a single `0x04`)
+> as BLE-Eth SET_ECM_IP. Everything else, including `0x22` with a single
+> `0x01`/`0x02`/`0x03`, still reaches the CH9329 handler. Reset deliberately
+> uses `0x04` because `0x22 [0x03]` is CH9329 bond-count — treating it as a
+> reset would wipe the stored IP configuration whenever an app queried bonds.
+
+All four addresses must be in the same subnet, unique, and the mask must be
+contiguous; otherwise `0xE5` is returned and nothing is written. The new
+addressing takes effect immediately: both ECM sides soft re-enumerate (the
+Mac-facing side via the USBLIB pull-up, the target-facing side via the USBFS
+internal D+ pull-up, held low for 1 s so the target host tears down the old
+network device). After the target side re-attaches, the firmware replays the
+link-state notification sequence and NAKs any DHCP REQUEST that names an
+address outside the new target scope, forcing the client to drop its stale
+lease and start a fresh DISCOVER.
 
 ### Data Transfer
 
@@ -167,6 +328,7 @@ When data arrives from the remote TCP side, the device pushes DATA frames with t
 | 1 | SSH Optimized | SSH traffic optimization available |
 | 2 | DATA ACK metadata | DATA_RESP uses `[status, conn_id, seq, expected_seq]` |
 | 3 | DATA ACK rx_window | DATA_RESP uses `[status, conn_id, seq, expected_seq, rx_window]` |
+| 4 | ICMP ping | NET_PING (`0x24`) is supported |
 
 ## Fragmentation
 
@@ -222,6 +384,8 @@ Fragment 2 (8 bytes data, payload_len=11=0x0B):
 | `0xE6` | FRAME_ERR | Frame format error |
 | `0xE7` | CONN_FULL | No free connection slots |
 | `0xE8` | NO_ROUTE | Cannot reach destination |
+| `0xE9` | INTERNAL_ERR | Internal error |
+| `0xEA` | DENIED | Not permitted on this link (device is shared; use USB) |
 
 ## Connection Lifecycle
 

@@ -24,11 +24,33 @@ from __future__ import annotations
 import asyncio
 import logging
 import struct
+import sys
 import time
 from collections import deque
 from dataclasses import dataclass, field
 from enum import IntEnum
 from typing import Callable, Optional
+
+try:
+    from tools.ble_uuids import (
+        LEGACY_SERVICE_UUID,
+        NOTIFY_UUID,
+        SERVICE_UUID,
+        SERVICE_UUIDS,
+        WRITE_UUID,
+        is_our_service,
+        resolve_characteristics,
+    )
+except ModuleNotFoundError:  # executed directly as tools/<script>.py
+    from ble_uuids import (
+        LEGACY_SERVICE_UUID,
+        NOTIFY_UUID,
+        SERVICE_UUID,
+        SERVICE_UUIDS,
+        WRITE_UUID,
+        is_our_service,
+        resolve_characteristics,
+    )
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +69,9 @@ CMD_INFO = 0x1F
 CMD_PING = 0x1E
 CMD_SET_DEFAULT = 0x20
 CMD_GET_DEFAULT = 0x21
+CMD_SET_ECM_IP = 0x22
+CMD_GET_ECM_IP = 0x23
+CMD_PORTAL = 0x25
 
 CMD_CONNECT_RESP = 0x90
 CMD_DATA_RESP = 0x91
@@ -58,6 +83,9 @@ CMD_PONG = 0x9E
 CMD_ERROR = 0xD0
 CMD_SET_DEFAULT_RESP = 0xA0
 CMD_GET_DEFAULT_RESP = 0xA1
+CMD_SET_ECM_IP_RESP = 0xA2
+CMD_GET_ECM_IP_RESP = 0xA3
+CMD_PORTAL_RESP = 0xA5
 
 CMD_NAMES = {
     CMD_CONNECT: "CONNECT",
@@ -67,6 +95,8 @@ CMD_NAMES = {
     CMD_PING: "PING",
     CMD_SET_DEFAULT: "SET_DEFAULT",
     CMD_GET_DEFAULT: "GET_DEFAULT",
+    CMD_SET_ECM_IP: "SET_ECM_IP",
+    CMD_GET_ECM_IP: "GET_ECM_IP",
     CMD_CONNECT_RESP: "CONNECT_RESP",
     CMD_DATA_PUSH: "DATA_PUSH",
     CMD_DISCONN_RESP: "DISCONNECT_RESP",
@@ -75,6 +105,8 @@ CMD_NAMES = {
     CMD_PONG: "PONG",
     CMD_SET_DEFAULT_RESP: "SET_DEFAULT_RESP",
     CMD_GET_DEFAULT_RESP: "GET_DEFAULT_RESP",
+    CMD_SET_ECM_IP_RESP: "SET_ECM_IP_RESP",
+    CMD_GET_ECM_IP_RESP: "GET_ECM_IP_RESP",
     CMD_ERROR: "ERROR",
 }
 
@@ -91,6 +123,7 @@ FEAT_DATA_ACK_WINDOW = 0x08
 
 FRAG_MORE = 0x80
 FRAG_FIRST = 0x40
+FRAG_RETRANS = 0x20  # host marks retransmitted fragments; device replays/dup-ACKs
 FRAG_COUNT_MASK = 0x0F
 FRAG_HEADER_LEN = 3
 SAFE_BLE_STREAM_CHUNK = 180
@@ -100,12 +133,17 @@ MAX_REASSEMBLED = MAX_FRAG_DATA * 6  # fits one full-size TCP segment in firmwar
 # Per-message cap used when splitting outbound data. Must stay below the
 # firmware TCP MSS (1460): the firmware forwards one reassembled message as
 # one TCP segment, and a segment beyond MTU 1500 gets dropped on the wire.
-MAX_MESSAGE_LEN = 240 * 6  # 1440 bytes, still exactly 6 fragments
+# The device reassembles into a 1664 B buffer (6 x 246 B fragments), so a
+# message of up to MAX_REASSEMBLED bytes arrives as ONE message. Splitting at
+# 1440 used to leave a 20 B second message behind, paying an extra ACK round
+# trip on every 1441-1476 byte transfer.
+MAX_MESSAGE_LEN = MAX_REASSEMBLED  # 1476 bytes
 
-# BLE GATT UUIDs (16-bit, used with Nordic UUID base)
-SERVICE_UUID = "0000fff0-0000-1000-8000-00805f9b34fb"
-TX_CHAR_UUID = "0000fff1-0000-1000-8000-00805f9b34fb"   # notify (device → host)
-RX_CHAR_UUID = "0000fff2-0000-1000-8000-00805f9b34fb"   # write  (host → device)
+# BLE GATT UUIDs: single source is tools/ble_uuids.py. The 128-bit family is
+# preferred; the legacy 16-bit service is kept as a fallback for firmware
+# built before the UUID migration (see docs/ble-gatt-uuid-migration-plan.md).
+TX_CHAR_UUID = NOTIFY_UUID  # notify (device → host)
+RX_CHAR_UUID = WRITE_UUID   # write  (host → device)
 
 
 def _device_matches(discovered, name_hint: str) -> bool:
@@ -122,10 +160,90 @@ def _device_matches(discovered, name_hint: str) -> bool:
     metadata = getattr(discovered, "metadata", {}) or {}
     service_uuids = metadata.get("uuids") or metadata.get("service_uuids") or []
     normalized = {str(uuid).lower() for uuid in service_uuids}
-    if SERVICE_UUID.lower() in normalized or "0000fff0" in " ".join(normalized):
+    if is_our_service(normalized):
+        return True
+    # Some platforms report the legacy UUID in its short 16-bit form.
+    if any(short in {"fff0", "0000fff0"} for short in normalized):
         return True
 
     return False
+
+
+async def _bluez_disconnect_device(address: str, timeout: float = 2.0) -> bool:
+    """Ask BlueZ to drop any existing connection to ``address`` (Linux only).
+
+    A peripheral stops advertising while a link is up.  A link that outlived
+    its owner (killed process, controller error) therefore makes every scan
+    come back empty.  The helper looks up the connected ``org.bluez.Device1``
+    for this address and calls ``Disconnect()`` on it.  Returns True only when
+    a connected device was found and the request was accepted.  Never raises.
+    """
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        from dbus_fast import BusType, MessageType
+        from dbus_fast.aio import MessageBus
+        from dbus_fast.message import Message
+    except Exception:  # dbus-fast missing (not using the BlueZ backend)
+        return False
+
+    bus = None
+    try:
+        bus = await asyncio.wait_for(
+            MessageBus(bus_type=BusType.SYSTEM).connect(), timeout=timeout
+        )
+        reply = await asyncio.wait_for(
+            bus.call(
+                Message(
+                    destination="org.bluez",
+                    path="/",
+                    interface="org.freedesktop.DBus.ObjectManager",
+                    member="GetManagedObjects",
+                )
+            ),
+            timeout=timeout,
+        )
+        if reply.message_type == MessageType.ERROR:
+            return False
+
+        want = address.upper()
+        target_path = None
+        for path, interfaces in (reply.body[0] or {}).items():
+            props = interfaces.get("org.bluez.Device1")
+            if not props:
+                continue
+            addr = props.get("Address")
+            if addr is None or str(addr.value).upper() != want:
+                continue
+            connected = props.get("Connected")
+            if connected is not None and bool(connected.value):
+                target_path = path
+            break
+
+        if target_path is None:
+            return False
+
+        disconnect_reply = await asyncio.wait_for(
+            bus.call(
+                Message(
+                    destination="org.bluez",
+                    path=target_path,
+                    interface="org.bluez.Device1",
+                    member="Disconnect",
+                )
+            ),
+            timeout=timeout,
+        )
+        return disconnect_reply.message_type != MessageType.ERROR
+    except Exception as exc:  # noqa: BLE001 - cleanup must never break connect()
+        logger.debug("BlueZ connection cleanup failed for %s: %r", address, exc)
+        return False
+    finally:
+        if bus is not None:
+            try:
+                bus.disconnect()
+            except Exception:
+                pass
 
 
 # ---------------------------------------------------------------------------
@@ -243,6 +361,77 @@ def build_set_default(remote_ip: str, remote_port: int) -> bytes:
 def build_get_default() -> bytes:
     """Build GET_DEFAULT frame to retrieve default target IP/port."""
     return build_frame(0x00, CMD_GET_DEFAULT, b"")
+
+
+def _ipv4_bytes(ip: str) -> bytes:
+    parts = [int(x) for x in ip.split(".")]
+    if len(parts) != 4 or any(not (0 <= p <= 255) for p in parts):
+        raise ValueError(f"Invalid IPv4 address: {ip!r}")
+    return bytes(parts)
+
+
+ECM_IP_GET_ALL = 0x00
+ECM_IP_GET_HOST = 0x01
+ECM_IP_GET_TARGET = 0x02
+ECM_IP_GET_STATUS = 0x03
+# 0x05: target re-enumeration / DHCP diagnostics (0x04 is unused for GET).
+ECM_IP_GET_DIAG = 0x05
+
+ECM_IP_SET_ALL = 0x00
+ECM_IP_SET_HOST = 0x01
+ECM_IP_SET_TARGET = 0x02
+# Reset uses 0x04, not 0x03: 0x03 is CH9329 bond-count on the same command byte.
+ECM_IP_SET_RESET = 0x04
+
+
+def build_get_ecm_ip(sub_cmd: int) -> bytes:
+    """Build GET_ECM_IP frame for sub_cmd 0x00..0x03 and 0x05."""
+    return build_frame(0x00, CMD_GET_ECM_IP, bytes([sub_cmd]))
+
+
+def build_set_ecm_ip_all(
+    host_ip: str,
+    dev_ip: str,
+    subnet_mask: str,
+    target_host_ip: str,
+    target_dev_ip: str,
+) -> bytes:
+    """Build SET_ECM_IP (all addresses) frame."""
+    payload = (
+        bytes([ECM_IP_SET_ALL])
+        + _ipv4_bytes(host_ip)
+        + _ipv4_bytes(dev_ip)
+        + _ipv4_bytes(subnet_mask)
+        + _ipv4_bytes(target_host_ip)
+        + _ipv4_bytes(target_dev_ip)
+    )
+    return build_frame(0x00, CMD_SET_ECM_IP, payload)
+
+
+def build_set_ecm_ip_host(host_ip: str, dev_ip: str, subnet_mask: str) -> bytes:
+    """Build SET_ECM_IP (host side) frame."""
+    payload = (
+        bytes([ECM_IP_SET_HOST])
+        + _ipv4_bytes(host_ip)
+        + _ipv4_bytes(dev_ip)
+        + _ipv4_bytes(subnet_mask)
+    )
+    return build_frame(0x00, CMD_SET_ECM_IP, payload)
+
+
+def build_set_ecm_ip_target(target_host_ip: str, target_dev_ip: str) -> bytes:
+    """Build SET_ECM_IP (target side) frame."""
+    payload = (
+        bytes([ECM_IP_SET_TARGET])
+        + _ipv4_bytes(target_host_ip)
+        + _ipv4_bytes(target_dev_ip)
+    )
+    return build_frame(0x00, CMD_SET_ECM_IP, payload)
+
+
+def build_set_ecm_ip_reset() -> bytes:
+    """Build SET_ECM_IP (reset to factory defaults) frame."""
+    return build_frame(0x00, CMD_SET_ECM_IP, bytes([ECM_IP_SET_RESET]))
 
 
 # ---------------------------------------------------------------------------
@@ -503,7 +692,7 @@ class BleEthClient:
     Usage::
 
         client = BleEthClient("KVM-GO")
-        async with client.connect():
+        async with client:
             conn_id = await client.open_tunnel("192.168.1.100", 22)
             await client.send_data(conn_id, b"hello")
             data = await client.recv_data(conn_id)
@@ -524,6 +713,10 @@ class BleEthClient:
         self.trace_frames = trace_frames
 
         self._bleak_client = None
+        # GATT characteristics resolved at connect time: the 128-bit family
+        # when the device exposes it, the legacy FFF0 pair otherwise.
+        self._notify_uuid = NOTIFY_UUID
+        self._write_uuid = WRITE_UUID
         self._parser = FrameParser(lenient=True, trace=trace_frames)
         self._reassembler = DataReassembler(trace=trace_frames)
         self._tx_frame_count = 0
@@ -562,6 +755,10 @@ class BleEthClient:
         # Default target configuration futures
         self._default_futures: dict[str, asyncio.Future] = {}
 
+        # ECM IP configuration futures ("get" / "set")
+        self._ecm_ip_futures: dict[str, asyncio.Future] = {}
+        self._portal_future: asyncio.Future | None = None
+
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._disconnecting = False
         # Reliability-hook counters for DATA response telemetry.
@@ -597,12 +794,21 @@ class BleEthClient:
         self._data_ack_retries = 2
         self._data_ack_window_size = 1
         self._data_ack_window_limit: Optional[int] = None
+        # When the device advertises FEAT_DATA_ACK_WINDOW, the in-flight
+        # fragment cap follows the rx_window the device reports in each ACK
+        # (it already accounts for reassembly buffer space and ACK-queue
+        # headroom) instead of staying at the configured stop-and-wait-ish 2.
+        self._use_device_rx_window = False
+        self._device_rx_window: Optional[int] = None
         self._strict_ack_timeout_s = 1.0
         self._strict_ack_retries = 4
         if not (1 <= int(strict_data_ack_window_size) <= 15):
             raise ValueError("strict_data_ack_window_size must be in [1, 15]")
         self._strict_data_ack_window_size = int(strict_data_ack_window_size)
-        self._strict_data_frame_gap_s = 0.005
+        # With windowed sends the in-flight cap already paces the stream;
+        # a 5 ms sleep per frame just stretched every fragment past the
+        # device's idle-release threshold. Keep a token 1 ms for queue safety.
+        self._strict_data_frame_gap_s = 0.001
         if self._data_ack_policy == "meta":
             self._ack_mode = "meta"
             self._ack_strict = True
@@ -634,17 +840,35 @@ class BleEthClient:
             self._set_future_exception_if_pending(future, error)
             self._data_ack_waiters.pop(key, None)
 
-    def _handle_ble_disconnect(self):
-        if self._disconnecting:
-            self._state = ConnectionState.DISCONNECTED
-            self._connected_event.clear()
-            self._open_conn_ids.clear()
-            return
+        for key, future in list(self._default_futures.items()):
+            self._set_future_exception_if_pending(future, error)
+            self._default_futures.pop(key, None)
 
+        portal = self._portal_future
+        self._portal_future = None
+        self._set_future_exception_if_pending(portal, error)
+
+        self._abort_ecm_ip_requests(error)
+
+    def _reset_session_state(self, reason: str = "BLE disconnected") -> None:
+        """Drop every piece of per-link state so a reconnect starts clean."""
         self._state = ConnectionState.DISCONNECTED
         self._connected_event.clear()
         self._open_conn_ids.clear()
-        self._abort_pending_operations("BLE disconnected")
+        self._data_queues.clear()
+        self._notify_buffer.clear()
+        self._parser = FrameParser(lenient=True, trace=self.trace_frames)
+        self._reassembler = DataReassembler(trace=self.trace_frames)
+        self._info_response = None
+        self._pong_response = None
+        self._abort_pending_operations(reason)
+
+    def _handle_ble_disconnect(self):
+        if self._disconnecting:
+            self._reset_session_state("BLE disconnected")
+            return
+
+        self._reset_session_state("BLE disconnected")
         self._emit_event(
             TunnelEvent(
                 type=TunnelEvent.Type.ERROR,
@@ -653,52 +877,145 @@ class BleEthClient:
         )
         logger.warning("BLE link disconnected unexpectedly.")
 
-    def _ble_disconnected_callback(self, _client):
+    def _ble_disconnected_callback(self, client):
+        # Ignore callbacks from a BleakClient that has already been replaced
+        # or torn down; only the current link may change the session state.
+        if client is not None and client is not self._bleak_client:
+            return
+        # A callback fired while connecting/tearing down (state not yet
+        # CONNECTED) is part of setup or cleanup, not a link loss.
+        if not self._disconnecting and self._state != ConnectionState.CONNECTED:
+            return
         if self._loop is not None:
             self._loop.call_soon_threadsafe(self._handle_ble_disconnect)
         else:
             self._handle_ble_disconnect()
 
+    async def _teardown_bleak_client(
+        self, notify_timeout: float = 0.5, disconnect_timeout: float = 1.5
+    ) -> None:
+        """Close the underlying BLE link and make sure BlueZ releases it.
+
+        Never raises and is bounded by short timeouts: the client reference is
+        dropped first, then stop_notify/disconnect are awaited, and finally
+        BlueZ is asked to drop any connection that is still reported up (for
+        example when the BleakClient was left half-initialised by a cancelled
+        connect, or ``BleakClient.disconnect()`` raised or timed out).
+        """
+        client = self._bleak_client
+        self._bleak_client = None
+        if client is None:
+            return
+
+        if bool(getattr(client, "is_connected", False)):
+            try:
+                await asyncio.wait_for(
+                    client.stop_notify(self._notify_uuid or TX_CHAR_UUID),
+                    timeout=notify_timeout,
+                )
+            except Exception:
+                pass
+        try:
+            await asyncio.wait_for(client.disconnect(), timeout=disconnect_timeout)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("BleakClient.disconnect() failed: %r", exc)
+
+        address = getattr(client, "address", None) or self.ble_address
+        if address:
+            await _bluez_disconnect_device(address)
+
+    async def _scan_for_device(self, bleak_scanner):
+        """Locate the peripheral by address or by name hint."""
+        if self.ble_address:
+            return await bleak_scanner.find_device_by_address(
+                self.ble_address, timeout=10
+            )
+
+        devices = await bleak_scanner.discover(timeout=5)
+        for discovered in devices:
+            if _device_matches(discovered, self.device_name):
+                return discovered
+
+        for discovered in devices:
+            if discovered.name:
+                logger.info(f"Found BLE device: {discovered.name} ({discovered.address})")
+        return None
+
     async def connect(self) -> "BleEthClient":
-        """Connect to the BLE device."""
+        """Connect to the BLE device, cleaning up any stale host-side link."""
         from bleak import BleakClient
         from bleak import BleakScanner
 
-        if self.ble_address:
-            device = await BleakScanner.find_device_by_address(
-                self.ble_address, timeout=10
-            )
-        else:
-            devices = await BleakScanner.discover(timeout=5)
-            device = None
-            for discovered in devices:
-                if _device_matches(discovered, self.device_name):
-                    device = discovered
-                    break
+        # A previous link on this client object (reused client, earlier failed
+        # attempt) must be gone before scanning: the peripheral only advertises
+        # while no connection is up.
+        if self._bleak_client is not None:
+            self._disconnecting = True
+            await self._teardown_bleak_client()
 
-            if device is None:
-                for discovered in devices:
-                    if discovered.name:
-                        logger.info(f"Found BLE device: {discovered.name} ({discovered.address})")
-
-        if device is None:
-            raise ConnectionError(
-                f"BLE device '{self.device_name}' not found. "
-                "Make sure it is advertising and nearby."
-            )
-
-        logger.info(f"Connecting to {device.name} ({device.address})...")
         self._loop = asyncio.get_running_loop()
         self._disconnecting = False
-        self._bleak_client = BleakClient(
-            device,
-            services=[SERVICE_UUID],
-            disconnected_callback=self._ble_disconnected_callback,
-        )
-        await self._bleak_client.connect()
-        logger.info("BLE connected.")
+        self._reset_session_state("BLE disconnected")
 
-        await self._bleak_client.start_notify(TX_CHAR_UUID, self._notification_handler)
+        try:
+            if self.ble_address:
+                # A link left over from an earlier process (killed client,
+                # unexpected controller disconnect, ...) keeps the peripheral
+                # connected and invisible to scanners.  Drop it first.
+                if await _bluez_disconnect_device(self.ble_address):
+                    logger.info(
+                        "Cleared stale host-side BLE connection to %s before scanning",
+                        self.ble_address,
+                    )
+                    await asyncio.sleep(0.4)
+
+            device = await self._scan_for_device(BleakScanner)
+            if device is None and self.ble_address:
+                # The scan may have raced with a link that came up after the
+                # check above; clear again and retry once.
+                if await _bluez_disconnect_device(self.ble_address):
+                    logger.info(
+                        "Cleared host-side BLE connection to %s after empty scan; retrying",
+                        self.ble_address,
+                    )
+                    await asyncio.sleep(0.4)
+                    device = await self._scan_for_device(BleakScanner)
+
+            if device is None:
+                raise ConnectionError(
+                    f"BLE device '{self.device_name}' not found. "
+                    "Make sure it is advertising and nearby."
+                )
+
+            logger.info(f"Connecting to {device.name} ({device.address})...")
+            # No service filter: the device may expose the 128-bit service, the
+            # legacy FFF0 service (transition firmware) or both. The notify/write
+            # pair is resolved from service discovery right after connecting.
+            self._bleak_client = BleakClient(
+                device,
+                disconnected_callback=self._ble_disconnected_callback,
+            )
+            await self._bleak_client.connect()
+            logger.info("BLE connected.")
+
+            notify_uuid, write_uuid = resolve_characteristics(self._bleak_client.services)
+            if not notify_uuid or not write_uuid:
+                raise ConnectionError(
+                    f"Device {device.address} exposes neither the 128-bit KVM service "
+                    f"({SERVICE_UUID}) nor the legacy service ({LEGACY_SERVICE_UUID})."
+                )
+            self._notify_uuid = notify_uuid
+            self._write_uuid = write_uuid
+            logger.info(f"GATT profile: notify={notify_uuid}, write={write_uuid}")
+
+            await self._bleak_client.start_notify(self._notify_uuid, self._notification_handler)
+        except BaseException:
+            # Roll back a partial connect: never leave a half-open link behind
+            # when connect() fails or is cancelled between connect and notify.
+            self._disconnecting = True
+            await self._teardown_bleak_client()
+            self._reset_session_state("BLE disconnected")
+            raise
 
         self._state = ConnectionState.CONNECTED
         self._connected_event.set()
@@ -706,18 +1023,17 @@ class BleEthClient:
         return self
 
     async def disconnect(self):
-        """Disconnect from the BLE device."""
+        """Disconnect from the BLE device and release all per-link state.
+
+        Idempotent and exception-safe: the state reset runs even when the
+        underlying BleakClient fails or the coroutine is cancelled.
+        """
         self._disconnecting = True
-        if self._bleak_client and self._bleak_client.is_connected:
-            try:
-                await self._bleak_client.stop_notify(TX_CHAR_UUID)
-            except Exception:
-                pass
-            await self._bleak_client.disconnect()
-        self._state = ConnectionState.DISCONNECTED
-        self._connected_event.clear()
-        self._open_conn_ids.clear()
-        logger.info("BLE disconnected.")
+        try:
+            await self._teardown_bleak_client()
+        finally:
+            self._reset_session_state("BLE disconnected")
+            logger.info("BLE disconnected.")
 
     async def __aenter__(self):
         await self.connect()
@@ -815,6 +1131,122 @@ class BleEthClient:
 
         return result
 
+    def _abort_ecm_ip_requests(self, exc: Exception) -> None:
+        for key in ("get", "set"):
+            future = self._ecm_ip_futures.pop(key, None)
+            self._set_future_exception_if_pending(future, exc)
+
+    async def get_ecm_ip(
+        self, sub_cmd: int = ECM_IP_GET_ALL, timeout: float = 5.0
+    ) -> dict:
+        """Read the ECM IP configuration.
+
+        Returns a dict with 'status' plus, depending on sub_cmd:
+            0x00 all:    host, dev, mask, target_host, target_dev
+            0x01 host:   host, dev, mask
+            0x02 target: target_host, target_dev
+            0x03 status: host_active, target_active
+            0x05 diag:   'diag' dict with detach_dp_level, reenum_count,
+                         bus_reset_count, dhcp_count, dhcp_nak_count,
+                         target_active, host_active
+        """
+        if not self.is_connected:
+            raise ConnectionError("Not connected to BLE device")
+
+        future = asyncio.get_running_loop().create_future()
+        self._ecm_ip_futures["get"] = future
+        await self._send_frame(build_get_ecm_ip(sub_cmd))
+
+        try:
+            payload = await asyncio.wait_for(future, timeout=timeout)
+        except asyncio.TimeoutError:
+            self._ecm_ip_futures.pop("get", None)
+            raise TimeoutError("GET_ECM_IP timed out")
+
+        status = payload[0] if payload else STATUS_FRAME_ERR
+        result: dict = {"status": status}
+
+        def ip_at(offset: int) -> str:
+            return f"{payload[offset]}.{payload[offset + 1]}.{payload[offset + 2]}.{payload[offset + 3]}"
+
+        if status == STATUS_SUCCESS:
+            if len(payload) >= 21:
+                # Older firmware always answers with the full layout.
+                result.update(
+                    host=ip_at(1),
+                    dev=ip_at(5),
+                    mask=ip_at(9),
+                    target_host=ip_at(13),
+                    target_dev=ip_at(17),
+                )
+            elif sub_cmd == ECM_IP_GET_HOST and len(payload) >= 13:
+                result.update(host=ip_at(1), dev=ip_at(5), mask=ip_at(9))
+            elif sub_cmd == ECM_IP_GET_TARGET and len(payload) >= 9:
+                result.update(target_host=ip_at(1), target_dev=ip_at(5))
+            elif sub_cmd == ECM_IP_GET_STATUS and len(payload) >= 3:
+                result.update(host_active=bool(payload[1]), target_active=bool(payload[2]))
+            elif sub_cmd == ECM_IP_GET_DIAG and len(payload) >= 12:
+                result["diag"] = {
+                    "detach_dp_level": payload[1],
+                    "reenum_count": int.from_bytes(payload[2:4], "little"),
+                    "bus_reset_count": int.from_bytes(payload[4:6], "little"),
+                    "dhcp_count": int.from_bytes(payload[6:8], "little"),
+                    "dhcp_nak_count": int.from_bytes(payload[8:10], "little"),
+                    "target_active": bool(payload[10]),
+                    "host_active": bool(payload[11]),
+                }
+
+        return result
+
+    async def _set_ecm_ip_frame(self, frame: bytes, timeout: float) -> int:
+        if not self.is_connected:
+            raise ConnectionError("Not connected to BLE device")
+
+        future = asyncio.get_running_loop().create_future()
+        self._ecm_ip_futures["set"] = future
+        await self._send_frame(frame)
+
+        try:
+            return await asyncio.wait_for(future, timeout=timeout)
+        except asyncio.TimeoutError:
+            self._ecm_ip_futures.pop("set", None)
+            raise TimeoutError("SET_ECM_IP timed out")
+
+    async def set_ecm_ip_all(
+        self,
+        host_ip: str,
+        dev_ip: str,
+        subnet_mask: str,
+        target_host_ip: str,
+        target_dev_ip: str,
+        timeout: float = 5.0,
+    ) -> int:
+        """Set all ECM addresses. Returns the firmware status byte."""
+        frame = build_set_ecm_ip_all(
+            host_ip, dev_ip, subnet_mask, target_host_ip, target_dev_ip
+        )
+        return await self._set_ecm_ip_frame(frame, timeout)
+
+    async def set_ecm_ip_host(
+        self, host_ip: str, dev_ip: str, subnet_mask: str, timeout: float = 5.0
+    ) -> int:
+        """Set the host-side ECM addresses. Returns the firmware status byte."""
+        return await self._set_ecm_ip_frame(
+            build_set_ecm_ip_host(host_ip, dev_ip, subnet_mask), timeout
+        )
+
+    async def set_ecm_ip_target(
+        self, target_host_ip: str, target_dev_ip: str, timeout: float = 5.0
+    ) -> int:
+        """Set the target-side ECM addresses. Returns the firmware status byte."""
+        return await self._set_ecm_ip_frame(
+            build_set_ecm_ip_target(target_host_ip, target_dev_ip), timeout
+        )
+
+    async def reset_ecm_ip(self, timeout: float = 5.0) -> int:
+        """Reset the ECM IP configuration to factory defaults."""
+        return await self._set_ecm_ip_frame(build_set_ecm_ip_reset(), timeout)
+
     async def open_tunnel(
         self, remote_ip: str, remote_port: int, timeout: float = 10.0
     ) -> int:
@@ -891,8 +1323,23 @@ class BleEthClient:
                 _short_hex(data),
             )
         if len(data) > MAX_MESSAGE_LEN:
+            # Split into reassembly-sized messages but keep the whole payload
+            # in ONE windowed pass: awaiting each sub-message separately costs
+            # a full ACK round trip at every chunk boundary (2000 B paid an
+            # extra RTT for nothing). Safe because the device finishes
+            # reassembling message N before message N+1's FIRST frame arrives
+            # (writes are processed serially), and the per-fragment rx_window
+            # advertised in the ACKs still throttles the stream.
+            groups: list[list[bytes]] = []
             for offset in range(0, len(data), MAX_MESSAGE_LEN):
-                await self.send_data(conn_id, data[offset:offset + MAX_MESSAGE_LEN])
+                groups.append(
+                    build_data_fragmented(conn_id, data[offset:offset + MAX_MESSAGE_LEN])
+                )
+            if self._ack_mode != "legacy" and self._effective_data_ack_window() > 1:
+                await self._send_data_frames_windowed(groups)
+            else:
+                for frame in [f for g in groups for f in g]:
+                    await self._send_data_frame_with_ack(frame)
             return
 
         if len(data) <= MAX_FRAG_DATA:
@@ -903,8 +1350,8 @@ class BleEthClient:
             frames = build_data_fragmented(conn_id, data)
             if self.trace_frames:
                 logger.info("TRACE TX fragmented conn=%d bytes=%d frames=%d", conn_id, len(data), len(frames))
-            if self._ack_mode != "legacy" and self._data_ack_window_size > 1:
-                await self._send_data_frames_windowed(frames)
+            if self._ack_mode != "legacy" and self._effective_data_ack_window() > 1:
+                await self._send_data_frames_windowed([frames])
             else:
                 for frame in frames:
                     await self._send_data_frame_with_ack(frame)
@@ -970,7 +1417,7 @@ class BleEthClient:
             self._data_ack_window_size = self._strict_data_ack_window_size
             self._data_frame_gap_s = self._strict_data_frame_gap_s
             if features & FEAT_DATA_ACK_WINDOW:
-                self._data_ack_window_limit = self._strict_data_ack_window_size
+                self._use_device_rx_window = True
             self._write_response_supported = False
             logger.info(
                 "DATA ACK policy=feature; metadata ACK feature detected (features=0x%02X), strict mode enabled",
@@ -991,6 +1438,13 @@ class BleEthClient:
 
     def _effective_data_ack_window(self) -> int:
         window = self._data_ack_window_size
+        if self._use_device_rx_window and self._device_rx_window:
+            # The device's rx_window is computed from its own buffer space and
+            # ACK-queue headroom; adopting it lets a multi-fragment message
+            # pipeline instead of paying a round trip per fragment. The last
+            # ACK may temporarily shrink it (remaining fragments of the
+            # current message), which correctly throttles the tail.
+            window = max(window, self._device_rx_window)
         if self._data_ack_window_limit is not None:
             window = min(window, self._data_ack_window_limit)
         return max(1, window)
@@ -1000,13 +1454,30 @@ class BleEthClient:
         await self._send_frame(pending.frame)
         self._reliability_stats["tx_data_ack_wait"] += 1
 
-    async def _await_pending_data_ack(self, pending: PendingDataAck) -> None:
+    async def _await_pending_data_ack(self, pending: PendingDataAck, strict: bool = False) -> None:
+        """Wait for one fragment's ACK.
+
+        strict=True raises instead of falling back to legacy mode; the windowed
+        sender uses it so a failed message group can be restarted from seq 0
+        (with the RETRANS marker) instead of silently degrading the tunnel to
+        unacked sends.
+        """
         key = (pending.conn_id, pending.seq)
         for attempt in range(1, pending.attempts + 1):
             try:
                 ack = await asyncio.wait_for(pending.waiter, timeout=self._data_ack_timeout_s)
                 if isinstance(ack, dict) and int(ack.get("status", STATUS_SUCCESS)) != STATUS_SUCCESS:
                     self._reliability_stats["tx_data_ack_non_success"] += 1
+                    if strict:
+                        # The device reports a seq mismatch (usually a dropped
+                        # write aborted the reassembly). Retrying the same
+                        # frame cannot succeed; the caller restarts the whole
+                        # message group.
+                        raise TimeoutError(
+                            f"DATA ACK non-success conn={pending.conn_id} seq={pending.seq} "
+                            f"status=0x{int(ack.get('status', STATUS_SUCCESS)):02X} "
+                            f"expected={ack.get('expected_seq')}"
+                        )
                     if attempt < pending.attempts:
                         self._reliability_stats["tx_data_retransmit"] += 1
                         logger.warning(
@@ -1019,6 +1490,7 @@ class BleEthClient:
                             pending.attempts,
                         )
                         pending.waiter = asyncio.get_event_loop().create_future()
+                        pending.frame = self._mark_retransmit(pending.frame)
                         await self._register_and_send_data_ack_frame(pending)
                         continue
                     if self._ack_strict:
@@ -1049,10 +1521,11 @@ class BleEthClient:
                         pending.attempts,
                     )
                     pending.waiter = asyncio.get_event_loop().create_future()
+                    pending.frame = self._mark_retransmit(pending.frame)
                     await self._register_and_send_data_ack_frame(pending)
                     continue
 
-                if self._ack_strict:
+                if self._ack_strict or strict:
                     raise TimeoutError(
                         f"DATA ACK timeout conn={pending.conn_id} seq={pending.seq} after {pending.attempts} attempts"
                     )
@@ -1067,33 +1540,110 @@ class BleEthClient:
                 )
                 return
 
-    async def _send_data_frames_windowed(self, frames: list[bytes]) -> None:
+    @staticmethod
+    def _mark_retransmit(frame: bytes) -> bytes:
+        """Set the RETRANS bit in the fragment flags and refresh the checksum.
+
+        The device uses this marker to make retransmissions idempotent: a
+        retransmitted FIRST fragment while the reassembly is idle is treated
+        as a duplicate of the last completed message (final ACK replayed)
+        instead of a new message (which would forward the payload twice).
+        """
+        if len(frame) < 7:
+            return frame
+        buf = bytearray(frame)
+        buf[5] |= FRAG_RETRANS
+        buf[-1] = _checksum(bytes(buf[:-1]))
+        return bytes(buf)
+
+    async def _send_data_frames_windowed(self, groups: list[list[bytes]]) -> None:
+        """Send fragment groups (one group per reassembly-sized message) with
+        a shared in-flight window across group boundaries, so multi-message
+        payloads (e.g. a 4000 B send split at MAX_MESSAGE_LEN) pipeline
+        without paying an ACK round trip per boundary. A group whose ACKs
+        fail (dropped BLE write or lost ACK) is restarted from seq 0 with
+        the RETRANS marker instead of degrading the tunnel to legacy mode."""
         pending_queue: list[PendingDataAck] = []
 
-        for frame in frames:
-            while len(pending_queue) >= self._effective_data_ack_window():
-                await self._await_pending_data_ack(pending_queue.pop(0))
-
-            payload_len = frame[4] if len(frame) >= FRAME_HEAD_LEN else 0
-            payload = frame[5:5 + payload_len] if len(frame) >= FRAME_HEAD_LEN else b""
-            header = self._extract_data_header(payload)
-            if header is None:
-                await self._send_frame(frame)
-                continue
-
-            conn_id, seq = header
-            pending = PendingDataAck(
-                conn_id=conn_id,
-                seq=seq,
-                frame=frame,
-                waiter=asyncio.get_event_loop().create_future(),
-                attempts=self._data_ack_retries + 1,
-            )
-            await self._register_and_send_data_ack_frame(pending)
-            pending_queue.append(pending)
+        for group in groups:
+            await self._send_message_group(group, pending_queue)
 
         while pending_queue:
             await self._await_pending_data_ack(pending_queue.pop(0))
+
+    def _drop_pendings(self, pending_queue: list["PendingDataAck"],
+                       dropped: list["PendingDataAck"]) -> None:
+        """Remove abandoned pendings (failed attempt) and their waiters."""
+        ids = {id(p) for p in dropped}
+        pending_queue[:] = [p for p in pending_queue if id(p) not in ids]
+        for p in dropped:
+            self._data_ack_waiters.pop((p.conn_id, p.seq), None)
+            if not p.waiter.done():
+                p.waiter.cancel()
+
+    async def _send_message_group(self, frames: list[bytes],
+                                  pending_queue: list["PendingDataAck"]) -> None:
+        last_failure: Exception | None = None
+        for attempt in range(3):
+            if attempt:
+                # Restart the message from seq 0, marked as retransmission.
+                # The device treats a RETRANS FIRST fragment as a duplicate
+                # (replays the final ACK) if the message already completed,
+                # reports progress if still reassembling, or accepts a fresh
+                # start after an abort.
+                await asyncio.sleep(0.03)
+                frames = [self._mark_retransmit(f) for f in frames]
+            group_pending: list[PendingDataAck] = []
+            failure: Exception | None = None
+            for frame in frames:
+                while len(pending_queue) >= self._effective_data_ack_window():
+                    await self._await_pending_data_ack(pending_queue.pop(0))
+
+                payload_len = frame[4] if len(frame) >= FRAME_HEAD_LEN else 0
+                payload = frame[5:5 + payload_len] if len(frame) >= FRAME_HEAD_LEN else b""
+                header = self._extract_data_header(payload)
+                if header is None:
+                    await self._send_frame(frame)
+                    continue
+
+                conn_id, seq = header
+                pending = PendingDataAck(
+                    conn_id=conn_id,
+                    seq=seq,
+                    frame=frame,
+                    waiter=asyncio.get_event_loop().create_future(),
+                    attempts=self._data_ack_retries + 1,
+                )
+                await self._register_and_send_data_ack_frame(pending)
+                pending_queue.append(pending)
+                group_pending.append(pending)
+
+            # Wait for this group's fragments to be acknowledged. A hopeless
+            # failure (write dropped -> device aborts with FRAME_ERR, or ACK
+            # lost) triggers a restart of the whole message.
+            for pending in group_pending:
+                if pending.waiter.done():
+                    exc = pending.waiter.exception()
+                    if exc is not None:
+                        failure = exc
+                        break
+                    continue
+                try:
+                    await self._await_pending_data_ack(pending, strict=True)
+                except Exception as e:
+                    failure = e
+                    break
+            if failure is None:
+                return
+            last_failure = failure
+            logger.warning(
+                "message group failed (%s); restart attempt %d/3 (%d frames)",
+                failure,
+                attempt + 1,
+                len(frames),
+            )
+            self._drop_pendings(pending_queue, group_pending)
+        raise TimeoutError(f"message group failed after 3 attempts: {last_failure}")
 
     @staticmethod
     def _extract_data_header(payload: bytes) -> tuple[int, int] | None:
@@ -1177,19 +1727,19 @@ class BleEthClient:
 
         if self._write_response_supported is False:
             try:
-                await self._bleak_client.write_gatt_char(RX_CHAR_UUID, chunk, response=False)
+                await self._bleak_client.write_gatt_char(self._write_uuid, chunk, response=False)
             except Exception as exc:
                 raise ConnectionError("BLE write failed") from exc
             return
 
         try:
-            await self._bleak_client.write_gatt_char(RX_CHAR_UUID, chunk, response=True)
+            await self._bleak_client.write_gatt_char(self._write_uuid, chunk, response=True)
         except Exception as exc:
             self._write_response_supported = False
             if not self._bleak_client.is_connected:
                 raise ConnectionError("BLE disconnected") from exc
             try:
-                await self._bleak_client.write_gatt_char(RX_CHAR_UUID, chunk, response=False)
+                await self._bleak_client.write_gatt_char(self._write_uuid, chunk, response=False)
             except Exception as fallback_exc:
                 raise ConnectionError("BLE write failed") from fallback_exc
 
@@ -1216,6 +1766,13 @@ class BleEthClient:
         """Process a parsed frame."""
         cmd = frame.cmd
         payload = frame.payload
+
+        if cmd == CMD_PORTAL_RESP:
+            fut = self._portal_future
+            self._portal_future = None
+            if fut is not None and not fut.done():
+                fut.set_result(bytes(payload))
+            return
 
         if cmd == CMD_CONNECT_RESP:
             # Connect response
@@ -1260,6 +1817,7 @@ class BleEthClient:
                     if len(payload) >= 5:
                         ack_rx_window = max(1, min(int(payload[4]), 15))
                         self._data_ack_window_limit = ack_rx_window
+                        self._device_rx_window = ack_rx_window
 
                     self._reliability_stats["data_resp_with_meta"] += 1
                     self._reliability_stats["last_data_resp_conn_id"] = ack_conn_id
@@ -1406,6 +1964,10 @@ class BleEthClient:
                     "raw": payload,
                 }
                 self._info_response = info
+                # Apply device-advertised features (ACK mode, window support)
+                # now, so the first fragmented send already uses the right
+                # mode instead of waiting for the first meta ACK to upgrade.
+                self.apply_device_features(info["features"])
                 if self._info_event:
                     self._info_event.set()
             logger.info(f"Info response: {payload.hex(' ')}")
@@ -1435,6 +1997,19 @@ class BleEthClient:
                     future.set_result({"ip": ip, "port": port, "enabled": enabled})
                 self._default_futures.pop("get", None)
                 logger.info(f"GET_DEFAULT response: ip={ip} port={port} enabled={enabled}")
+
+        elif cmd == CMD_SET_ECM_IP_RESP:
+            status = payload[0] if payload else STATUS_FRAME_ERR
+            future = self._ecm_ip_futures.pop("set", None)
+            if future and not future.done():
+                future.set_result(status)
+            logger.info(f"SET_ECM_IP response: status=0x{status:02X}")
+
+        elif cmd == CMD_GET_ECM_IP_RESP:
+            future = self._ecm_ip_futures.pop("get", None)
+            if future and not future.done():
+                future.set_result(bytes(payload))
+            logger.info(f"GET_ECM_IP response ({len(payload)} bytes): {payload.hex(' ')}")
 
         elif cmd == CMD_ERROR:
             self._emit_event(TunnelEvent(

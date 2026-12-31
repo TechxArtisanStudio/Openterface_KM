@@ -11,7 +11,7 @@
 volatile uint8_t  MS_Scan_Done = 0x00;
 volatile uint16_t MS_Scan_Result = 0x00F0;
 
-uint8_t MS_Data_Pack[4];                   // Relative mouse data
+uint8_t MS_Data_Pack[MS_REL_REPORT_LEN];   // Relative mouse data
 uint8_t ABS_MS_Data_Pack[ABS_MS_REPORT_LEN]; // Absolute mouse data buffer
 
 /*******************************************************************************/
@@ -56,7 +56,7 @@ static uint16_t Mouse_ProcessCoordinateMapping(uint16_t ch9329_coord, uint8_t sc
  *
  * @brief   Send relative mouse report to USB
  *
- * @param   data - 4-byte mouse report [buttons, x, y, wheel]
+ * @param   data - 5-byte mouse report [buttons, x, y, wheel, hpan]
  *
  * @return  none
  */
@@ -73,23 +73,26 @@ void Mouse_SendAbsoluteDataToUSB(uint8_t* data) {
 /*********************************************************************
  * @fn      Mouse_HandleRelativeData
  *
- * @brief   Handle relative mouse input from CH9329
+ * @brief   Handle relative mouse input from the CH9329-style frame
  *
  * @param   addr - Device address
  * @param   cmd_code - Command code
- * @param   data - Raw mouse data
- * @param   data_len - Length of data (should be >=5)
+ * @param   data - Raw mouse payload: [hpan/reserved, buttons, dx, dy, wheel]
+ *                 data[0] carries the horizontal pan (AC Pan) in extended
+ *                 frames; legacy senders leave it 0x00 (no pan).
+ * @param   data_len - Length of data (at least 5)
  *
  * @return  none
  */
 void Mouse_HandleRelativeData(uint8_t addr, uint8_t cmd_code, uint8_t* data, uint8_t data_len) {
     if (data_len < 5) return; // Invalid data length
 
-    uint8_t report[4];
-    report[0] = data[1];  // Buttons
+    uint8_t report[MS_REL_REPORT_LEN];
+    report[0] = data[1] & 0x1F;   // Buttons: L/R/M + Button4(Back)/Button5(Forward)
     report[1] = (int8_t)data[2];  // X movement
     report[2] = (int8_t)data[3];  // Y movement
     report[3] = (int8_t)data[4];  // Wheel
+    report[4] = (int8_t)data[0];  // Horizontal pan (AC Pan)
 
     Mouse_SendRelativeDataToUSB(report);
 }
@@ -99,18 +102,20 @@ void Mouse_HandleRelativeData(uint8_t addr, uint8_t cmd_code, uint8_t* data, uin
  * @brief   Builds an EP3 HID report and queues it for USB transmission.
  *          The report format is selected at compile time via EP3_USE_STYLUS:
  *
- *   Without EP3_USE_STYLUS  →  6-byte Generic Desktop Mouse (absolute):
- *     Byte 0: buttons (bit0=L, bit1=R, bit2=M)
+ *   Without EP3_USE_STYLUS  →  7-byte Generic Desktop Mouse (absolute):
+ *     Byte 0: buttons (bit0=L, bit1=R, bit2=M, bit3=Back, bit4=Forward)
  *     Byte 1-2: X uint16 LE  (0~32767)
  *     Byte 3-4: Y uint16 LE  (0~32767)
  *     Byte 5:   wheel int8
+ *     Byte 6:   hpan int8 (AC Pan, from data[0])
  *
  *   With EP3_USE_STYLUS  →  5-byte Digitizer Pen / Stylus:
  *     Byte 0: bit0=Tip Switch (left btn→click), bit1=In Range (always 1)
  *     Byte 1-2: X uint16 LE  (0~32767)
  *     Byte 3-4: Y uint16 LE  (0~32767)
  *
- * @param   data - Raw CH9329 data: [reserved, buttons, x_low, x_high, y_low, y_high, wheel]
+ * @param   data - Raw CH9329 data: [hpan/reserved, buttons, x_low, x_high, y_low, y_high, wheel]
+ *                 data[0] doubles as horizontal pan (0x00 from legacy senders).
  *********************************************************************/
 void Mouse_HandleAbsoluteData(uint8_t addr, uint8_t cmd_code, uint8_t* data, uint8_t data_len) {
     if (data_len < 7) return;
@@ -129,13 +134,14 @@ void Mouse_HandleAbsoluteData(uint8_t addr, uint8_t cmd_code, uint8_t* data, uin
     report[3] = y_hid & 0xFF;
     report[4] = (y_hid >> 8) & 0xFF;
 #else
-    /* 6-byte Generic Desktop Mouse absolute report */
-    report[0] = data[1] & 0x07;             // buttons: L/R/M only
+    /* 7-byte Generic Desktop Mouse absolute report */
+    report[0] = data[1] & 0x1F;             // buttons: L/R/M + Button4(Back)/Button5(Forward)
     report[1] = x_hid & 0xFF;
     report[2] = (x_hid >> 8) & 0xFF;
     report[3] = y_hid & 0xFF;
     report[4] = (y_hid >> 8) & 0xFF;
     report[5] = (int8_t)data[6];            // wheel
+    report[6] = (int8_t)data[0];            // horizontal pan (AC Pan)
 #endif
 
     Mouse_SendAbsoluteDataToUSB(report);

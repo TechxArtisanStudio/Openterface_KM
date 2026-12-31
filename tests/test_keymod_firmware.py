@@ -105,7 +105,7 @@ def build_media(modifier: int = 0) -> bytes:
 def build_abs_mouse(buttons: int = 0, x: int = 0, y: int = 0, wheel: int = 0) -> bytes:
     """Build CH9329 absolute mouse report (cmd 0x04).
 
-    Protocol requires 7 bytes: [reserved][buttons][x_lo][x_hi][y_lo][y_hi][wheel]
+    Protocol requires 7 bytes: [hpan][buttons][x_lo][x_hi][y_lo][y_hi][wheel]
     """
     payload = struct.pack("<BBHHB", 0, buttons & 0x07, x & 0xFFFF, y & 0xFFFF, wheel & 0xFF)
     return build_ch9329(0x00, CH9329_CMD_MS_ABS, payload)
@@ -115,7 +115,7 @@ def build_rel_mouse(buttons: int = 0, dx: int = 0, dy: int = 0, wheel: int = 0) 
     """Build CH9329 relative mouse report (cmd 0x05)."""
     payload = struct.pack(
         "<BBbbB",
-        0,  # reserved
+        0,  # no horizontal pan
         buttons & 0x07,
         dx if dx >= 0 else -((-dx) & 0xFF),
         dy if dy >= 0 else -((-dy) & 0xFF),
@@ -528,7 +528,7 @@ class TestCH9329Protocol:
         frame = build_rel_mouse(3, 0, 0, 0)  # left+right click
         assert frame == bytes.fromhex("57ab00050500030000000f")
         parsed = parse_ch9329(frame)
-        assert parsed["payload"][0] == 0  # reserved
+        assert parsed["payload"][0] == 0  # no horizontal pan
         assert parsed["payload"][1] == 3
 
     # --- USB Work Mode (cmd 0x30) ---

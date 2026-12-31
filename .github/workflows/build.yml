@@ -5,17 +5,21 @@ on:
     branches:
       - main
       - 'feature/*'
+      - 'fix/*'
+  pull_request:
+    branches:
+      - main
   workflow_call:
     inputs:
       enable_ble:
-        description: Enable Bluetooth Low Energy (BLE)
+        description: Force '0' to build every product without Bluetooth; '1' keeps the per-product flags in build/makefile
         required: false
         default: '1'
         type: string
   workflow_dispatch:
     inputs:
       enable_ble:
-        description: Enable Bluetooth Low Energy (BLE)
+        description: Force '0' to build every product without Bluetooth; '1' keeps the per-product flags in build/makefile
         required: false
         default: '1'
         type: choice
@@ -29,7 +33,36 @@ env:
   OUTPUT_DIR: ${{ github.workspace }}\output
   GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
   RISC_COMPILER_VERSION: 8.2.0-3.1.1
-  ENABLE_BLE: ${{ inputs.enable_ble || github.event.inputs.enable_ble || '1' }}
+  # The per-board flag table lives in build/makefile (PRODUCT=kvmgo|minikvm|
+  # keymod-plus|keymod-mini). This is the only knob left here, and it can only
+  # turn BLE off — it never turns BLE on for a product that ships without it.
+  # For push/pull_request events, inputs.enable_ble is undefined, so we only
+  # apply the override for workflow_dispatch/workflow_call events.
+  BLE_OVERRIDE: ${{ (github.event_name == 'workflow_dispatch' || github.event_name == 'workflow_call') && inputs.enable_ble == '0' && ' ENABLE_BLE=0' || '' }}
+  # CI builds the static USB modes. RUNTIME_PROFILES=1 compiles every bridge's
+  # descriptors into every product, which breaks non-NCM modes at compile time
+  # (ENDP3_NCM_RXADDR is guarded by USB_WORK_MODE_BRIDGE_NCM) and overflows the
+  # 64 KB RAM at link time. Runtime USB switching is validated on hardware.
+  PROFILES_OVERRIDE: ' USB_WORK_MODE_RUNTIME_PROFILES=0'
+  # The BLE-Eth tunnel runs over the CDC-NCM bridge, and the keymod-plus step
+  # below pins USB_TRANSPORT=acm-ncm (mode 9: NCM bridge beside the ACM port).
+  # keymod-mini stays on USB_TRANSPORT=ncm (mode 8, NCM only) from the table.
+  # Pinning mode 9 here keeps the CI artifact the shipped image even if the
+  # build/makefile default ever changes.
+  # The shipping KVMGo image is mode 9 (hid_acm_ncm_bridge: target HID + host
+  # CDC-ACM + host CDC-NCM, BLE enabled). The ACM port carries CH9329 control
+  # and the NCM NIC carries the target-side Ethernet bridge. Mode 7
+  # (hid_acm_ecm_bridge) built a target descriptor that contradicted the USBFS
+  # HID endpoints, so the target never enumerated the keyboard/mouse; the CI
+  # step below asserts the resolved mode so a drift in the PRODUCT table fails
+  # the build instead of shipping.
+  KVMGO_MODE: 'USB_WORK_MODE=hid_acm_ncm_bridge \(mode 9\)'
+  # Mini-KVM v1.2 ships the HID + CDC-ACM only image (mode 1, from the
+  # build/makefile PRODUCT table). Its former mode 6 (hid_acm_ecm) composite
+  # exposed an unenumerable descriptor set to the host, so the CI step below
+  # asserts the resolved mode instead of pinning a second copy of it: the
+  # table stays the single source of truth and a drift fails the build job.
+  MINIKVM_MODE: 'USB_WORK_MODE=hid_acm \(mode 1\)'
 
 jobs:
   build:
@@ -37,13 +70,18 @@ jobs:
 
     steps:
     - name: Checkout code
-      uses: actions/checkout@v4
+      uses: actions/checkout@v5
+
+    - name: Set up Python
+      uses: actions/setup-python@v6
+      with:
+        python-version: '3.11'
 
     - name: Create output directory
       run: New-Item -ItemType Directory -Path "${{ env.OUTPUT_DIR }}" -Force
 
     - name: Cache chocolatey packages
-      uses: actions/cache@v4
+      uses: actions/cache@v5
       with:
         path: C:\ProgramData\chocolatey\lib
         key: ${{ runner.os }}-choco-${{ hashFiles('**/build.yml') }}
@@ -56,7 +94,7 @@ jobs:
         echo "C:\\ProgramData\\chocolatey\\bin" >> $GITHUB_PATH
 
     - name: Cache RISC-V compiler
-      uses: actions/cache@v4
+      uses: actions/cache@v5
       id: cache-risc-compiler
       with:
         path: C:\tools\risc-none-embed-gcc
@@ -86,22 +124,47 @@ jobs:
     - name: Build KVMGo (version 1)
       run: |
         echo "Building KVMGo..."
-        echo "Feature flags: ENABLE_BLE=${{ env.ENABLE_BLE }}"
 
         # Build
         cd build
         $env:PATH = "C:\tools\risc-none-embed-gcc\bin;" + $env:PATH
         $env:RISC_COMPILER_PATH = "C:\tools\risc-none-embed-gcc"
         make clean
-        make -j4 ENABLE_BLE=${{ env.ENABLE_BLE }} BOARD_VERSION=1 all
-        riscv-none-embed-objcopy -O binary "openterface-km-firmware.elf" "openterface-km-firmware.bin"
-        riscv-none-embed-size --format=berkeley openterface-km-firmware.elf | Out-File -Encoding ascii openterface-km-firmware.siz
-        if ($LASTEXITCODE -eq 0) {
-          Write-Host "✓ KVMGo build succeeded" -ForegroundColor Green
-        } else {
+        $kvmgo_config = make --no-print-directory PRODUCT=kvmgo show-config
+        $kvmgo_config
+        if ($LASTEXITCODE -ne 0 -or ($kvmgo_config -join "`n") -notmatch '${{ env.KVMGO_MODE }}') {
+          Write-Host "✗ KVMGo must resolve to USB_WORK_MODE=hid_acm_ncm_bridge (mode 9, HID + CDC-ACM + CDC-NCM)" -ForegroundColor Red
+          exit 1
+        }
+        make -j4 PRODUCT=kvmgo${{ env.BLE_OVERRIDE }}${{ env.PROFILES_OVERRIDE }} all
+        if ($LASTEXITCODE -ne 0) {
           Write-Host "✗ KVMGo build failed with exit code $LASTEXITCODE" -ForegroundColor Red
           exit 1
         }
+        # Apply the post-link LL workarounds that build.sh also runs. WCH's
+        # libwchble.a terminates an encrypted link with 0x28 (Instant Passed)
+        # or 0x3d (MIC Failure) without them; the symbols only exist in BLE
+        # images. The scripts fail the step if the expected code moved or the
+        # patch does not verify.
+        $syms = riscv-none-embed-nm "openterface-km-firmware.elf"
+        if ($syms -match ' [Tt] ll_connect_action_in_connintervaltimeout\s*$') {
+          python ..\tools\patch_ll_instant.py "openterface-km-firmware.elf"
+          if ($LASTEXITCODE -ne 0) { Write-Host "✗ patch_ll_instant failed" -ForegroundColor Red; exit 1 }
+          python ..\tools\patch_ll_instant.py --verify "openterface-km-firmware.elf"
+          if ($LASTEXITCODE -ne 0) { Write-Host "✗ patch_ll_instant verify failed" -ForegroundColor Red; exit 1 }
+        }
+        if ($syms -match ' [Tt] ble_ll_rx_dupmic_hook\s*$') {
+          python ..\tools\patch_ll_dupmic.py "openterface-km-firmware.elf"
+          if ($LASTEXITCODE -ne 0) { Write-Host "✗ patch_ll_dupmic failed" -ForegroundColor Red; exit 1 }
+          python ..\tools\patch_ll_dupmic.py --verify "openterface-km-firmware.elf"
+          if ($LASTEXITCODE -ne 0) { Write-Host "✗ patch_ll_dupmic verify failed" -ForegroundColor Red; exit 1 }
+        }
+        # The .hex target ran at link time, before the patches: regenerate it
+        # from the patched ELF so .bin, .hex and .elf all carry the fixes.
+        riscv-none-embed-objcopy -O ihex "openterface-km-firmware.elf" "openterface-km-firmware.hex"
+        riscv-none-embed-objcopy -O binary "openterface-km-firmware.elf" "openterface-km-firmware.bin"
+        riscv-none-embed-size --format=berkeley openterface-km-firmware.elf | Tee-Object -FilePath openterface-km-firmware.siz
+        Write-Host "✓ KVMGo build succeeded" -ForegroundColor Green
 
         # Copy artifact with version suffix to output directory
         Copy-Item "${{ env.BUILD_DIR }}\openterface-km-firmware.hex" "${{ env.OUTPUT_DIR }}\openterface-km-firmware-kvmgo.hex"
@@ -110,25 +173,43 @@ jobs:
         Copy-Item "${{ env.BUILD_DIR }}\openterface-km-firmware.map" "${{ env.OUTPUT_DIR }}\openterface-km-firmware-kvmgo.map"
         Copy-Item "${{ env.BUILD_DIR }}\openterface-km-firmware.siz" "${{ env.OUTPUT_DIR }}\openterface-km-firmware-kvmgo.siz"
 
-    - name: Build Mini-KVM v1.2 (version 2)
+    - name: Build Mini-KVM v1.2 (version 2, HID + CDC-ACM only)
       run: |
-        echo "Building Mini-KVM v1.2..."
-        echo "Feature flags: ENABLE_BLE=${{ env.ENABLE_BLE }}"
+        echo "Building Mini-KVM v1.2 (HID + CDC-ACM only, mode 1)..."
 
         # Build
         cd build
         $env:PATH = "C:\tools\risc-none-embed-gcc\bin;" + $env:PATH
         $env:RISC_COMPILER_PATH = "C:\tools\risc-none-embed-gcc"
         make clean
-        make -j4 ENABLE_BLE=${{ env.ENABLE_BLE }} BOARD_VERSION=2 all
-        riscv-none-embed-objcopy -O binary "openterface-km-firmware.elf" "openterface-km-firmware.bin"
-        riscv-none-embed-size --format=berkeley openterface-km-firmware.elf | Out-File -Encoding ascii openterface-km-firmware.siz
-        if ($LASTEXITCODE -eq 0) {
-          Write-Host "✓ Mini-KVM v1.2 build succeeded" -ForegroundColor Green
-        } else {
+        $minikvm_config = make --no-print-directory PRODUCT=minikvm show-config
+        $minikvm_config
+        if ($LASTEXITCODE -ne 0 -or ($minikvm_config -join "`n") -notmatch '${{ env.MINIKVM_MODE }}') {
+          Write-Host "✗ Mini-KVM v1.2 must resolve to USB_WORK_MODE=hid_acm (mode 1, HID + CDC-ACM only)" -ForegroundColor Red
+          exit 1
+        }
+        make -j4 PRODUCT=minikvm${{ env.BLE_OVERRIDE }}${{ env.PROFILES_OVERRIDE }} all
+        if ($LASTEXITCODE -ne 0) {
           Write-Host "✗ Mini-KVM v1.2 build failed with exit code $LASTEXITCODE" -ForegroundColor Red
           exit 1
         }
+        $syms = riscv-none-embed-nm "openterface-km-firmware.elf"
+        if ($syms -match ' [Tt] ll_connect_action_in_connintervaltimeout\s*$') {
+          python ..\tools\patch_ll_instant.py "openterface-km-firmware.elf"
+          if ($LASTEXITCODE -ne 0) { Write-Host "✗ patch_ll_instant failed" -ForegroundColor Red; exit 1 }
+          python ..\tools\patch_ll_instant.py --verify "openterface-km-firmware.elf"
+          if ($LASTEXITCODE -ne 0) { Write-Host "✗ patch_ll_instant verify failed" -ForegroundColor Red; exit 1 }
+        }
+        if ($syms -match ' [Tt] ble_ll_rx_dupmic_hook\s*$') {
+          python ..\tools\patch_ll_dupmic.py "openterface-km-firmware.elf"
+          if ($LASTEXITCODE -ne 0) { Write-Host "✗ patch_ll_dupmic failed" -ForegroundColor Red; exit 1 }
+          python ..\tools\patch_ll_dupmic.py --verify "openterface-km-firmware.elf"
+          if ($LASTEXITCODE -ne 0) { Write-Host "✗ patch_ll_dupmic verify failed" -ForegroundColor Red; exit 1 }
+        }
+        riscv-none-embed-objcopy -O ihex "openterface-km-firmware.elf" "openterface-km-firmware.hex"
+        riscv-none-embed-objcopy -O binary "openterface-km-firmware.elf" "openterface-km-firmware.bin"
+        riscv-none-embed-size --format=berkeley openterface-km-firmware.elf | Tee-Object -FilePath openterface-km-firmware.siz
+        Write-Host "✓ Mini-KVM v1.2 build succeeded" -ForegroundColor Green
 
         # Copy artifact with version suffix to output directory
         Copy-Item "${{ env.BUILD_DIR }}\openterface-km-firmware.hex" "${{ env.OUTPUT_DIR }}\openterface-km-firmware-mini-kvm.hex"
@@ -140,22 +221,35 @@ jobs:
     - name: Build KeyMod Plus (version 3, external oscillator)
       run: |
         echo "Building KeyMod Plus..."
-        echo "Feature flags: ENABLE_BLE=1, ENABLE_OSCILLATOR=1"
 
         # Build
         cd build
         $env:PATH = "C:\tools\risc-none-embed-gcc\bin;" + $env:PATH
         $env:RISC_COMPILER_PATH = "C:\tools\risc-none-embed-gcc"
         make clean
-        make -j4 ENABLE_BLE=1 ENABLE_OSCILLATOR=1 BOARD_VERSION=3 BLE_NAME=KeyMod all
-        riscv-none-embed-objcopy -O binary "openterface-km-firmware.elf" "openterface-km-firmware.bin"
-        riscv-none-embed-size --format=berkeley openterface-km-firmware.elf | Out-File -Encoding ascii openterface-km-firmware.siz
-        if ($LASTEXITCODE -eq 0) {
-          Write-Host "✓ KeyMod Plus build succeeded" -ForegroundColor Green
-        } else {
+        make --no-print-directory PRODUCT=keymod-plus USB_TRANSPORT=acm-ncm show-config
+        make -j4 PRODUCT=keymod-plus USB_TRANSPORT=acm-ncm${{ env.BLE_OVERRIDE }}${{ env.PROFILES_OVERRIDE }} all
+        if ($LASTEXITCODE -ne 0) {
           Write-Host "✗ KeyMod Plus build failed with exit code $LASTEXITCODE" -ForegroundColor Red
           exit 1
         }
+        $syms = riscv-none-embed-nm "openterface-km-firmware.elf"
+        if ($syms -match ' [Tt] ll_connect_action_in_connintervaltimeout\s*$') {
+          python ..\tools\patch_ll_instant.py "openterface-km-firmware.elf"
+          if ($LASTEXITCODE -ne 0) { Write-Host "✗ patch_ll_instant failed" -ForegroundColor Red; exit 1 }
+          python ..\tools\patch_ll_instant.py --verify "openterface-km-firmware.elf"
+          if ($LASTEXITCODE -ne 0) { Write-Host "✗ patch_ll_instant verify failed" -ForegroundColor Red; exit 1 }
+        }
+        if ($syms -match ' [Tt] ble_ll_rx_dupmic_hook\s*$') {
+          python ..\tools\patch_ll_dupmic.py "openterface-km-firmware.elf"
+          if ($LASTEXITCODE -ne 0) { Write-Host "✗ patch_ll_dupmic failed" -ForegroundColor Red; exit 1 }
+          python ..\tools\patch_ll_dupmic.py --verify "openterface-km-firmware.elf"
+          if ($LASTEXITCODE -ne 0) { Write-Host "✗ patch_ll_dupmic verify failed" -ForegroundColor Red; exit 1 }
+        }
+        riscv-none-embed-objcopy -O ihex "openterface-km-firmware.elf" "openterface-km-firmware.hex"
+        riscv-none-embed-objcopy -O binary "openterface-km-firmware.elf" "openterface-km-firmware.bin"
+        riscv-none-embed-size --format=berkeley openterface-km-firmware.elf | Tee-Object -FilePath openterface-km-firmware.siz
+        Write-Host "✓ KeyMod Plus build succeeded" -ForegroundColor Green
 
         # Copy artifact with version suffix to output directory
         Copy-Item "${{ env.BUILD_DIR }}\openterface-km-firmware.hex" "${{ env.OUTPUT_DIR }}\openterface-km-firmware-keymod-plus.hex"
@@ -167,22 +261,35 @@ jobs:
     - name: Build KeyMod Mini (version 3, internal RC oscillator)
       run: |
         echo "Building KeyMod Mini..."
-        echo "Feature flags: ENABLE_BLE=1, ENABLE_OSCILLATOR=0"
 
         # Build
         cd build
         $env:PATH = "C:\tools\risc-none-embed-gcc\bin;" + $env:PATH
         $env:RISC_COMPILER_PATH = "C:\tools\risc-none-embed-gcc"
         make clean
-        make -j4 ENABLE_BLE=1 ENABLE_OSCILLATOR=0 BOARD_VERSION=3 BLE_NAME=KeyMod all
-        riscv-none-embed-objcopy -O binary "openterface-km-firmware.elf" "openterface-km-firmware.bin"
-        riscv-none-embed-size --format=berkeley openterface-km-firmware.elf | Out-File -Encoding ascii openterface-km-firmware.siz
-        if ($LASTEXITCODE -eq 0) {
-          Write-Host "✓ KeyMod Mini build succeeded" -ForegroundColor Green
-        } else {
+        make --no-print-directory PRODUCT=keymod-mini show-config
+        make -j4 PRODUCT=keymod-mini${{ env.BLE_OVERRIDE }}${{ env.PROFILES_OVERRIDE }} all
+        if ($LASTEXITCODE -ne 0) {
           Write-Host "✗ KeyMod Mini build failed with exit code $LASTEXITCODE" -ForegroundColor Red
           exit 1
         }
+        $syms = riscv-none-embed-nm "openterface-km-firmware.elf"
+        if ($syms -match ' [Tt] ll_connect_action_in_connintervaltimeout\s*$') {
+          python ..\tools\patch_ll_instant.py "openterface-km-firmware.elf"
+          if ($LASTEXITCODE -ne 0) { Write-Host "✗ patch_ll_instant failed" -ForegroundColor Red; exit 1 }
+          python ..\tools\patch_ll_instant.py --verify "openterface-km-firmware.elf"
+          if ($LASTEXITCODE -ne 0) { Write-Host "✗ patch_ll_instant verify failed" -ForegroundColor Red; exit 1 }
+        }
+        if ($syms -match ' [Tt] ble_ll_rx_dupmic_hook\s*$') {
+          python ..\tools\patch_ll_dupmic.py "openterface-km-firmware.elf"
+          if ($LASTEXITCODE -ne 0) { Write-Host "✗ patch_ll_dupmic failed" -ForegroundColor Red; exit 1 }
+          python ..\tools\patch_ll_dupmic.py --verify "openterface-km-firmware.elf"
+          if ($LASTEXITCODE -ne 0) { Write-Host "✗ patch_ll_dupmic verify failed" -ForegroundColor Red; exit 1 }
+        }
+        riscv-none-embed-objcopy -O ihex "openterface-km-firmware.elf" "openterface-km-firmware.hex"
+        riscv-none-embed-objcopy -O binary "openterface-km-firmware.elf" "openterface-km-firmware.bin"
+        riscv-none-embed-size --format=berkeley openterface-km-firmware.elf | Tee-Object -FilePath openterface-km-firmware.siz
+        Write-Host "✓ KeyMod Mini build succeeded" -ForegroundColor Green
 
         # Copy artifact with version suffix to output directory
         Copy-Item "${{ env.BUILD_DIR }}\openterface-km-firmware.hex" "${{ env.OUTPUT_DIR }}\openterface-km-firmware-keymod-mini.hex"
@@ -192,17 +299,23 @@ jobs:
         Copy-Item "${{ env.BUILD_DIR }}\openterface-km-firmware.siz" "${{ env.OUTPUT_DIR }}\openterface-km-firmware-keymod-mini.siz"
 
     - name: Upload KVMGo firmware
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v6
       with:
         name: openterface-km-firmware-kvmgo
         if-no-files-found: error
         retention-days: 7
+        # ELF and MAP ride along so a CI binary can be disassembled and compared
+        # against a local build. GCC 8.2 (CI) and 15.x (bench) have already
+        # diverged in runtime behaviour with identical source, so the bench
+        # needs the symbols to tell the two compilations apart.
         path: |
           ${{ env.OUTPUT_DIR }}\openterface-km-firmware-kvmgo.hex
           ${{ env.OUTPUT_DIR }}\openterface-km-firmware-kvmgo.bin
+          ${{ env.OUTPUT_DIR }}\openterface-km-firmware-kvmgo.elf
+          ${{ env.OUTPUT_DIR }}\openterface-km-firmware-kvmgo.map
 
     - name: Upload Mini-KVM v1.2 firmware
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v6
       with:
         name: openterface-km-firmware-mini-kvm-v1.2
         if-no-files-found: error
@@ -210,9 +323,11 @@ jobs:
         path: |
           ${{ env.OUTPUT_DIR }}\openterface-km-firmware-mini-kvm.hex
           ${{ env.OUTPUT_DIR }}\openterface-km-firmware-mini-kvm.bin
+          ${{ env.OUTPUT_DIR }}\openterface-km-firmware-mini-kvm.elf
+          ${{ env.OUTPUT_DIR }}\openterface-km-firmware-mini-kvm.map
 
     - name: Upload KeyMod Plus firmware (external oscillator)
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v6
       with:
         name: openterface-km-firmware-keymod-plus
         if-no-files-found: error
@@ -220,9 +335,11 @@ jobs:
         path: |
           ${{ env.OUTPUT_DIR }}\openterface-km-firmware-keymod-plus.hex
           ${{ env.OUTPUT_DIR }}\openterface-km-firmware-keymod-plus.bin
+          ${{ env.OUTPUT_DIR }}\openterface-km-firmware-keymod-plus.elf
+          ${{ env.OUTPUT_DIR }}\openterface-km-firmware-keymod-plus.map
 
     - name: Upload KeyMod Mini firmware (internal RC oscillator)
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v6
       with:
         name: openterface-km-firmware-keymod-mini
         if-no-files-found: error
@@ -230,4 +347,31 @@ jobs:
         path: |
           ${{ env.OUTPUT_DIR }}\openterface-km-firmware-keymod-mini.hex
           ${{ env.OUTPUT_DIR }}\openterface-km-firmware-keymod-mini.bin
+          ${{ env.OUTPUT_DIR }}\openterface-km-firmware-keymod-mini.elf
+          ${{ env.OUTPUT_DIR }}\openterface-km-firmware-keymod-mini.map
 
+  # Hardware-free part of the regression suite: the receive-window pricing
+  # tables in docs/ble-eth-receive-window.md against the formula, for every
+  # segment size the bench has produced. It needs no board, no ssh and no
+  # network, so it belongs on every push — it catches the one class of change
+  # that silently re-prices the window (see tests/regression/README.md).
+  #
+  # The `ble` and `ncm` layers need the physical bench and are run by hand:
+  #   python tests/run_regression.py --layer all --with-legacy
+  formula:
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v5
+
+    - name: Set up Python
+      uses: actions/setup-python@v6
+      with:
+        python-version: '3.11'
+
+    - name: Install test dependencies
+      run: pip install -r tests/requirements.txt
+
+    - name: Window tables vs formula
+      run: python -m pytest tests/regression -m formula -q

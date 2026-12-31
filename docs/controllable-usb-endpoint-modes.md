@@ -23,7 +23,50 @@ Build one firmware architecture that can expose one of several paired USB person
    - Host side: CDC ECM
    - Bridge: Ethernet frame bridge
 
-The static build profiles are implemented for all four modes. The runtime-capable image is the Mode 4 build: it can boot into stored Mode 1, Mode 2, Mode 3, or Mode 4 by selecting active descriptors, endpoints, class request handlers, and bridge polling at startup. Mode 2 adds UAC to the runtime binary, so this image is larger and uses more RAM than the non-UAC runtime build.
+> **Update 2026-12-28 — eight modes, runtime switching is the default.**
+> The mode set has grown from four to eight and the runtime image is no longer
+> tied to Mode 4:
+>
+> | Mode | Build name | Target (USBFS) | Host (USBLIB) | Bridge |
+> | --- | --- | --- | --- | --- |
+> | 1 | `hid_acm` | HID | CDC ACM | none |
+> | 2 | `hid_uac_acm` | HID + UAC | CDC ACM + UAC (static: + MIDI on EP6) | UAC audio |
+> | 3 | `hid_acm_bridge` | HID + CDC ACM | CDC ACM | ACM bytes |
+> | 4 | `hid_ecm_bridge` | HID + CDC ECM | CDC ECM | ECM frames |
+> | 5 | `hid_uac_ecm` | HID + UAC + CDC ECM (IF7/IF8) | UAC + CDC ECM | UAC audio + ECM frames |
+> | 6 | `hid_acm_ecm` | HID + CDC ECM | CDC ACM + CDC ECM | ECM frames (ACM local CH9329 only) |
+> | 7 | `hid_acm_ecm_bridge` | HID + CDC ECM (IF4/IF5, EP5+EP7) | CDC ACM + CDC ECM (EP2/EP6) | ACM bytes + ECM frames |
+> | 8 | `hid_ncm_bridge` | HID + CDC-NCM (IF4/IF5, EP6+EP5/EP7) | CDC-NCM (IF0/IF1, EP5+EP3/EP4) | NCM NTB-16 frames |
+>
+> `USB_WORK_MODE_RUNTIME_PROFILES` defaults to **0** (`build/makefile`,
+> `build.sh`, `tools/build_firmware.sh`, matching CI), so a default image is a
+> static single-mode build (mode 9, HID + CDC-ACM + CDC-NCM, for
+> `keymod-plus`/`keymod-plus-beta`; mode 8 for `keymod-mini`). Passing
+> `USB_WORK_MODE_RUNTIME_PROFILES=1` with a base mode 1–8 compiles all eight
+> modes into one image that can boot any stored mode 1–8 after a `0x30` write +
+> reboot (capability mask `0x1FE`); mode 9 is static-only (`#error` with `=1`).
+> `build/makefile` then selects `HAL/Link_overlay.ld` (overlay lanes from
+> `APP/include/ram_lanes.h`). Measured runtime image (compiled mode 8,
+> keymod-plus, 2026-12-29, GCC 15.2): 269,236 B flash, 62,628 B / 63,488 B RAM,
+> 860 B stack headroom. Verified on the bench
+> 2026-12-28: runtime image cycled through modes 1–8 (descriptors, UAC 440 Hz
+> H→T and 880 Hz T→H, ACM bridge, ECM/NCM ping + echo, MIDI on static mode 2);
+> static builds for modes 2, 3, 5 re-verified after the final cleanup. See
+> `docs/cdc-ecm-vs-cdc-ncm.md` §6 for the six blockers that were fixed and
+> `docs/usb-endpoint-map-mode7.md` / `mode8.md` for the endpoint maps.
+>
+> Notes for the older text below: the "runtime-capable Mode 4 image" sections
+> describe the original 4-mode prototype (capability `0x1E`); the same
+> mechanism now covers modes 1–8. Mode 5's target ECM uses IF7/IF8 (not the
+> shifted EP8/EP9 the old planning note worried about). Host UAC modes (2, 5)
+> use a compact host PMA map selected by `USBD_PMA_HOST_UAC()` and a 32-byte
+> host EP0 in the runtime image.
+
+The original four static profiles were the first cut of this design; the
+runtime image started as the Mode 4 build and could boot stored Modes 1–4 by
+selecting active descriptors, endpoints, class request handlers, and bridge
+polling at startup. Mode 2 adds UAC to the runtime binary, so this image is
+larger and uses more RAM than the non-UAC runtime build.
 
 For flash, ROM, SRAM, stack, heap, and persistent config-page details, see `docs/internal-memory-usage.md`.
 
@@ -99,6 +142,16 @@ Supported values:
 | `hid_uac_acm` | `2` | Mode 2 |
 | `hid_acm_bridge` | `3` | Mode 3 |
 | `hid_ecm_bridge` | `4` | Mode 4 |
+| `hid_uac_ecm` | `5` | Mode 5 (HID + UAC + ECM; static build only passes `RUNTIME_PROFILES=0`) |
+| `hid_acm_ecm` | `6` | Mode 6 (host ACM + host ECM + target ECM) |
+| `hid_acm_ecm_bridge` | `7` | Mode 7 (host ACM + host ECM + target ECM bridge; `--ecm` for keymod-plus) |
+| `hid_ncm_bridge` | `8` | Mode 8 (host NCM + target NCM bridge; keymod-mini default) |
+| `hid_acm_ncm_bridge` | `9` | Mode 9 (HID + host CDC-ACM + host/target NCM; keymod-plus/-beta and kvmgo default, static only) |
+
+`USB_WORK_MODE_RUNTIME_PROFILES` defaults to 0, so the value above is the only
+mode the image carries. Pass `USB_WORK_MODE_RUNTIME_PROFILES=1` for a runtime
+image: the value above is then the *compiled* mode / default personality and
+the active mode can be any of 1–8 if a valid stored record exists.
 
 The mode layer should derive feature flags from the selected work mode:
 
@@ -129,7 +182,11 @@ In a normal static build these match the selected mode. In the Mode 4 runtime-ca
 
 ## Runtime-Capable Mode 4 Image
 
-`USB_WORK_MODE_RUNTIME_PROFILES` is currently enabled only when building `hid_ecm_bridge` / numeric Mode 4. That image supports these stored runtime modes:
+`USB_WORK_MODE_RUNTIME_PROFILES=1` is an opt-in runtime image (base mode 1–8);
+the table below shows the original Mode 4 runtime image's four stored modes. In
+the current runtime image (base mode 8, `--ncm --make-arg
+USB_WORK_MODE_RUNTIME_PROFILES=1`) modes 5–8 are also selectable; the full mode
+map is the table at the top of this document.
 
 | Stored mode | Active target profile | Active host profile | Bridge |
 | --- | --- | --- | --- |
@@ -138,7 +195,8 @@ In a normal static build these match the selected mode. In the Mode 4 runtime-ca
 | Mode 3 | HID + CDC ACM | CDC ACM | ACM byte bridge |
 | Mode 4 | HID + CDC ECM | CDC ECM | ECM frame bridge |
 
-Expected HID Feature report capability mask for this image is `0x0000001E`, which is bits 1, 2, 3, and 4.
+The original four-mode runtime image reported capability mask `0x0000001E`
+(bits 1–4). The current runtime image reports `0x000001FE` (bits 1–8).
 
 Mode changes are persistent but take effect after reset or replug because USB descriptors are selected during enumeration:
 
@@ -331,7 +389,13 @@ Functional test levels:
 | Mode 2 | build `USB_WORK_MODE=hid_uac_acm` | target HID + audio, host COM + audio | existing UAC bridge test |
 | Mode 3 | build `USB_WORK_MODE=hid_acm_bridge` | target COM, host COM | `tests/test_acm_bridge_windows.ps1` |
 | Mode 4 | build `USB_WORK_MODE=hid_ecm_bridge` | target ECM, host ECM | Ethernet frame bridge |
+| Mode 5 | build `USB_WORK_MODE=hid_uac_ecm` | target HID + audio + ECM, host ECM + audio | UAC 440/880 Hz both directions + ECM ping/echo |
+| Mode 6 | build `USB_WORK_MODE=hid_acm_ecm` | target HID + ECM, host ACM + ECM | ECM ping/echo, host COM for CH9329 |
+| Mode 7 | build `USB_WORK_MODE=hid_acm_ecm_bridge` (`build.sh --ecm`) | target HID + ECM (IF4/IF5), host ACM + ECM | ACM bridge + ECM ping/echo |
+| Mode 8 | build `USB_WORK_MODE=hid_ncm_bridge` (`build.sh --ncm`) | target HID + NCM, host NCM | NCM ping + echo (256 KiB byte-exact) |
+| Mode 9 | build `USB_WORK_MODE=hid_acm_ncm_bridge` (default for keymod-plus/-beta, kvmgo) | target HID + NCM, host CDC-ACM + NCM | HID + CDC-ACM COM port + NCM ping/echo |
 | Runtime Mode 4 image | build `USB_WORK_MODE=hid_ecm_bridge` | stored modes 1/2/3/4 select different descriptors after reset | `tests/test_usb_mode_switch_matrix_windows.py --functional-tests smoke`, `--control-path ch9329` from CDC ACM source modes, Mode 3 serial bridge, Mode 2 audio diagnostic, ECM-capable host for Mode 4 |
+| Runtime image (opt-in) | `USB_TRANSPORT=ncm USB_WORK_MODE_RUNTIME_PROFILES=1` (compiled mode 8) | stored modes 1–8 select different descriptors after reset, capability `0x1FE` | Linux bench 2026-12-28: M1/M2 UAC 440/880 Hz, M3 ACM bridge 64/1024 B, M4–M7 ping + 128–256 KiB echo, M5 ECM + UAC together, M8 ping + 256 KiB echo 0.36 MB/s |
 
 ## Risks
 

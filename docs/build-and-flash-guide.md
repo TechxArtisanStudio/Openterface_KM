@@ -217,6 +217,29 @@ The script will:
 3. Flash firmware from `output/` directory
 4. Reset device after flashing
 
+### Dev Kit Control Board Flash (Linux and macOS)
+
+The Openterface Dev Kit includes a control board that manages the target's BOOT and power pins, so `ctrl_board.py` can run the whole cycle for you:
+
+```bash
+# From project root
+cd /path/to/Openterface_KM
+
+# Full flash cycle (build + flash + verify)
+python3 tools/ctrl_board.py flash build/openterface-km-firmware-keymod-plus-beta.bin
+
+# Step-by-step
+python3 tools/ctrl_board.py isp on      # Enter ISP mode (BOOT HIGH + power cycle)
+~/.cargo/bin/wchisp flash firmware.bin  # Flash
+python3 tools/ctrl_board.py isp off     # Exit ISP mode (BOOT LOW + power cycle)
+python3 tools/ctrl_board.py verify      # Verify via USB
+python3 tools/verify_firmware.py        # Verify via CMD_GET_INFO
+```
+
+The control board handles all BOOT pin and power sequencing automatically via USB serial commands (460800 baud).
+
+This helper is Linux-only: it discovers the port with `udevadm`, checks ISP/run state with `lsusb`, and calls `/home/bbot/.cargo/bin/wchisp`. On macOS, see [build-on-mac.md](build-on-mac.md#flashing-with-the-dev-kit-control-board-on-macos) for the same sequence driven by hand.
+
 ### Flash Options
 
 ```bash

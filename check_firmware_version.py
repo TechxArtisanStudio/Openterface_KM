@@ -75,10 +75,10 @@ def send_get_info_command(port='/dev/tty.usbmodem211201', baudrate=9600):
                     print(f"  Firmware version: {firmware_version} (0x{firmware_version:02X})")
 
                     # Check if this is the expected version
-                    if firmware_version == 0x05:
+                    if firmware_version == 0x06:
                         print(f"\n✅ Firmware version confirmed: 0x{firmware_version:02X} (latest)")
                     else:
-                        print(f"\n⚠️  Firmware version: 0x{firmware_version:02X} (expected 0x05)")
+                        print(f"\n⚠️  Firmware version: 0x{firmware_version:02X} (expected 0x06)")
 
                     ser.close()
                     return True

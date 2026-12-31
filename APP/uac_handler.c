@@ -29,6 +29,7 @@
 #include "ch32v20x_usbfs_device.h"   /* USBFS_EP5_Buf, USBFS_EP6_Buf, USBFSD */
 #include "usb_lib.h"                  /* USBD SetEP helpers                    */
 #include "usb_conf.h"                 /* ENDP4_ISO_TXADDR, ENDP2_ISO_RXADDR    */
+#include "include/ram_lanes.h"
 #include <string.h>
 
 /* ── global UAC state ─────────────────────────────────────────────────────── */
@@ -59,7 +60,7 @@ UAC_State_t g_uac_state;
 #define UAC_T2H_HIGH_WATER  (UAC_T2H_FIFO_FRAMES - 1u)
 
 /* ── Host→Target bridge  (USBD EP2 OUT → USBFS EP5 IN) ────────────────────── */
-static uint8_t          g_h2t_buf[UAC_H2T_FIFO_FRAMES * UAC_ISO_PACKET_SIZE];
+static RAM_LANE_UAC uint8_t g_h2t_buf[UAC_H2T_FIFO_FRAMES * UAC_ISO_PACKET_SIZE];
 static volatile uint8_t g_h2t_wr = 0;
 static volatile uint8_t g_h2t_rd = 0;
 static volatile uint8_t g_h2t_started = 0;
@@ -74,7 +75,7 @@ static volatile uint8_t  g_h2t_ep2_pong = 0;
 
 /* ── Target→Host bridge  (USBFS EP6 OUT → USBD EP4 IN) ───────────────────── */
 /* Buffer size = UAC_T2H_FIFO_FRAMES × UAC_USBD_ISO_PACKET_SIZE (scales with define) */
-static uint8_t          g_t2h_buf[UAC_T2H_FIFO_FRAMES * UAC_USBD_ISO_PACKET_SIZE];
+static RAM_LANE_UAC uint8_t g_t2h_buf[UAC_T2H_FIFO_FRAMES * UAC_USBD_ISO_PACKET_SIZE];
 static volatile uint8_t g_t2h_wr = 0;
 static volatile uint8_t g_t2h_rd = 0;
 static volatile uint8_t g_t2h_started = 0;
@@ -365,7 +366,15 @@ void UAC_USBFS_EP6_RxDone(uint16_t len)
     if (len == 0)
         return;
 
-    const uint8_t *src = USBFS_EP6_Buf;
+    /* Mode 5 (Target UAC + Target ECM): the EP6 RX DMA target is
+     * EP6_DatabufHD (+0..63 holds the ISO OUT frame, +64..127 the Target ECM
+     * notification TX).  USBFS_EP6_Buf is only the DMA target when target UAC
+     * runs without target ECM (mode 2).  Reading the wrong buffer left the
+     * Target -> Host audio direction permanently silent in mode 5. */
+    extern UINT8 EP6_DatabufHD[64 + 64];
+    const uint8_t *src = (USB_ModeConfig_ActiveModeHasTargetUac() &&
+                          USB_ModeConfig_ActiveModeHasTargetCdcEcm())
+                         ? EP6_DatabufHD : USBFS_EP6_Buf;
 
 #if UAC_TEST_TARGET_LOOPBACK
     if (len >= UAC_ISO_PACKET_SIZE) {

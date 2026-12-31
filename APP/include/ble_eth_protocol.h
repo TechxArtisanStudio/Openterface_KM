@@ -38,7 +38,11 @@ extern "C" {
 #define BLE_ETH_FRAME_HEAD2       0xABU
 #define BLE_ETH_FRAME_MIN_LEN     6U    /* head1+head2+addr+cmd+len+csum */
 #define BLE_ETH_FRAME_HEAD_LEN    5U    /* bytes before payload */
-#define BLE_ETH_MAX_PAYLOAD_LEN   249U  /* max payload in one 255-byte notification */
+/* Max payload of one frame. Keeping the whole frame (payload + 6 bytes of
+ * header/checksum) inside one notification is what makes the difference: a
+ * 255-byte frame had to be split into 244 + 11 bytes, so every 246-byte
+ * fragment cost two BLE connection events in each direction. */
+#define BLE_ETH_MAX_PAYLOAD_LEN   249U  /* protocol limit; TX is chunked at 244 B by the notify pump */
 
 /* ======================== Status Codes =================================== */
 
@@ -51,6 +55,8 @@ extern "C" {
 #define BLE_ETH_STATUS_FRAME_ERR    0xE6U
 #define BLE_ETH_STATUS_CONN_FULL    0xE7U
 #define BLE_ETH_STATUS_NO_ROUTE     0xE8U
+#define BLE_ETH_STATUS_INTERNAL_ERR 0xE9U
+#define BLE_ETH_STATUS_DENIED       0xEAU
 
 /* ======================== Commands =======================================
  *
@@ -65,6 +71,10 @@ extern "C" {
 #define BLE_ETH_CMD_PING          0x1EU  /* Echo/ping test (no network) */
 #define BLE_ETH_CMD_SET_DEFAULT   0x20U  /* Set default target IP/port */
 #define BLE_ETH_CMD_GET_DEFAULT   0x21U  /* Get default target IP/port */
+#define BLE_ETH_CMD_SET_ECM_IP    0x22U  /* Set ECM IP configuration */
+#define BLE_ETH_CMD_GET_ECM_IP    0x23U  /* Get ECM IP configuration */
+#define BLE_ETH_CMD_NET_PING      0x24U  /* ICMP echo to an IP over the ECM link */
+#define BLE_ETH_CMD_PORTAL        0x25U  /* HID portal launcher control */
 
 /* Response / push commands */
 #define BLE_ETH_CMD_CONNECT_RESP  0x90U  /* Connect response (0x10 | 0x80) */
@@ -76,6 +86,10 @@ extern "C" {
 #define BLE_ETH_CMD_PONG          0x9EU  /* Ping response (echo) */
 #define BLE_ETH_CMD_SET_DEFAULT_RESP 0xA0U  /* Set default response */
 #define BLE_ETH_CMD_GET_DEFAULT_RESP 0xA1U  /* Get default response */
+#define BLE_ETH_CMD_SET_ECM_IP_RESP  0xA2U  /* Set ECM IP response */
+#define BLE_ETH_CMD_GET_ECM_IP_RESP  0xA3U  /* Get ECM IP response */
+#define BLE_ETH_CMD_NET_PING_RESP    0xA4U  /* ICMP ping summary (0x24 | 0x80) */
+#define BLE_ETH_CMD_PORTAL_RESP      0xA5U  /* Portal launcher response */
 #define BLE_ETH_CMD_ERROR         0xD0U  /* Generic error (cmd | 0xC0) */
 
 /* ======================== Default Target Configuration =================== */
@@ -84,7 +98,7 @@ extern "C" {
  * These are used for auto-connect on BLE link-up.
  */
 #ifndef BLE_ETH_DEFAULT_TARGET_IP
-#define BLE_ETH_DEFAULT_TARGET_IP       { 192, 168, 11, 1 }
+#define BLE_ETH_DEFAULT_TARGET_IP       { 192, 168, 11, 2 }
 #endif
 
 #ifndef BLE_ETH_DEFAULT_TARGET_PORT
@@ -121,6 +135,7 @@ extern "C" {
 
 #define BLE_ETH_FRAG_MORE        0x80U  /* bit 7: more fragments follow */
 #define BLE_ETH_FRAG_FIRST       0x40U  /* bit 6: this is the first fragment */
+#define BLE_ETH_FRAG_RETRANS     0x20U  /* bit 5: host retransmission marker */
 #define BLE_ETH_FRAG_COUNT_MASK  0x0FU  /* bits 3-0: total fragment count */
 
 #define BLE_ETH_FRAG_HEADER_LEN  3U     /* frag_flags + seq + conn_id */
@@ -203,6 +218,34 @@ extern "C" {
 #define BLE_ETH_FEAT_SSH_OPT       0x02U
 #define BLE_ETH_FEAT_DATA_ACK_META 0x04U
 #define BLE_ETH_FEAT_DATA_ACK_WINDOW 0x08U
+#define BLE_ETH_FEAT_ICMP_PING     0x10U
+
+/* ======================== ICMP Ping Payload ==============================
+ *
+ *  BLE_ETH_CMD_NET_PING request payload:
+ *    [0..3] : destination IP address (4 bytes, big-endian)
+ *    [4]    : echo count (1..BLE_ETH_NET_PING_MAX_COUNT; 0 selects the default)
+ *
+ *  The device paces one echo per second, mirroring the system ping interval,
+ *  and keeps a single echo in flight. The reply is sent once every echo has
+ *  either been answered or timed out, so the host should allow
+ *  (count + 1) seconds before treating the request as lost.
+ *
+ *  BLE_ETH_CMD_NET_PING_RESP payload (5 bytes):
+ *    [0]   : status — SUCCESS if any echo was answered, else TIMEOUT /
+ *            PARAM_ERR / NO_ROUTE
+ *    [1]   : echoes sent
+ *    [2]   : echoes answered
+ *    [3..4]: mean round-trip time in milliseconds (big-endian, 0 if none)
+ *
+ *  The ping occupies a connection slot for its lifetime, so it competes with
+ *  CONNECT tunnels for the BLE_ETH_MAX_CONNECTIONS entries.
+ */
+
+#define BLE_ETH_NET_PING_PAYLOAD_LEN     5U
+#define BLE_ETH_NET_PING_RESP_LEN        5U
+#define BLE_ETH_NET_PING_MAX_COUNT       50U
+#define BLE_ETH_NET_PING_DEFAULT_COUNT   4U
 
 /* ======================== Parser State =================================== */
 
@@ -248,10 +291,23 @@ typedef struct {
     uint32_t remote_seq;          /* next seq from target */
     uint32_t remote_ack;          /* ack we expect target to send */
     uint16_t local_port;          /* source port for ECM frames */
+    uint16_t remote_mss;          /* MSS the target advertised in its SYN-ACK */
     uint8_t  target_mac[6];       /* Resolved target MAC via ARP */
     uint16_t arp_timeout_ticks;   /* ARP resolution countdown */
     uint8_t  syn_retries_left;    /* TCP SYN retries before connect timeout */
     uint8_t  peer_addr;           /* BLE protocol address from CONNECT */
+    /* ICMP echo state for BLE_ETH_CMD_NET_PING. The slot reuses the ARP and
+     * timeout machinery above, so tcp_state carries a second meaning here:
+     * ARP_PENDING = resolving the target MAC, SYN_SENT = an echo is in flight. */
+    uint8_t  is_icmp;             /* slot is a ping, not a TCP tunnel */
+    uint8_t  icmp_awaiting;       /* outstanding echo not yet answered */
+    uint8_t  icmp_sent;           /* echoes transmitted */
+    uint8_t  icmp_recv;           /* echo replies matched */
+    uint16_t icmp_ident;          /* ICMP id, unique per ping request */
+    uint16_t icmp_seq;            /* seq of the outstanding echo */
+    uint16_t icmp_remaining;      /* echoes still to send after this one */
+    uint32_t icmp_tx_tick_ms;     /* systick_ms when the echo left the device */
+    uint32_t icmp_rtt_sum_ms;     /* accumulated for the mean in the reply */
 } ble_eth_conn_t;
 
 /* ======================== Parser Context ================================= */
@@ -266,7 +322,7 @@ typedef struct {
 /* ======================== Reassembly Context ============================= */
 
 typedef struct {
-    uint8_t  data[1536];                 /* max reassembled buffer (~6 x 247) */
+    uint8_t  data[1664];                 /* 7 x 235-byte fragments (one MSS 1460 segment) */
     uint16_t total_len;
     uint16_t received_len;
     uint8_t  conn_id;
@@ -287,6 +343,7 @@ typedef struct {
     uint32_t frag_reassembly_bytes;
     uint32_t tx_ack_sent;
     uint32_t tx_queue_full_drop;
+    uint32_t tx_ack_queue_drop;
 
     /* Frame-level integrity / parser diagnostics */
     uint32_t frame_rx_total;
@@ -331,13 +388,19 @@ typedef void (*ble_eth_event_cb_t)(ble_eth_evt_t *evt);
 
 /* ======================== API ============================================ */
 
-#if USB_WORK_MODE_BRIDGE_ECM
+#if USB_WORK_MODE_BRIDGE_TUNNEL
 
 /**
  * @brief Initialize the BLE-Eth protocol parser and connection table.
  * @param event_cb  Callback for protocol events (may be NULL).
  */
 void BLE_Eth_Init(ble_eth_event_cb_t event_cb);
+
+/**
+ * @brief Refresh the target-side source IP used for tunneled TCP/ARP frames
+ *        from the ECM IP configuration. Call after the config changes.
+ */
+void BLE_Eth_UpdateIPConfig(void);
 
 /**
  * @brief Feed received BLE bytes into the frame parser.
@@ -435,6 +498,19 @@ bool BLE_Eth_PushTargetData(uint8_t conn_id, const uint8_t *data, uint16_t len);
 uint16_t BLE_Eth_GetNextTxChunk(uint8_t *buf, uint16_t max_len);
 
 /**
+ * @brief Advance the delayed-ACK state machine. Call once per TX pump pass.
+ *        Releases a held ACK when its message completed or the hold expired.
+ * @param now_ms Monotonic time in milliseconds.
+ */
+void BLE_Eth_PumpTick(uint32_t now_ms);
+
+/**
+ * @brief True while a success ACK is held to let later fragments merge into it.
+ *        The pump should arm itself to run again after a short delay.
+ */
+bool BLE_Eth_AckHeld(void);
+
+/**
  * @brief Consume bytes returned by BLE_Eth_GetNextTxChunk after notify success.
  * @param len Number of bytes accepted by the BLE stack.
  */
@@ -446,10 +522,32 @@ void BLE_Eth_ConsumeTxChunk(uint16_t len);
 void BLE_Eth_ResetParser(void);
 
 /**
+ * @brief Tear down all tunnels after the BLE link is lost.
+ *        Clears the parser, TX queue and all connection state. No
+ *        notifications are queued because the link is already gone.
+ */
+void BLE_Eth_OnLinkLost(void);
+
+/**
+ * @brief Close all active tunnels and notify the BLE host with CONN_CLOSED.
+ *        Sends a TCP RST to the target for established connections so the
+ *        target does not keep half-open sockets. Used before target-side USB
+ *        re-enumeration, which invalidates every tunnel.
+ * @param status Status byte carried in the CONN_CLOSED payload.
+ */
+void BLE_Eth_ResetAllTunnels(uint8_t status);
+
+/**
+ * @brief ECM TX callback. Returns 1 when the frame was accepted by the ECM
+ *        bridge queue, 0 when it was dropped (queue full / bridge inactive).
+ */
+typedef uint8_t (*ble_eth_ecm_tx_cb_t)(const uint8_t *data, uint16_t len);
+
+/**
  * @brief Set the ECM TX callback for sending Ethernet frames to the host.
  *        Called internally during initialization.
  */
-void BLE_Eth_SetEcmtxCb(void (*cb)(const uint8_t *data, uint16_t len));
+void BLE_Eth_SetEcmtxCb(ble_eth_ecm_tx_cb_t cb);
 
 /**
  * @brief Send TCP data through an active tunnel, wrapped in Ethernet/IPv4/TCP.
@@ -521,15 +619,37 @@ bool BLE_Eth_PeriodicTick(void);
  * @brief Read a snapshot of protocol reliability counters.
  */
 void BLE_Eth_GetReliabilityStats(ble_eth_reliability_stats_t *out_stats);
+void BLE_Eth_GetDebugStats(uint8_t *out, uint16_t max_len, uint16_t *out_len);
+void BLE_Eth_GetConnSnapshot(uint8_t *out, uint16_t max_len, uint16_t *out_len);
+void BLE_Eth_GetUplinkStats(uint8_t *out, uint16_t max_len, uint16_t *out_len);
+
+/**
+ * @brief TX timing snapshot (0x33/0x16, 32 B) and its histograms (0x33/0x17,
+ *        38 B). Everything is measured on the device as a difference between
+ *        two events -- there is no UART output and no raw timestamp in the
+ *        frame. 0x33/0x18 calls BLE_Eth_ResetTxTimingStats().
+ */
+void BLE_Eth_GetTxTimingStats(uint8_t *out, uint16_t max_len, uint16_t *out_len);
+void BLE_Eth_GetTxTimingHist(uint8_t *out, uint16_t max_len, uint16_t *out_len);
+void BLE_Eth_ResetTxTimingStats(void);
+
+/**
+ * @brief TCP receive window the device advertises to the target (0x33/0x19,
+ *        32 B): last/min/max window, advert and ACK counts, how many adverts
+ *        were below one MSS or clamped to the floor, and the total/longest
+ *        span spent throttled. Cleared by 0x33/0x18 with the TX counters.
+ */
+void BLE_Eth_GetTcpWindowStats(uint8_t *out, uint16_t max_len, uint16_t *out_len);
 
 /**
  * @brief Reset protocol reliability counters.
  */
 void BLE_Eth_ResetReliabilityStats(void);
 
-#else /* !USB_WORK_MODE_BRIDGE_ECM — stub out all BLE-Eth API as no-ops */
+#else /* !USB_WORK_MODE_BRIDGE_TUNNEL — stub out all BLE-Eth API as no-ops */
 
 #define BLE_Eth_Init(cb)                            ((void)0)
+#define BLE_Eth_UpdateIPConfig()                    ((void)0)
 #define BLE_Eth_Parse(data, len)                    ((void)0)
 #define BLE_Eth_BuildConnect(buf, ip, port)         (0U)
 #define BLE_Eth_BuildDisconnect(buf, id)            (0U)
@@ -541,8 +661,12 @@ void BLE_Eth_ResetReliabilityStats(void);
 #define BLE_Eth_FreeConnection(id)                  ((void)0)
 #define BLE_Eth_PushTargetData(id, data, len)       (false)
 #define BLE_Eth_GetNextTxChunk(buf, max)            (0U)
+#define BLE_Eth_PumpTick(now_ms)                    ((void)0)
+#define BLE_Eth_AckHeld()                           (false)
 #define BLE_Eth_ConsumeTxChunk(len)                 ((void)0)
 #define BLE_Eth_ResetParser()                       ((void)0)
+#define BLE_Eth_OnLinkLost()                        ((void)0)
+#define BLE_Eth_ResetAllTunnels(status)             ((void)0)
 #define BLE_Eth_SetEcmtxCb(cb)                      ((void)0)
 #define BLE_Eth_SendDataToEth(id, data, len)        ((void)0)
 #define BLE_Eth_HandleTargetFrame(frame, len)       (false)
@@ -554,8 +678,15 @@ void BLE_Eth_ResetReliabilityStats(void);
 #define BLE_Eth_PeriodicTick()                      (false)
 #define BLE_Eth_GetReliabilityStats(out)            ((void)0)
 #define BLE_Eth_ResetReliabilityStats()             ((void)0)
+#define BLE_Eth_GetDebugStats(out, max, len)        ((void)0)
+#define BLE_Eth_GetConnSnapshot(out, max, len)      ((void)0)
+#define BLE_Eth_GetTxTimingStats(out, max, len)     ((void)0)
+#define BLE_Eth_GetTxTimingHist(out, max, len)      ((void)0)
+#define BLE_Eth_ResetTxTimingStats()                ((void)0)
+#define BLE_Eth_GetTcpWindowStats(out, max, len)    ((void)0)
+#define BLE_Eth_GetUplinkStats(out, max, len)       ((void)0)
 
-#endif /* USB_WORK_MODE_BRIDGE_ECM */
+#endif /* USB_WORK_MODE_BRIDGE_TUNNEL */
 
 #ifdef __cplusplus
 }

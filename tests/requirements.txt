@@ -1,0 +1,11 @@
+# Dependencies for tests/regression (and the older script-style tests in tests/).
+#
+#   python -m venv .venv
+#   ./.venv/bin/pip install -r tests/requirements.txt
+#
+# `formula` tests need only pytest + pytest-asyncio; the `ble`/`ncm` layers add
+# bleak (and pyserial, which tests/conftest.py imports unconditionally).
+pyserial>=3.5
+bleak>=0.21.0
+pytest>=8.0
+pytest-asyncio>=0.23

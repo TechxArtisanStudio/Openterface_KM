@@ -161,12 +161,19 @@ fi
 
 # Enable BLE, board version and BLE name from env (override at call time).
 # Defaults: BOARD_VERSION=1 (KVMGo), ENABLE_BLE=1, ENABLE_UAC=0,
-#           USB_WORK_MODE=hid_acm_ecm (CDC COM + CDC ECM for all boards).
+#           USB_WORK_MODE auto by board: 1 = KVM-GO mode 9 (hid_acm_ncm_bridge,
+#           HID + CDC-ACM + CDC-NCM, BLE), 2 = Mini-KVM mode 1 (hid_acm).
 # BLE_NAME auto-detected from BOARD_VERSION unless explicitly set.
 BOARD_VERSION="${BOARD_VERSION:-1}"
 ENABLE_BLE="${ENABLE_BLE:-1}"
 ENABLE_UAC="${ENABLE_UAC:-0}"
-USB_WORK_MODE="${USB_WORK_MODE:-hid_acm_ecm}"
+if [[ -z "${USB_WORK_MODE:-}" ]]; then
+  case "$BOARD_VERSION" in
+    1) USB_WORK_MODE="hid_acm_ncm_bridge" ;;
+    2) USB_WORK_MODE="hid_acm" ;;
+    *) USB_WORK_MODE="hid_acm_ecm" ;;
+  esac
+fi
 
 if [[ -z "${BLE_NAME:-}" ]]; then
   case "$BOARD_VERSION" in
@@ -185,6 +192,9 @@ case "$USB_WORK_MODE" in
   hid_ecm_bridge) USB_WORK_MODE_ID=4 ;;
   hid_uac_ecm)    USB_WORK_MODE_ID=5 ;;
   hid_acm_ecm)    USB_WORK_MODE_ID=6 ;;
+  hid_acm_ecm_bridge) USB_WORK_MODE_ID=7 ;;
+  hid_ncm_bridge) USB_WORK_MODE_ID=8 ;;
+  hid_acm_ncm_bridge) USB_WORK_MODE_ID=9 ;;
   *) echo "ERROR: unsupported USB_WORK_MODE '$USB_WORK_MODE'" >&2; exit 1 ;;
 esac
 
@@ -198,10 +208,19 @@ if [[ "$ENABLE_UAC" == "1" ]]; then
 fi
 CFLAGS="$CFLAGS -Dversion=$BOARD_VERSION"
 CFLAGS="$CFLAGS -DUSB_WORK_MODE=$USB_WORK_MODE_ID"
-CFLAGS="$CFLAGS -DUSB_WORK_MODE_RUNTIME_PROFILES=0"
-echo "USB_WORK_MODE=$USB_WORK_MODE (ID=$USB_WORK_MODE_ID)"
+# Runtime USB mode switching (all boot modes 1..8 compiled into one image,
+# linked with HAL/Link_overlay.ld).  Default 0 matches build/makefile and CI:
+# a static single-mode image.  Override with
+# USB_WORK_MODE_RUNTIME_PROFILES=1 for a runtime-switchable image.
+USB_WORK_MODE_RUNTIME_PROFILES="${USB_WORK_MODE_RUNTIME_PROFILES:-0}"
+CFLAGS="$CFLAGS -DUSB_WORK_MODE_RUNTIME_PROFILES=$USB_WORK_MODE_RUNTIME_PROFILES"
+echo "USB_WORK_MODE=$USB_WORK_MODE (ID=$USB_WORK_MODE_ID) RUNTIME_PROFILES=$USB_WORK_MODE_RUNTIME_PROFILES"
 
-LINKER_SCRIPT="$REPO_ROOT/HAL/Link.ld"
+if [[ "$USB_WORK_MODE_RUNTIME_PROFILES" == "1" ]]; then
+  LINKER_SCRIPT="$REPO_ROOT/HAL/Link_overlay.ld"
+else
+  LINKER_SCRIPT="$REPO_ROOT/HAL/Link.ld"
+fi
 OUTPUT="$BUILD_DIR/openterface-km-firmware"
 
 mkdir -p "$BUILD_DIR"

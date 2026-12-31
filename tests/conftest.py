@@ -1,5 +1,6 @@
 """Shared test fixtures for Openterface KM regression tests."""
 import asyncio
+import getpass
 import glob
 import os
 import time
@@ -109,9 +110,10 @@ def args():
     return argparse.Namespace(
         device_name=device_name,
         ble_addr=ble_addr,
-        target="192.168.11.2",
-        port=22,
-        local_port=8022,
+        target=os.environ.get("OPENTERFACE_TARGET", "192.168.20.2"),
+        port=int(os.environ.get("OPENTERFACE_TARGET_PORT", "22")),
+        local_port=int(os.environ.get("OPENTERFACE_LOCAL_PORT", "8022")),
+        ssh_user=os.environ.get("OPENTERFACE_SSH_USER", getpass.getuser()),
         verbose=False,
         ack_window=2,
         data_only=False,

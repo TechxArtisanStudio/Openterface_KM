@@ -45,6 +45,16 @@ import argparse
 import time
 from typing import Optional, Tuple
 
+from tools.ble_uuids import (
+    LEGACY_NOTIFY_UUID,
+    LEGACY_SERVICE_UUID,
+    LEGACY_WRITE_UUID,
+    NOTIFY_UUID,
+    SERVICE_UUID,
+    WRITE_UUID,
+    resolve_characteristics,
+)
+
 try:
     from bleak import BleakClient, BleakScanner
     BLE_AVAILABLE = True
@@ -84,10 +94,30 @@ STATUS_ERR_CHECKSUM = 0xE4
 STATUS_ERR_PARAM    = 0xE5
 STATUS_ERR_FRAME    = 0xE6
 
-# BLE Service UUIDs (Openterface KVM-GO / KeyMod)
-BLE_USB_SERVICE_UUID = "0000fff0-0000-1000-8000-00805f9b34fb"
-BLE_USB_RX_UUID      = "0000fff1-0000-1000-8000-00805f9b34fb"  # Notify (device -> host)
-BLE_USB_TX_UUID      = "0000fff2-0000-1000-8000-00805f9b34fb"  # Write  (host -> device)
+# BLE Service UUIDs (single source: tools/ble_uuids.py). Current firmware
+# exposes the 128-bit family; the legacy FFF0/FFF1/FFF2 service is still
+# resolved as a fallback on units built before the UUID migration.
+BLE_USB_SERVICE_UUID = SERVICE_UUID
+BLE_USB_RX_UUID      = NOTIFY_UUID  # Notify (device -> host)
+BLE_USB_TX_UUID      = WRITE_UUID   # Write  (host -> device)
+
+
+def _find_ble_chars(services):
+    """Return (write_char, notify_char) on whichever of our services is present.
+
+    Prefers the 128-bit family service, falls back to the legacy 16-bit one.
+    """
+    notify_uuid, write_uuid = resolve_characteristics(services)
+    write_char = None
+    notify_char = None
+    for service in services or ():
+        for char in service.characteristics:
+            cu = str(char.uuid).lower()
+            if write_uuid and cu == write_uuid.lower():
+                write_char = char
+            elif notify_uuid and cu == notify_uuid.lower():
+                notify_char = char
+    return write_char, notify_char
 
 # ANSI colors
 GREEN  = "\033[32m"
@@ -297,20 +327,11 @@ async def ble_connect_and_send(device_identifier: str, command: bytes,
 
             print(f"  ✓ Connected")
 
-            # Find characteristics
-            tx_char = None
-            rx_char = None
-
-            for service in client.services:
-                if BLE_USB_SERVICE_UUID.lower() in service.uuid.lower():
-                    for char in service.characteristics:
-                        if BLE_USB_TX_UUID.lower() in char.uuid.lower():
-                            tx_char = char
-                        elif BLE_USB_RX_UUID.lower() in char.uuid.lower():
-                            rx_char = char
+            # Find characteristics (128-bit family preferred, legacy fallback)
+            tx_char, rx_char = _find_ble_chars(client.services)
 
             if not tx_char:
-                return None, "TX characteristic (FFF2) not found"
+                return None, "TX characteristic not found"
 
             print(f"  ✓ Found TX: {tx_char.uuid}")
             if rx_char:
@@ -643,17 +664,9 @@ async def cmd_diag(args):
 
                     print(f"      │")
 
-            # Test write to FFF2
+            # Test write to the RX characteristic (host -> device)
             print(f"\n{BOLD}Communication Test:{RESET}")
-            tx_char = None
-            rx_char = None
-            for service in client.services:
-                if BLE_USB_SERVICE_UUID.lower() in service.uuid.lower():
-                    for char in service.characteristics:
-                        if BLE_USB_TX_UUID.lower() in char.uuid.lower():
-                            tx_char = char
-                        elif BLE_USB_RX_UUID.lower() in char.uuid.lower():
-                            rx_char = char
+            tx_char, rx_char = _find_ble_chars(client.services)
 
             if tx_char:
                 ok(f"TX characteristic found: {tx_char.uuid}")
@@ -678,7 +691,7 @@ async def cmd_diag(args):
                     else:
                         warn("No response from GET_INFO command")
             else:
-                fail("TX characteristic (FFF2) not found")
+                fail("TX characteristic not found")
 
             print(f"\n{BOLD}Diagnostic complete.{RESET}\n")
 

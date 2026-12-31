@@ -17,6 +17,7 @@
 #include "include/Version_selection.h"
 #include "include/uac_desc.h"
 #include "include/usb_mode_config.h"
+#include "include/mac_uid.h"
 #include <string.h>
 
 /*******************************************************************************/
@@ -26,13 +27,21 @@ const uint8_t MyDevDescr[ ] =
     0x12,                                                   // bLength
     0x01,                                                   // bDescriptorType
     0x00, 0x02,                                             // bcdUSB
+#if USB_WORK_MODE_HAS_HOST_ACM_AND_ECM
+    0xEF,                                                   // bDeviceClass: Miscellaneous (IAD for composite)
+    0x02,                                                   // bDeviceSubClass: Common Class
+    0x01,                                                   // bDeviceProtocol: Interface Association Descriptor
+#else
     0x00,                                                   // bDeviceClass
     0x00,                                                   // bDeviceSubClass
     0x00,                                                   // bDeviceProtocol
+#endif
     DEF_USBD_UEP0_SIZE,                                     // bMaxPacketSize0
     (uint8_t)DEF_USB_VID, (uint8_t)( DEF_USB_VID >> 8 ),    // idVendor
     (uint8_t)DEF_USB_PID, (uint8_t)( DEF_USB_PID >> 8 ),    // idProduct
-    0x00, DEF_IC_PRG_VER,                                   // bcdDevice
+    0x02, DEF_IC_PRG_VER,                                   // bcdDevice (bumped to bust Windows descriptor cache)
+                                                            // Windows invalidates its cached Microsoft
+                                                            // OS descriptor lookup for this VID/PID)
     0x01,                                                   // iManufacturer
     0x02,                                                   // iProduct
     0x03,                                                   // iSerialNumber
@@ -46,8 +55,20 @@ const uint8_t MyCfgDescr[ ] =
     0x09,                                                   // bLength
     0x02,                                                   // bDescriptorType
 #if USB_WORK_MODE_HAS_TARGET_UAC
+#if USB_WORK_MODE_HOST_UAC_MIDI
+    0x5D, 0x01,                                             // wTotalLength: 349 = 0x015D (100 HID + 9 cfg + 166 UAC + 74 MIDI)
+    0x08,                                                   // bNumInterfaces: 4 HID + 1 AC + 2 AS + 1 MS = 8
+#else
     0x12, 0x01,                                             // wTotalLength: 274 = 0x0112 (100 HID + 9 cfg + 165 UAC)
     0x07,                                                   // bNumInterfaces: 4 HID + 1 AC + 2 AS = 7
+#endif
+#elif USB_WORK_MODE_HAS_HOST_ACM_AND_ECM
+    0x0D, 0x01,                                             // wTotalLength: 269 = 0x010D (9 cfg + 50 HID + 66 ACM + 72 Host ECM + 72 Target ECM)
+    0x08,                                                   // bNumInterfaces: 2 HID + 2 ACM + 2 Host ECM + 2 Target ECM = 8
+#elif USB_WORK_MODE_HAS_HOST_CDC_NCM
+    0xC2, 0x00,                                             // wTotalLength: 194 = 0x00C2 (9 cfg + 4*25 HID + 85 NCM:
+                                                            // NCM functional descriptor is 6 bytes per NCM 1.0 spec)
+    0x06,                                                   // bNumInterfaces: 4 HID + 2 CDC NCM = 6
 #elif USB_WORK_MODE_HAS_TARGET_CDC_ACM
     0xAF, 0x00,                                             // wTotalLength: 175 = 0x00AF (100 HID + 9 cfg + 66 CDC ACM)
     0x06,                                                   // bNumInterfaces: 4 HID + 2 CDC ACM = 6
@@ -109,7 +130,7 @@ const uint8_t MyCfgDescr[ ] =
     0x00,                                                   // bCountryCode
     0x01,                                                   // bNumDescriptors
     0x22,                                                   // bDescriptorType
-    0x34, 0x00,                                             // wDescriptorLength
+    DEF_USBD_REPORT_DESC_LEN_REL_MS, 0x00,                 // wDescriptorLength (rel mouse: 5 buttons + AC Pan)
 
     /* Endpoint Descriptor (Mouse) */
     0x07,                                                   // bLength
@@ -119,6 +140,7 @@ const uint8_t MyCfgDescr[ ] =
     0x08, 0x00,                                             // wMaxPacketSize
     0x01,                                                   // bInterval: 1mS
 
+#if !USB_WORK_MODE_HAS_HOST_ACM_AND_ECM
     /* Interface Descriptor (Absolute Mouse / Touch Digitizer) */
     0x09,                                                   // bLength
     0x04,                                                   // bDescriptorType
@@ -174,8 +196,317 @@ const uint8_t MyCfgDescr[ ] =
     0x03,                                                   // bmAttributes (Interrupt)
     0x08, 0x00,                                             // wMaxPacketSize
     0x0A,                                                   // bInterval: 10mS
+#endif /* !USB_WORK_MODE_HAS_HOST_ACM_AND_ECM */
 
-#if USB_WORK_MODE_HAS_TARGET_CDC_ACM
+#if USB_WORK_MODE_HAS_HOST_ACM_AND_ECM
+    /* Combined ACM+ECM mode: Only 2 HID interfaces (keyboard + mouse) to save endpoints
+     * IF0: Keyboard (EP1 IN)
+     * IF1: Mouse (EP2 IN)
+     * IF2-IF3: CDC ACM (EP5 INT, EP6 OUT, EP6 IN - bidirectional)
+     * IF4-IF5: CDC ECM (EP3 OUT, EP4 IN - no interrupt endpoint)
+     * IF6-IF7: Target CDC ECM (EP7 OUT, EP7 IN - bidirectional, mode 7 only)
+     */
+
+    /* IAD: CDC ACM (IF2=comm + IF3=data) */
+    0x08,                                                   // bLength
+    0x0B,                                                   // bDescriptorType (IAD)
+    0x02,                                                   // bFirstInterface
+    0x02,                                                   // bInterfaceCount
+    0x02,                                                   // bFunctionClass: Communications
+    0x02,                                                   // bFunctionSubClass: Abstract Control Model
+    0x01,                                                   // bFunctionProtocol: AT Commands
+    0x00,                                                   // iFunction
+
+    /* Interface Descriptor: CDC ACM Communication (IF2) */
+    0x09,                                                   // bLength
+    0x04,                                                   // bDescriptorType
+    0x02,                                                   // bInterfaceNumber
+    0x00,                                                   // bAlternateSetting
+    0x01,                                                   // bNumEndpoints
+    0x02,                                                   // bInterfaceClass: Communications
+    0x02,                                                   // bInterfaceSubClass: Abstract Control Model
+    0x01,                                                   // bInterfaceProtocol: AT Commands
+    0x00,                                                   // iInterface
+
+    /* CDC Functional Descriptors */
+    0x05, 0x24, 0x00, 0x10, 0x01,                           // Header, CDC 1.10
+    0x05, 0x24, 0x01, 0x00, 0x03,                           // Call Management, data IF3
+    0x04, 0x24, 0x02, 0x02,                                 // ACM capabilities
+    0x05, 0x24, 0x06, 0x02, 0x03,                           // Union: control IF2, data IF3
+
+    /* Endpoint Descriptor: CDC notification EP5 IN */
+    0x07,                                                   // bLength
+    0x05,                                                   // bDescriptorType
+    0x85,                                                   // bEndpointAddress: EP5 IN
+    0x03,                                                   // bmAttributes: Interrupt
+    0x08, 0x00,                                             // wMaxPacketSize
+    0x10,                                                   // bInterval: 16mS
+
+    /* Interface Descriptor: CDC ACM Data (IF3) */
+    0x09,                                                   // bLength
+    0x04,                                                   // bDescriptorType
+    0x03,                                                   // bInterfaceNumber
+    0x00,                                                   // bAlternateSetting
+    0x02,                                                   // bNumEndpoints
+    0x0A,                                                   // bInterfaceClass: Data
+    0x00,                                                   // bInterfaceSubClass
+    0x00,                                                   // bInterfaceProtocol
+    0x00,                                                   // iInterface
+
+    /* Endpoint Descriptor: CDC data OUT EP6 */
+    0x07,                                                   // bLength
+    0x05,                                                   // bDescriptorType
+    0x06,                                                   // bEndpointAddress: EP6 OUT
+    0x02,                                                   // bmAttributes: Bulk
+    0x40, 0x00,                                             // wMaxPacketSize
+    0x00,                                                   // bInterval
+
+    /* Endpoint Descriptor: CDC data IN EP6 (bidirectional EP6) */
+    0x07,                                                   // bLength
+    0x05,                                                   // bDescriptorType
+    0x86,                                                   // bEndpointAddress: EP6 IN (bidirectional with EP6 OUT)
+    0x02,                                                   // bmAttributes: Bulk
+    0x40, 0x00,                                             // wMaxPacketSize
+    0x00,                                                   // bInterval
+
+    /* IAD: CDC ECM (IF4=comm + IF5=data) */
+    0x08,                                                   // bLength
+    0x0B,                                                   // bDescriptorType (IAD)
+    0x04,                                                   // bFirstInterface
+    0x02,                                                   // bInterfaceCount
+    0x02,                                                   // bFunctionClass: Communications
+    0x06,                                                   // bFunctionSubClass: Ethernet Networking Control Model
+    0x00,                                                   // bFunctionProtocol
+    0x00,                                                   // iFunction
+
+    /* Interface Descriptor: CDC ECM Communication (IF4) */
+    0x09,                                                   // bLength
+    0x04,                                                   // bDescriptorType
+    0x04,                                                   // bInterfaceNumber
+    0x00,                                                   // bAlternateSetting
+    0x01,                                                   // bNumEndpoints
+    0x02,                                                   // bInterfaceClass: Communications
+    0x06,                                                   // bInterfaceSubClass: Ethernet Networking Control Model
+    0x00,                                                   // bInterfaceProtocol
+    0x00,                                                   // iInterface
+
+    /* CDC ECM Functional Descriptors */
+    0x05, 0x24, 0x00, 0x10, 0x01,                           // Header, CDC 1.10
+    0x05, 0x24, 0x06, 0x04, 0x05,                           // Union: control IF4, data IF5
+    0x0D, 0x24, 0x0F, 0x00,                                 // Ethernet Networking, iMACAddress=0 (no string)
+    0x00, 0x00, 0x00, 0x00,                                 // bmEthernetStatistics
+    0xEA, 0x05,                                             // wMaxSegmentSize: 1514
+    0x00, 0x00,                                             // wNumberMCFilters: none
+    0x00,                                                   // bNumberPowerFilters
+
+    /* Note: ECM notification endpoint omitted in combined mode to save endpoints.
+     * EP1: Keyboard, EP2: Mouse, EP3: ECM bulk OUT, EP4: ECM bulk IN,
+     * EP5: ACM notification, EP6: ACM bulk OUT, EP7: ACM bulk IN */
+
+    /* Interface Descriptor: CDC ECM Data (IF5 alt 0, idle) */
+    0x09,                                                   // bLength
+    0x04,                                                   // bDescriptorType
+    0x05,                                                   // bInterfaceNumber
+    0x00,                                                   // bAlternateSetting
+    0x00,                                                   // bNumEndpoints
+    0x0A,                                                   // bInterfaceClass: Data
+    0x00,                                                   // bInterfaceSubClass
+    0x00,                                                   // bInterfaceProtocol
+    0x00,                                                   // iInterface
+
+    /* Interface Descriptor: CDC ECM Data (IF5 alt 1, active) */
+    0x09,                                                   // bLength
+    0x04,                                                   // bDescriptorType
+    0x05,                                                   // bInterfaceNumber
+    0x01,                                                   // bAlternateSetting
+    0x02,                                                   // bNumEndpoints
+    0x0A,                                                   // bInterfaceClass: Data
+    0x00,                                                   // bInterfaceSubClass
+    0x00,                                                   // bInterfaceProtocol
+    0x00,                                                   // iInterface
+
+    /* Endpoint Descriptor: CDC ECM data OUT EP3 */
+    0x07,                                                   // bLength
+    0x05,                                                   // bDescriptorType
+    0x03,                                                   // bEndpointAddress: EP3 OUT (reusing absolute mouse EP)
+    0x02,                                                   // bmAttributes: Bulk
+    0x20, 0x00,                                             // wMaxPacketSize: 32B (matches PMA buffer)
+    0x00,                                                   // bInterval
+
+    /* Endpoint Descriptor: CDC ECM data IN EP4 */
+    0x07,                                                   // bLength
+    0x05,                                                   // bDescriptorType
+    0x84,                                                   // bEndpointAddress: EP4 IN (reusing media EP)
+    0x02,                                                   // bmAttributes: Bulk
+    0x20, 0x00,                                             // wMaxPacketSize: 32B (matches PMA buffer)
+    0x00,                                                   // bInterval
+
+#if USB_WORK_MODE_HAS_TARGET_CDC_ECM
+    /* IAD: Target CDC ECM (IF6=comm + IF7=data) */
+    0x08,                                                   // bLength
+    0x0B,                                                   // bDescriptorType (IAD)
+    0x06,                                                   // bFirstInterface
+    0x02,                                                   // bInterfaceCount
+    0x02,                                                   // bFunctionClass: Communications
+    0x06,                                                   // bFunctionSubClass: Ethernet Networking Control Model
+    0x00,                                                   // bFunctionProtocol
+    0x00,                                                   // iFunction
+
+    /* Interface Descriptor: Target CDC ECM Communication (IF6) */
+    0x09,                                                   // bLength
+    0x04,                                                   // bDescriptorType
+    0x06,                                                   // bInterfaceNumber
+    0x00,                                                   // bAlternateSetting
+    0x00,                                                   // bNumEndpoints (no interrupt endpoint to save endpoints)
+    0x02,                                                   // bInterfaceClass: Communications
+    0x06,                                                   // bInterfaceSubClass: Ethernet Networking Control Model
+    0x00,                                                   // bInterfaceProtocol
+    0x00,                                                   // iInterface
+
+    /* CDC ECM Functional Descriptors */
+    0x05, 0x24, 0x00, 0x10, 0x01,                           // Header, CDC 1.10
+    0x05, 0x24, 0x06, 0x06, 0x07,                           // Union: control IF6, data IF7
+    0x0D, 0x24, 0x0F, 0x05,                                 // Ethernet Networking, iMACAddress=5 (Target MAC)
+    0x00, 0x00, 0x00, 0x00,                                 // bmEthernetStatistics
+    0xEA, 0x05,                                             // wMaxSegmentSize: 1514
+    0x00, 0x00,                                             // wNumberMCFilters: none
+    0x00,                                                   // bNumberPowerFilters
+
+    /* Interface Descriptor: Target CDC ECM Data (IF7 alt 0, idle) */
+    0x09,                                                   // bLength
+    0x04,                                                   // bDescriptorType
+    0x07,                                                   // bInterfaceNumber
+    0x00,                                                   // bAlternateSetting
+    0x00,                                                   // bNumEndpoints
+    0x0A,                                                   // bInterfaceClass: Data
+    0x00,                                                   // bInterfaceSubClass
+    0x00,                                                   // bInterfaceProtocol
+    0x00,                                                   // iInterface
+
+    /* Interface Descriptor: Target CDC ECM Data (IF7 alt 1, active) */
+    0x09,                                                   // bLength
+    0x04,                                                   // bDescriptorType
+    0x07,                                                   // bInterfaceNumber
+    0x01,                                                   // bAlternateSetting
+    0x02,                                                   // bNumEndpoints
+    0x0A,                                                   // bInterfaceClass: Data
+    0x00,                                                   // bInterfaceSubClass
+    0x00,                                                   // bInterfaceProtocol
+    0x00,                                                   // iInterface
+
+    /* Endpoint Descriptor: Target CDC ECM data OUT EP7 (0x07) */
+    0x07,                                                   // bLength
+    0x05,                                                   // bDescriptorType
+    0x07,                                                   // bEndpointAddress: EP7 OUT
+    0x02,                                                   // bmAttributes: Bulk
+    0x20, 0x00,                                             // wMaxPacketSize: 32B (matches PMA buffer)
+    0x00,                                                   // bInterval
+
+    /* Endpoint Descriptor: Target CDC ECM data IN EP7 (0x87) - bidirectional EP7 */
+    0x07,                                                   // bLength
+    0x05,                                                   // bDescriptorType
+    0x87,                                                   // bEndpointAddress: EP7 IN
+    0x02,                                                   // bmAttributes: Bulk
+    0x20, 0x00,                                             // wMaxPacketSize: 32B (matches PMA buffer)
+    0x00,                                                   // bInterval
+#endif /* USB_WORK_MODE_HAS_TARGET_CDC_ECM */
+
+#elif USB_WORK_MODE_HAS_HOST_CDC_NCM
+    /* CDC-NCM bridge mode: 4 HID interfaces + 2 CDC NCM interfaces
+     * IF0: Keyboard (EP1 IN)
+     * IF1: Mouse (EP2 IN)
+     * IF2: Absolute Mouse (EP3 IN)
+     * IF3: Media/Consumer (EP4 IN)
+     * IF4: CDC NCM Communication (EP6 IN - notification)
+     * IF5: CDC NCM Data (EP5 OUT, EP7 IN - bulk data)
+     *
+     * This mode provides native Windows 10/11 support via usbncm.sys.
+     */
+
+    /* IAD: CDC NCM (IF4=comm + IF5=data) */
+    0x08,                                                   // bLength
+    0x0B,                                                   // bDescriptorType (IAD)
+    0x04,                                                   // bFirstInterface
+    0x02,                                                   // bInterfaceCount
+    0x02,                                                   // bFunctionClass: Communications
+    0x0D,                                                   // bFunctionSubClass: Network Control Model (NCM)
+    0x00,                                                   // bFunctionProtocol
+    0x00,                                                   // iFunction
+
+    /* Interface Descriptor: CDC NCM Communication (IF4) */
+    0x09,                                                   // bLength
+    0x04,                                                   // bDescriptorType
+    0x04,                                                   // bInterfaceNumber
+    0x00,                                                   // bAlternateSetting
+    0x01,                                                   // bNumEndpoints (notification)
+    0x02,                                                   // bInterfaceClass: Communications
+    0x0D,                                                   // bInterfaceSubClass: Network Control Model (NCM)
+    0x00,                                                   // bInterfaceProtocol
+    0x00,                                                   // iInterface
+
+    /* CDC NCM Functional Descriptors */
+    0x05, 0x24, 0x00, 0x10, 0x01,                           // Header, CDC 1.10
+    0x05, 0x24, 0x06, 0x04, 0x05,                           // Union: control IF4, data IF5
+    0x0D, 0x24, 0x0F, 0x06,                                 // Ethernet Networking, iMACAddress=6 (NCM MAC)
+    0x00, 0x00, 0x00, 0x00,                                 // bmEthernetStatistics
+    0xEA, 0x05,                                             // wMaxSegmentSize: 1514
+    0x00, 0x00,                                             // wNumberMCFilters: none
+    0x00,                                                   // bNumberPowerFilters
+    /* NCM Functional Descriptor (NCM 1.0 spec 5.2): exactly 6 bytes.
+     * Windows' UsbNcm.sys validates bFunctionLength == 6 — the trailing
+     * wMaxSegmentSize/MC-filter fields belong in the ECM (0x0F) descriptor
+     * only, and a wrong length makes the driver fail device start (Code 10). */
+    0x06, 0x24, 0x1A,                                       // NCM Functional (subtype 0x1A)
+    0x00, 0x01,                                             // bcdNCMVersion: 1.00
+    0x02,                                                   // bmNetworkCapabilities: NET_ADDRESS
+
+    /* Endpoint Descriptor: CDC NCM notification EP6 IN */
+    0x07,                                                   // bLength
+    0x05,                                                   // bDescriptorType
+    0x86,                                                   // bEndpointAddress: EP6 IN
+    0x03,                                                   // bmAttributes: Interrupt
+    0x10, 0x00,                                             // wMaxPacketSize: 16 bytes
+    0x10,                                                   // bInterval: 16ms
+
+    /* Interface Descriptor: CDC NCM Data (IF5 alt 0, idle) */
+    0x09,                                                   // bLength
+    0x04,                                                   // bDescriptorType
+    0x05,                                                   // bInterfaceNumber
+    0x00,                                                   // bAlternateSetting
+    0x00,                                                   // bNumEndpoints
+    0x0A,                                                   // bInterfaceClass: Data
+    0x00,                                                   // bInterfaceSubClass
+    0x01,                                                   // bInterfaceProtocol: NCM (Windows UsbNcm requires 0x01)
+    0x00,                                                   // iInterface
+
+    /* Interface Descriptor: CDC NCM Data (IF5 alt 1, active) */
+    0x09,                                                   // bLength
+    0x04,                                                   // bDescriptorType
+    0x05,                                                   // bInterfaceNumber
+    0x01,                                                   // bAlternateSetting
+    0x02,                                                   // bNumEndpoints
+    0x0A,                                                   // bInterfaceClass: Data
+    0x00,                                                   // bInterfaceSubClass
+    0x01,                                                   // bInterfaceProtocol: NCM (Windows UsbNcm requires 0x01)
+    0x00,                                                   // iInterface
+
+    /* Endpoint Descriptor: CDC NCM data OUT EP5 */
+    0x07,                                                   // bLength
+    0x05,                                                   // bDescriptorType
+    0x05,                                                   // bEndpointAddress: EP5 OUT
+    0x02,                                                   // bmAttributes: Bulk
+    0x40, 0x00,                                             // wMaxPacketSize: 64 bytes
+    0x00,                                                   // bInterval
+
+    /* Endpoint Descriptor: CDC NCM data IN EP7 */
+    0x07,                                                   // bLength
+    0x05,                                                   // bDescriptorType
+    0x87,                                                   // bEndpointAddress: EP7 IN
+    0x02,                                                   // bmAttributes: Bulk
+    0x40, 0x00,                                             // wMaxPacketSize: 64 bytes
+    0x00,                                                   // bInterval
+
+#elif USB_WORK_MODE_HAS_TARGET_CDC_ACM
     /* IAD: CDC ACM (IF4=comm + IF5=data) */
     0x08,                                                   // bLength
     0x0B,                                                   // bDescriptorType (IAD)
@@ -240,7 +571,7 @@ const uint8_t MyCfgDescr[ ] =
 
 #endif /* USB_WORK_MODE_HAS_TARGET_CDC_ACM */
 
-#if USB_WORK_MODE_HAS_TARGET_CDC_ECM
+#if USB_WORK_MODE_HAS_TARGET_CDC_ECM && !USB_WORK_MODE_HAS_HOST_ACM_AND_ECM && !USB_WORK_MODE_HAS_TARGET_UAC
     /* IAD: CDC ECM (IF4=comm + IF5=data) */
     0x08,                                                   // bLength
     0x0B,                                                   // bDescriptorType (IAD)
@@ -265,7 +596,7 @@ const uint8_t MyCfgDescr[ ] =
     /* CDC ECM Functional Descriptors */
     0x05, 0x24, 0x00, 0x10, 0x01,                           // Header, CDC 1.10
     0x05, 0x24, 0x06, 0x04, 0x05,                           // Union: control IF4, data IF5
-    0x0D, 0x24, 0x0F, 0x04,                                 // Ethernet Networking, iMACAddress=4
+    0x0D, 0x24, 0x0F, 0x05,                                 // Ethernet Networking, iMACAddress=5 (Target MAC)
     0x00, 0x00, 0x00, 0x00,                                 // bmEthernetStatistics
     0xEA, 0x05,                                             // wMaxSegmentSize: 1514
     0x00, 0x00,                                             // wNumberMCFilters: none
@@ -345,6 +676,17 @@ const uint8_t MyCfgDescr[ ] =
     0x00,                                                   // iInterface
 
     /* CS Interface: AC Header */
+#if USB_WORK_MODE_HOST_UAC_MIDI
+    0x0B,                                                   // bLength (8 + 3 baInterfaceNr = 11)
+    USB_DESC_TYPE_CS_INTERFACE,                             // bDescriptorType
+    UAC_AC_HEADER,                                          // bDescriptorSubtype
+    0x00, 0x01,                                             // bcdADC 1.00
+    0x35, 0x00,                                             // wTotalLength: 53 = 0x35
+    0x03,                                                   // bInCollection: 3 streaming interfaces
+    0x05,                                                   // baInterfaceNr(1): IF5 (AS IN)
+    0x06,                                                   // baInterfaceNr(2): IF6 (AS OUT)
+    0x07,                                                   // baInterfaceNr(3): IF7 (MIDI-Streaming)
+#else
     0x0A,                                                   // bLength (8 + 2 baInterfaceNr)
     USB_DESC_TYPE_CS_INTERFACE,                             // bDescriptorType
     UAC_AC_HEADER,                                          // bDescriptorSubtype
@@ -354,6 +696,7 @@ const uint8_t MyCfgDescr[ ] =
     0x02,                                                   // bInCollection: 2 streaming interfaces
     0x05,                                                   // baInterfaceNr(1): IF5 (AS IN)
     0x06,                                                   // baInterfaceNr(2): IF6 (AS OUT)
+#endif
 
     /* CS Interface: Input Terminal 1 — USB streaming (Target PC sends playback audio) */
     0x0C,                                                   // bLength
@@ -519,12 +862,47 @@ const uint8_t MyCfgDescr[ ] =
     UAC_EP_GENERAL,                                         // bDescriptorSubtype
     0x01,                                                   // bmAttributes: sampling frequency control
     0x00,                                                   // bLockDelayUnits
-    0x00, 0x00                                              // wLockDelay
+    0x00, 0x00,  // wLockDelay (comma required before conditional MIDI block)
+#if USB_WORK_MODE_HOST_UAC_MIDI
+    /* ====== Audio MIDI-Streaming 1.0 (IF7, EP7 bulk 64 B) ==============
+     * Appended after IF6 (AudioStreaming OUT); linked to the Audio function
+     * through AC Header baInterfaceNr(3)=7.  Target PC sends MIDI events on
+     * EP7 OUT (0x07) and receives them on EP7 IN (0x87).
+     * MS class-specific total = 65 = 0x41; interface block = 9 + 65 = 74 B. */
+    /* Interface Descriptor: IF7 MIDIStreaming, 2 endpoints, alt 0 only */
+    0x09, 0x04, 0x07, 0x00, 0x02, 0x01, 0x03, 0x00, 0x00,
+    /* CS Interface: MS Header (bcdMSC 1.00, wTotalLength 0x0041 = 65) */
+    0x07, 0x24, 0x01, 0x00, 0x01, 0x41, 0x00,
+    /* MIDI IN Jack  EMBEDDED id=1 */
+    0x06, 0x24, 0x02, 0x01, 0x01, 0x00,
+    /* MIDI IN Jack  EXTERNAL id=2 */
+    0x06, 0x24, 0x02, 0x02, 0x02, 0x00,
+    /* MIDI OUT Jack EMBEDDED id=3 sources=[2] */
+    0x09, 0x24, 0x03, 0x01, 0x03, 0x01, 0x02, 0x01, 0x00,
+    /* MIDI OUT Jack EXTERNAL id=4 sources=[1] */
+    0x09, 0x24, 0x03, 0x02, 0x04, 0x01, 0x01, 0x01, 0x00,
+    /* Standard EP: EP7 OUT 0x07 bulk 64 B (Target PC -> device) */
+    0x09, 0x05, 0x07, 0x02, 0x40, 0x00, 0x00, 0x00, 0x00,
+    /* CS Endpoint: MS_GENERAL, assoc jack id=1 (Embedded MIDI IN) */
+    0x05, 0x25, 0x01, 0x01, 0x01,
+    /* Standard EP: EP7 IN 0x87 bulk 64 B (device -> Target PC) */
+    0x09, 0x05, 0x87, 0x02, 0x40, 0x00, 0x00, 0x00, 0x00,
+    /* CS Endpoint: MS_GENERAL, assoc jack id=3 (Embedded MIDI OUT) */
+    0x05, 0x25, 0x01, 0x01, 0x03,
+#endif /* USB_WORK_MODE_HOST_UAC_MIDI */
 #endif /* USB_WORK_MODE_HAS_TARGET_UAC */
 };
 
 #if USB_WORK_MODE_HAS_TARGET_UAC
+#if USB_WORK_MODE_HOST_UAC_MIDI
+typedef char MyCfgDescr_SizeCheck[(sizeof(MyCfgDescr) == 349) ? 1 : -1];
+#else
 typedef char MyCfgDescr_SizeCheck[(sizeof(MyCfgDescr) == 274) ? 1 : -1];
+#endif
+#elif USB_WORK_MODE_HAS_HOST_ACM_AND_ECM
+typedef char MyCfgDescr_SizeCheck[(sizeof(MyCfgDescr) == 269) ? 1 : -1];
+#elif USB_WORK_MODE_HAS_HOST_CDC_NCM
+typedef char MyCfgDescr_SizeCheck[(sizeof(MyCfgDescr) == 194) ? 1 : -1];
 #elif USB_WORK_MODE_HAS_TARGET_CDC_ACM
 typedef char MyCfgDescr_SizeCheck[(sizeof(MyCfgDescr) == 175) ? 1 : -1];
 #elif USB_WORK_MODE_HAS_TARGET_CDC_ECM
@@ -533,12 +911,20 @@ typedef char MyCfgDescr_SizeCheck[(sizeof(MyCfgDescr) == 188) ? 1 : -1];
 typedef char MyCfgDescr_SizeCheck[(sizeof(MyCfgDescr) == 109) ? 1 : -1];
 #endif
 
-#if USB_WORK_MODE_RUNTIME_PROFILES
+/* Active-mode config-descriptor builder.  Needed by runtime profile images
+ * (every mode) and by static mode 5 (Target UAC + Target ECM), whose laid-out
+ * descriptor (HID 109 + UAC 165 + ECM 79 = 353 B, 9 interfaces) is assembled
+ * at runtime instead of a fixed compile-time array. */
+#define USBFS_CFG_DESC_BUILDER (USB_WORK_MODE_RUNTIME_PROFILES || \
+                                (USB_WORK_MODE_HAS_TARGET_UAC && USB_WORK_MODE_HAS_TARGET_CDC_ECM))
+
+#if USBFS_CFG_DESC_BUILDER
 #define USBFS_RUNTIME_HID_CONFIG_DESC_SIZE 109u
 #define USBFS_RUNTIME_ACM_BLOCK_SIZE       66u
 #define USBFS_RUNTIME_ECM_BLOCK_SIZE       79u
 #define USBFS_RUNTIME_UAC_BLOCK_SIZE       UAC_USBFS_BLOCK_LEN
-#define USBFS_RUNTIME_MAX_CONFIG_DESC_SIZE 274u
+/* Space for HID + UAC + Target ECM (modes 2 and 5): 109 + 165 + 79 = 353. */
+#define USBFS_RUNTIME_MAX_CONFIG_DESC_SIZE 353u
 
 static const uint8_t USBFS_RuntimeHidConfigBase[USBFS_RUNTIME_HID_CONFIG_DESC_SIZE] = {
     0x09, 0x02, 0x6D, 0x00, 0x04, 0x01, 0x00, 0xA0, 0x32,
@@ -548,7 +934,7 @@ static const uint8_t USBFS_RuntimeHidConfigBase[USBFS_RUNTIME_HID_CONFIG_DESC_SI
     0x07, 0x05, 0x81, 0x03, 0x08, 0x00, 0x0A,
 
     0x09, 0x04, 0x01, 0x00, 0x01, 0x03, 0x01, 0x00, 0x00,
-    0x09, 0x21, 0x10, 0x01, 0x00, 0x01, 0x22, 0x34, 0x00,
+    0x09, 0x21, 0x10, 0x01, 0x00, 0x01, 0x22, DEF_USBD_REPORT_DESC_LEN_REL_MS, 0x00,
     0x07, 0x05, 0x82, 0x03, 0x08, 0x00, 0x01,
 
     0x09, 0x04, 0x02, 0x00, 0x01, 0x03, 0x00, 0x00, 0x00,
@@ -578,13 +964,112 @@ static const uint8_t USBFS_RuntimeEcmBlock[USBFS_RUNTIME_ECM_BLOCK_SIZE] = {
     0x09, 0x04, 0x04, 0x00, 0x01, 0x02, 0x06, 0x00, 0x00,
     0x05, 0x24, 0x00, 0x10, 0x01,
     0x05, 0x24, 0x06, 0x04, 0x05,
-    0x0D, 0x24, 0x0F, 0x04, 0x00, 0x00, 0x00, 0x00, 0xEA, 0x05, 0x00, 0x00, 0x00,
+    0x0D, 0x24, 0x0F, 0x05, 0x00, 0x00, 0x00, 0x00, 0xEA, 0x05, 0x00, 0x00, 0x00,
     0x07, 0x05, 0x85, 0x03, 0x10, 0x00, 0x10,
     0x09, 0x04, 0x05, 0x00, 0x00, 0x0A, 0x00, 0x00, 0x00,
     0x09, 0x04, 0x05, 0x01, 0x02, 0x0A, 0x00, 0x00, 0x00,
-    0x07, 0x05, 0x06, 0x02, 0x40, 0x00, 0x00,
+    0x07, 0x05, 0x06, 0x02, 0x20, 0x00, 0x00,
+    0x07, 0x05, 0x87, 0x02, 0x20, 0x00, 0x00,
+};
+
+/* NCM runtime block: Host CDC-NCM for Windows native support
+ * IF4: CDC NCM Communication (EP6 IN notification)
+ * IF5: CDC NCM Data (EP5 OUT, EP7 IN)
+ */
+#define USBFS_RUNTIME_NCM_BLOCK_SIZE  85u   /* NCM block: IAD(8) + CommIF(9) + FDs(29) + NotifEP(7) + DataIF0(9) + DataIF1(9) + BulkEPs(14) = 85 */
+static const uint8_t USBFS_RuntimeNcmBlock[USBFS_RUNTIME_NCM_BLOCK_SIZE] = {
+    /* IAD: CDC NCM (IF4=comm + IF5=data) */
+    0x08, 0x0B, 0x04, 0x02, 0x02, 0x0D, 0x00, 0x00,
+    /* Interface Descriptor: CDC NCM Communication (IF4) */
+    0x09, 0x04, 0x04, 0x00, 0x01, 0x02, 0x0D, 0x00, 0x00,
+    /* CDC NCM Functional Descriptors */
+    0x05, 0x24, 0x00, 0x10, 0x01,                           // Header, CDC 1.10
+    0x05, 0x24, 0x06, 0x04, 0x05,                           // Union: control IF4, data IF5
+    0x0D, 0x24, 0x0F, 0x06,                                 // Ethernet Networking, iMACAddress=6 (NCM MAC string)
+    0x00, 0x00, 0x00, 0x00,                                 // bmEthernetStatistics
+    0xEA, 0x05,                                             // wMaxSegmentSize: 1514
+    0x00, 0x00,                                             // wNumberMCFilters: none
+    0x00,                                                   // bNumberPowerFilters
+    /* NCM Functional Descriptor (NCM 1.0 spec 5.2): exactly 6 bytes.
+     * Windows' UsbNcm.sys validates bFunctionLength == 6 — the trailing
+     * wMaxSegmentSize/MC-filter fields belong in the ECM (0x0F) descriptor
+     * only, and a wrong length makes the driver fail device start (Code 10). */
+    0x06, 0x24, 0x1A,                                       // NCM Functional (subtype 0x1A)
+    0x00, 0x01,                                             // bcdNCMVersion: 1.00
+    0x02,                                                   // bmNetworkCapabilities: NET_ADDRESS
+    /* Endpoint Descriptor: CDC NCM notification EP6 IN */
+    0x07, 0x05, 0x86, 0x03, 0x10, 0x00, 0x10,
+    /* Interface Descriptor: CDC NCM Data (IF5 alt 0, idle).
+     * bInterfaceProtocol must be 0x01: that is the value NCM 1.0 defines and
+     * the only one AppleUSBNCMData matches on class 0x0A / subclass 0x00.
+     * Windows' UsbNcm.sys keys off the communication interface's class 0x02 /
+     * subclass 0x0D, so it is indifferent to this byte -- leaving it 0x00 only
+     * locked macOS out of the target port. */
+    0x09, 0x04, 0x05, 0x00, 0x00, 0x0A, 0x00, 0x01, 0x00,
+    /* Interface Descriptor: CDC NCM Data (IF5 alt 1, active) */
+    0x09, 0x04, 0x05, 0x01, 0x02, 0x0A, 0x00, 0x01, 0x00,
+    /* Endpoint Descriptor: CDC NCM data OUT EP5 */
+    0x07, 0x05, 0x05, 0x02, 0x40, 0x00, 0x00,
+    /* Endpoint Descriptor: CDC NCM data IN EP7 */
     0x07, 0x05, 0x87, 0x02, 0x40, 0x00, 0x00,
 };
+
+typedef char USBFS_RuntimeNcmBlock_SizeCheck[(sizeof(USBFS_RuntimeNcmBlock) == USBFS_RUNTIME_NCM_BLOCK_SIZE) ? 1 : -1];
+
+/* Mode 7 ECM block: Target ECM uses EP5 IN (notification) + EP7 bidirectional (data).
+ * Structure: IAD + Control IF + functional descriptors + EP5 IN + Data IF alt0/alt1 + EP7 OUT/IN */
+#define USBFS_RUNTIME_ECM_MODE7_BLOCK_SIZE  (8 + 9 + 5 + 5 + 13 + 7 + 9 + 9 + 7 + 7)
+static const uint8_t USBFS_RuntimeEcmBlock_Mode7[USBFS_RUNTIME_ECM_MODE7_BLOCK_SIZE] = {
+    /* IAD: 8 bytes */
+    0x08, 0x0B, 0x04, 0x02, 0x02, 0x06, 0x00, 0x00,
+    /* Control Interface: 9 bytes, 1 endpoint */
+    0x09, 0x04, 0x04, 0x00, 0x01, 0x02, 0x06, 0x00, 0x00,
+    /* Header Functional Descriptor: 5 bytes */
+    0x05, 0x24, 0x00, 0x10, 0x01,
+    /* Union Functional Descriptor: 5 bytes */
+    0x05, 0x24, 0x06, 0x04, 0x05,
+    /* Ethernet Networking Functional Descriptor: 13 bytes, iMACAddress=5 (Target MAC) */
+    0x0D, 0x24, 0x0F, 0x05, 0x00, 0x00, 0x00, 0x00, 0xEA, 0x05, 0x00, 0x00, 0x00,
+    /* EP5 IN: interrupt notification, 16 bytes, 16 ms */
+    0x07, 0x05, 0x85, 0x03, 0x10, 0x00, 0x10,
+    /* Data Interface Alt 0 (no endpoints): 9 bytes */
+    0x09, 0x04, 0x05, 0x00, 0x00, 0x0A, 0x00, 0x00, 0x00,
+    /* Data Interface Alt 1 (EP7 OUT + EP7 IN): 9 bytes */
+    0x09, 0x04, 0x05, 0x01, 0x02, 0x0A, 0x00, 0x00, 0x00,
+    /* EP7 OUT: 7 bytes, 32 bytes max packet */
+    0x07, 0x05, 0x07, 0x02, 0x20, 0x00, 0x00,
+    /* EP7 IN: 7 bytes, 32 bytes max packet */
+    0x07, 0x05, 0x87, 0x02, 0x20, 0x00, 0x00,
+};
+
+/* Mode 5 (Target UAC + Target ECM) block: UAC occupies IF4-IF6 and endpoints
+ * EP5 IN (ISO) + EP6 OUT (ISO), leaving only EP6 IN and the bidirectional EP7
+ * pair inside the USBFS EP0-EP7 range.  Target ECM therefore lives on IF7
+ * (control, EP6 IN interrupt notification) + IF8 (data, EP7 OUT/IN bulk 32 B).
+ * The "notification" on EP6 IN uses the otherwise idle IN direction of EP6
+ * (UAC only uses EP6 OUT); its TX buffer is at EP6 buffer + 64. */
+#define USBFS_RUNTIME_ECM_UAC_BLOCK_SIZE   (8 + 9 + 5 + 5 + 13 + 7 + 9 + 9 + 7 + 7)
+static const uint8_t USBFS_RuntimeEcmBlock_Uac[USBFS_RUNTIME_ECM_UAC_BLOCK_SIZE] = {
+    /* IAD: Target ECM (IF7=comm + IF8=data) */
+    0x08, 0x0B, 0x04, 0x02, 0x02, 0x06, 0x00, 0x00,
+    /* Interface 7: CDC ECM control, 1 interrupt IN endpoint (notification) */
+    0x09, 0x04, 0x07, 0x00, 0x01, 0x02, 0x06, 0x00, 0x00,
+    /* CDC functional: header, union(7,8), Ethernet Networking (iMACAddress=5) */
+    0x05, 0x24, 0x00, 0x10, 0x01,
+    0x05, 0x24, 0x06, 0x07, 0x08,
+    0x0D, 0x24, 0x0F, 0x05, 0x00, 0x00, 0x00, 0x00, 0xEA, 0x05, 0x00, 0x00, 0x00,
+    /* Endpoint: notification EP6 IN, interrupt, 16 B, 16 ms */
+    0x07, 0x05, 0x86, 0x03, 0x10, 0x00, 0x10,
+    /* Interface 8: CDC ECM data, alt 0 (idle) */
+    0x09, 0x04, 0x08, 0x00, 0x00, 0x0A, 0x00, 0x00, 0x00,
+    /* Interface 8: CDC ECM data, alt 1 (EP7 OUT + EP7 IN) */
+    0x09, 0x04, 0x08, 0x01, 0x02, 0x0A, 0x00, 0x00, 0x00,
+    /* Endpoint: EP7 OUT bulk 32 B */
+    0x07, 0x05, 0x07, 0x02, 0x20, 0x00, 0x00,
+    /* Endpoint: EP7 IN bulk 32 B */
+    0x07, 0x05, 0x87, 0x02, 0x20, 0x00, 0x00,
+};
+typedef char USBFS_RuntimeEcmBlock_Uac_SizeCheck[(sizeof(USBFS_RuntimeEcmBlock_Uac) == USBFS_RUNTIME_ECM_UAC_BLOCK_SIZE) ? 1 : -1];
 
 static const uint8_t USBFS_RuntimeUacBlock[USBFS_RUNTIME_UAC_BLOCK_SIZE] = {
     0x09, 0x04, 0x04, 0x00, 0x00, 0x01, 0x01, 0x00, 0x00,
@@ -637,48 +1122,190 @@ static void USBFS_BuildRuntimeConfigDescriptor(void)
     uint16_t total_len = USBFS_RUNTIME_HID_CONFIG_DESC_SIZE;
     uint8_t num_interfaces = 4u;
 
-    if (USBFS_RuntimeConfigMode == mode && USBFS_RuntimeConfigLen != 0u) {
-        return;
-    }
-
     memcpy(USBFS_RuntimeConfigDescriptor, USBFS_RuntimeHidConfigBase, USBFS_RUNTIME_HID_CONFIG_DESC_SIZE);
     if (USB_ModeConfig_ModeHasTargetUac(mode)) {
+        /* Modes 2 (UAC only) and 5 (UAC + Target ECM): UAC takes IF4-IF6
+         * with EP5 IN (ISO) / EP6 OUT (ISO).  Mode 5 appends the Target ECM
+         * block on IF7-IF8 (EP6 IN notification + bidirectional EP7). */
         memcpy(&USBFS_RuntimeConfigDescriptor[total_len], USBFS_RuntimeUacBlock, USBFS_RUNTIME_UAC_BLOCK_SIZE);
         total_len = (uint16_t)(total_len + USBFS_RUNTIME_UAC_BLOCK_SIZE);
         num_interfaces = 7u;
+
+        if (USB_ModeConfig_ModeHasTargetCdcEcm(mode)) {
+            memcpy(&USBFS_RuntimeConfigDescriptor[total_len], USBFS_RuntimeEcmBlock_Uac, USBFS_RUNTIME_ECM_UAC_BLOCK_SIZE);
+            total_len = (uint16_t)(total_len + USBFS_RUNTIME_ECM_UAC_BLOCK_SIZE);
+            num_interfaces = 9u;
+        }
     }
-    else if (USB_ModeConfig_ModeHasTargetCdcAcm(mode)) {
-        memcpy(&USBFS_RuntimeConfigDescriptor[total_len], USBFS_RuntimeAcmBlock, USBFS_RUNTIME_ACM_BLOCK_SIZE);
-        total_len = (uint16_t)(total_len + USBFS_RUNTIME_ACM_BLOCK_SIZE);
-        num_interfaces = 6u;
-    }
-    else if (USB_ModeConfig_ModeHasTargetCdcEcm(mode)) {
-        memcpy(&USBFS_RuntimeConfigDescriptor[total_len], USBFS_RuntimeEcmBlock, USBFS_RUNTIME_ECM_BLOCK_SIZE);
-        total_len = (uint16_t)(total_len + USBFS_RUNTIME_ECM_BLOCK_SIZE);
-        num_interfaces = 6u;
+    else {
+        // USBFS descriptor for Target side (Fedora): HID + Target ECM only
+        // NOTE: Host ACM/ECM are on USBD (Mac side), NOT here
+        if (USB_ModeConfig_ModeHasTargetCdcAcm(mode)) {
+            memcpy(&USBFS_RuntimeConfigDescriptor[total_len], USBFS_RuntimeAcmBlock, USBFS_RUNTIME_ACM_BLOCK_SIZE);
+            total_len = (uint16_t)(total_len + USBFS_RUNTIME_ACM_BLOCK_SIZE);
+            num_interfaces = 6u;
+        }
+        if (USB_ModeConfig_ModeHasTargetCdcEcm(mode)) {
+            uint16_t ecm_block_start = total_len;
+            /* Only combined Host ACM+ECM modes (6/7) put the Target ECM on EP5 + EP7.
+             * Other ECM-bridge modes keep the classic EP5 + EP6 OUT + EP7 IN layout. */
+            if (USB_ModeConfig_ModeHasHostCdcAcm(mode) && USB_ModeConfig_ModeHasHostCdcEcm(mode)) {
+                /* Mode 6/7: Target ECM uses EP5 notification + EP7 bidirectional */
+                memcpy(&USBFS_RuntimeConfigDescriptor[total_len], USBFS_RuntimeEcmBlock_Mode7, USBFS_RUNTIME_ECM_MODE7_BLOCK_SIZE);
+                total_len = (uint16_t)(total_len + USBFS_RUNTIME_ECM_MODE7_BLOCK_SIZE);
+            } else {
+                /* ECM-only / UAC+ECM: Target ECM uses EP5 INT + EP6 OUT + EP7 IN */
+                memcpy(&USBFS_RuntimeConfigDescriptor[total_len], USBFS_RuntimeEcmBlock, USBFS_RUNTIME_ECM_BLOCK_SIZE);
+                total_len = (uint16_t)(total_len + USBFS_RUNTIME_ECM_BLOCK_SIZE);
+            }
+
+            if (USB_ModeConfig_ModeHasTargetCdcAcm(mode)) {
+                /* ACM also present: shift ECM interface numbers +2 (IF4→IF6, IF5→IF7) */
+                uint16_t ecm_block_size = (USB_ModeConfig_ModeHasHostCdcAcm(mode) &&
+                                           USB_ModeConfig_ModeHasHostCdcEcm(mode))
+                                              ? USBFS_RUNTIME_ECM_MODE7_BLOCK_SIZE
+                                              : USBFS_RUNTIME_ECM_BLOCK_SIZE;
+                for (uint16_t i = 0; i < ecm_block_size; i += 9) {
+                    if (i + 2 < ecm_block_size) {
+                        USBFS_RuntimeConfigDescriptor[ecm_block_start + i + 2] += 2;
+                    }
+                }
+                /* Shift endpoint numbers +2 (EP5→EP7, EP6→EP8, EP7→EP9)
+                 * Only needed for non-mode7 ECM block; Mode7 block already has correct EP7 addresses */
+                if (!(USB_ModeConfig_ModeHasHostCdcAcm(mode) && USB_ModeConfig_ModeHasHostCdcEcm(mode))) {
+                    for (uint16_t i = 0; i < USBFS_RUNTIME_ECM_BLOCK_SIZE - 2; i++) {
+                        if (USBFS_RuntimeConfigDescriptor[ecm_block_start + i] == 0x07 &&
+                            USBFS_RuntimeConfigDescriptor[ecm_block_start + i + 1] == 0x05) {
+                            uint8_t addr = USBFS_RuntimeConfigDescriptor[ecm_block_start + i + 2];
+                            uint8_t ep_num = addr & 0x0F;
+                            uint8_t direction = addr & 0x80;
+                            USBFS_RuntimeConfigDescriptor[ecm_block_start + i + 2] = direction | (ep_num + 2);
+                        }
+                    }
+                }
+                // Patch Union Functional Descriptor
+                if (ecm_block_start + 26 < USBFS_RUNTIME_MAX_CONFIG_DESC_SIZE) {
+                    USBFS_RuntimeConfigDescriptor[ecm_block_start + 25] += 2;
+                    USBFS_RuntimeConfigDescriptor[ecm_block_start + 26] += 2;
+                }
+                // Patch IAD
+                if (ecm_block_start + 2 < USBFS_RUNTIME_MAX_CONFIG_DESC_SIZE) {
+                    USBFS_RuntimeConfigDescriptor[ecm_block_start + 2] += 2;
+                }
+                num_interfaces = 8u;
+            }
+            else {
+                // Target ECM only (no Target ACM): IF4-IF5
+                num_interfaces = 6u;
+            }
+        }
+        if (USB_ModeConfig_ModeHasHostCdcNcm(mode)) {
+            /* CDC-NCM bridge mode: NCM block at IF4-IF5 with EP6 IN notification
+             * + EP5 OUT / EP7 IN bulk. */
+            memcpy(&USBFS_RuntimeConfigDescriptor[total_len], USBFS_RuntimeNcmBlock, USBFS_RUNTIME_NCM_BLOCK_SIZE);
+            total_len = (uint16_t)(total_len + USBFS_RUNTIME_NCM_BLOCK_SIZE);
+            num_interfaces = 6u;
+        }
     }
 
     USBFS_RuntimeConfigDescriptor[2] = (uint8_t)total_len;
     USBFS_RuntimeConfigDescriptor[3] = (uint8_t)(total_len >> 8);
     USBFS_RuntimeConfigDescriptor[4] = num_interfaces;
+
     USBFS_RuntimeConfigMode = mode;
     USBFS_RuntimeConfigLen = total_len;
 }
 #endif
 
+#if !USB_WORK_MODE_RUNTIME_PROFILES && USB_WORK_MODE_HAS_HOST_ACM_AND_ECM && USB_WORK_MODE_HAS_TARGET_CDC_ECM
+/* Static USBFS (Target PC) configuration descriptor for the mode-7 bridge.
+ *
+ * With runtime profiles disabled the USBFS port used to fall back to the
+ * combined MyCfgDescr above (8 interfaces / 269 B: 2 HID + Host ACM + Host
+ * ECM + Target ECM).  That layout belongs to the single-controller legacy
+ * design: its interface numbers, HID count and endpoints disagree with what
+ * the USBFS controller actually initialises in this mode (4 HID on EP1..EP4,
+ * EP5 IN notification, EP7 bidirectional) and with the SET_INTERFACE handler,
+ * which both expect the Target ECM on IF4/IF5.  Linux then reports
+ *   "config 1 interface 4 altsetting 0 has 0 endpoint descriptors ..."
+ * and the port never finishes configuration (it drops off the bus in a loop).
+ *
+ * This descriptor is the 6-interface / 188 B layout (109 B HID base + 79 B
+ * mode-7 ECM block) that the runtime builder produces for mode 7:
+ *   IF0..IF3  HID keyboard / rel. mouse / abs. mouse / multimedia (EP1..EP4 IN 8 B)
+ *   IF4       Target CDC-ECM control, EP5 IN notification 16 B, iMACAddress=5
+ *   IF5       Target CDC-ECM data, alt0 empty / alt1 EP7 OUT + EP7 IN 32 B
+ */
+static const uint8_t USBFS_StaticMode7CfgDescr[188] = {
+    /* Configuration Descriptor: wTotalLength 188 = 0x00BC, 6 interfaces */
+    0x09, 0x02, 0xBC, 0x00, 0x06, 0x01, 0x00, 0xA0, 0x32,
+
+    /* Interface 0: HID keyboard (EP1 IN) */
+    0x09, 0x04, 0x00, 0x00, 0x01, 0x03, 0x01, 0x01, 0x00,
+    0x09, 0x21, 0x11, 0x01, 0x00, 0x01, 0x22, 0x3E, 0x00,
+    0x07, 0x05, 0x81, 0x03, 0x08, 0x00, 0x0A,
+
+    /* Interface 1: HID relative mouse (EP2 IN) */
+    0x09, 0x04, 0x01, 0x00, 0x01, 0x03, 0x01, 0x00, 0x00,
+    0x09, 0x21, 0x10, 0x01, 0x00, 0x01, 0x22, 0x34, 0x00,
+    0x07, 0x05, 0x82, 0x03, 0x08, 0x00, 0x01,
+
+    /* Interface 2: HID absolute mouse (EP3 IN) */
+    0x09, 0x04, 0x02, 0x00, 0x01, 0x03, 0x00, 0x00, 0x00,
+    0x09, 0x21, 0x10, 0x01, 0x00, 0x01, 0x22, DEF_USBD_REPORT_DESC_LEN_ABS_MS, 0x00,
+    0x07, 0x05, 0x83, 0x03, 0x08, 0x00, 0x01,
+
+    /* Interface 3: HID multimedia / consumer keys (EP4 IN) */
+    0x09, 0x04, 0x03, 0x00, 0x01, 0x03, 0x00, 0x00, 0x00,
+    0x09, 0x21, 0x11, 0x01, 0x00, 0x01, 0x22, DEF_USBD_REPORT_DESC_LEN_MEDIA, 0x00,
+    0x07, 0x05, 0x84, 0x03, 0x08, 0x00, 0x0A,
+
+    /* IAD: Target CDC-ECM (IF4 = control, IF5 = data) */
+    0x08, 0x0B, 0x04, 0x02, 0x02, 0x06, 0x00, 0x00,
+    /* Interface 4: CDC-ECM control, 1 interrupt IN endpoint (EP5) */
+    0x09, 0x04, 0x04, 0x00, 0x01, 0x02, 0x06, 0x00, 0x00,
+    /* CDC functional: header, union(4,5), Ethernet Networking (iMACAddress=5) */
+    0x05, 0x24, 0x00, 0x10, 0x01,
+    0x05, 0x24, 0x06, 0x04, 0x05,
+    0x0D, 0x24, 0x0F, 0x05, 0x00, 0x00, 0x00, 0x00, 0xEA, 0x05, 0x00, 0x00, 0x00,
+    /* Endpoint: EP5 IN notification, interrupt, 16 B, 16 ms */
+    0x07, 0x05, 0x85, 0x03, 0x10, 0x00, 0x10,
+    /* Interface 5: CDC-ECM data, alt 0 (idle, no endpoints) */
+    0x09, 0x04, 0x05, 0x00, 0x00, 0x0A, 0x00, 0x00, 0x00,
+    /* Interface 5: CDC-ECM data, alt 1 (EP7 OUT + EP7 IN) */
+    0x09, 0x04, 0x05, 0x01, 0x02, 0x0A, 0x00, 0x00, 0x00,
+    /* Endpoint: EP7 OUT bulk, 32 B */
+    0x07, 0x05, 0x07, 0x02, 0x20, 0x00, 0x00,
+    /* Endpoint: EP7 IN bulk, 32 B */
+    0x07, 0x05, 0x87, 0x02, 0x20, 0x00, 0x00,
+};
+typedef char USBFS_StaticMode7CfgDescr_SizeCheck[(sizeof(USBFS_StaticMode7CfgDescr) == 188) ? 1 : -1];
+#endif
+
 const uint8_t *USBFS_GetActiveConfigDescriptorData(uint16_t *len)
 {
-#if USB_WORK_MODE_RUNTIME_PROFILES
+#if USBFS_CFG_DESC_BUILDER
+    /* Runtime profiles: rebuild for the active mode.  Static mode 5
+     * (Target UAC + Target ECM): build the 353-byte HID+UAC+ECM layout. */
     USBFS_BuildRuntimeConfigDescriptor();
     if (len != 0) {
         *len = USBFS_RuntimeConfigLen;
     }
     return USBFS_RuntimeConfigDescriptor;
 #else
+#if USB_WORK_MODE_HAS_HOST_ACM_AND_ECM && USB_WORK_MODE_HAS_TARGET_CDC_ECM
+    /* Mode 7: USBFS must advertise only the Target side (4 HID + Target ECM),
+     * never the combined 8-interface MyCfgDescr. */
+    if (len != 0) {
+        *len = (uint16_t)sizeof(USBFS_StaticMode7CfgDescr);
+    }
+    return USBFS_StaticMode7CfgDescr;
+#else
     if (len != 0) {
         *len = DEF_USBD_CONFIG_DESC_LEN;
     }
     return MyCfgDescr;
+#endif
 #endif
 }
 
@@ -723,7 +1350,11 @@ const uint8_t KeyRepDesc[ ] =
     0xC0                                                    // End Collection
 };
 
-/* Mouse Report Descriptor */
+/* Mouse Report Descriptor
+ * Report (5 bytes): [buttons | dx | dy | wheel | hpan]
+ *   buttons: bit0=L, bit1=R, bit2=M, bit3=Button4 (Back), bit4=Button5 (Forward)
+ *   hpan:    AC Pan (Consumer 0x0238), horizontal wheel, int8
+ */
 const uint8_t MouseRepDesc[ ] =
 {
     0x05, 0x01,                                             // Usage Page (Generic Desktop)
@@ -733,13 +1364,13 @@ const uint8_t MouseRepDesc[ ] =
     0xA1, 0x00,                                             // Collection (Physical)
     0x05, 0x09,                                             // Usage Page (Button)
     0x19, 0x01,                                             // Usage Minimum (Button 1)
-    0x29, 0x03,                                             // Usage Maximum (Button 3)
+    0x29, 0x05,                                             // Usage Maximum (Button 5)
     0x15, 0x00,                                             // Logical Minimum (0)
     0x25, 0x01,                                             // Logical Maximum (1)
     0x75, 0x01,                                             // Report Size (1)
-    0x95, 0x03,                                             // Report Count (3)
+    0x95, 0x05,                                             // Report Count (5)
     0x81, 0x02,                                             // Input (Data,Variable,Absolute)
-    0x75, 0x05,                                             // Report Size (5)
+    0x75, 0x03,                                             // Report Size (3) — padding
     0x95, 0x01,                                             // Report Count (1)
     0x81, 0x01,                                             // Input (Constant,Array,Absolute)
     0x05, 0x01,                                             // Usage Page (Generic Desktop)
@@ -751,18 +1382,27 @@ const uint8_t MouseRepDesc[ ] =
     0x75, 0x08,                                             // Report Size (8)
     0x95, 0x03,                                             // Report Count (3)
     0x81, 0x06,                                             // Input (Data,Variable,Relative)
+    0x05, 0x0C,                                             // Usage Page (Consumer)
+    0x0A, 0x38, 0x02,                                       // Usage (AC Pan)
+    0x75, 0x08,                                             // Report Size (8)
+    0x95, 0x01,                                             // Report Count (1)
+    0x81, 0x06,                                             // Input (Data,Variable,Relative)
     0xC0,                                                   // End Collection
     0xC0                                                    // End Collection
 };
+typedef char MouseRepDesc_SizeCheck[(sizeof(MouseRepDesc) == DEF_USBD_REPORT_DESC_LEN_REL_MS) ? 1 : -1];
 
 /* EP3 Report Descriptor — selected at compile time by EP3_USE_STYLUS
  *
  * EP3_USE_STYLUS not defined  →  AbsMouseRepDesc = Generic Desktop Mouse + Absolute
- *                                  6-byte report: [buttons | X_L|X_H | Y_L|Y_H | wheel]
+ *                                  7-byte report: [buttons | X_L|X_H | Y_L|Y_H | wheel | hpan]
+ *                                  buttons: bit0=L, bit1=R, bit2=M, bit3=Button4 (Back),
+ *                                           bit4=Button5 (Forward); hpan = AC Pan int8
  *                                  Works on: Windows, iOS
  *
  * EP3_USE_STYLUS defined      →  AbsMouseRepDesc = Digitizer Pen / Stylus
  *                                  5-byte report: [InRange+Tip | X_L|X_H | Y_L|Y_H]
+ *                                  (no buttons 4/5, no wheel/pan)
  *                                  Works on: Windows, iOS, Android
  *
  * To switch: edit Version_selection.h — comment/uncomment #define EP3_USE_STYLUS
@@ -800,7 +1440,7 @@ const uint8_t AbsMouseRepDesc[ ] =
     /* Total: 54 bytes = 0x36 */
 };
 #else
-/* --- Generic Desktop Mouse + Absolute (63 bytes = 0x3F) --- */
+/* --- Generic Desktop Mouse + Absolute (74 bytes = 0x4A) --- */
 const uint8_t AbsMouseRepDesc[ ] =
 {
     0x05, 0x01,                                             // Usage Page (Generic Desktop)
@@ -810,14 +1450,14 @@ const uint8_t AbsMouseRepDesc[ ] =
     0xA1, 0x00,                                             // Collection (Physical)
     0x05, 0x09,                                             // Usage Page (Button)
     0x19, 0x01,                                             // Usage Minimum (Button 1)
-    0x29, 0x03,                                             // Usage Maximum (Button 3)
+    0x29, 0x05,                                             // Usage Maximum (Button 5)
     0x15, 0x00,                                             // Logical Minimum (0)
     0x25, 0x01,                                             // Logical Maximum (1)
-    0x95, 0x03,                                             // Report Count (3)
+    0x95, 0x05,                                             // Report Count (5)
     0x75, 0x01,                                             // Report Size (1)
     0x81, 0x02,                                             // Input (Data,Variable,Absolute)
     0x95, 0x01,                                             // Report Count (1)
-    0x75, 0x05,                                             // Report Size (5)
+    0x75, 0x03,                                             // Report Size (3) — padding
     0x81, 0x01,                                             // Input (Constant,Array,Absolute)
     0x05, 0x01,                                             // Usage Page (Generic Desktop)
     0x09, 0x30,                                             // Usage (X)
@@ -833,10 +1473,16 @@ const uint8_t AbsMouseRepDesc[ ] =
     0x75, 0x08,                                             // Report Size (8)
     0x95, 0x01,                                             // Report Count (1)
     0x81, 0x06,                                             // Input (Data,Variable,Relative)
+    0x05, 0x0C,                                             // Usage Page (Consumer)
+    0x0A, 0x38, 0x02,                                       // Usage (AC Pan)
+    0x75, 0x08,                                             // Report Size (8)
+    0x95, 0x01,                                             // Report Count (1)
+    0x81, 0x06,                                             // Input (Data,Variable,Relative)
     0xC0,                                                   // End Collection
     0xC0                                                    // End Collection
 };
 #endif /* EP3_USE_STYLUS */
+typedef char AbsMouseRepDesc_SizeCheck[(sizeof(AbsMouseRepDesc) == DEF_USBD_REPORT_DESC_LEN_ABS_MS) ? 1 : -1];
 
 /* Media Key (Consumer Control + ACPI) Report Descriptor
  * Matches CH9329 CMD=0x03 protocol exactly:
@@ -851,6 +1497,10 @@ const uint8_t AbsMouseRepDesc[ ] =
  *          bit4=Back,    bit5=Forward,bit6=WWW Stop,   bit7=Refresh
  *   Byte4: bit0=Media,   bit1=Explorer,bit2=Calculator,bit3=ScreenSave,
  *          bit4=MyPC,    bit5=Minimize,bit6=Record,    bit7=Rewind
+ *
+ * Report ID 0x03 (Apple function row, 1 data byte):
+ *   Byte2: bit0=Brightness-, bit1=Brightness+, bit2=Mission Control,
+ *          bit3=Launchpad, bit4-7=reserved
  */
 const uint8_t MediaKeyRepDesc[ ] =
 {
@@ -914,6 +1564,26 @@ const uint8_t MediaKeyRepDesc[ ] =
     0x09, 0xB2,        //   Usage (Record)                bit6  (0x00B2)
     0x09, 0xB4,        //   Usage (Rewind)                bit7  (0x00B4)
     0x81, 0x02,        //   Input (Data, Variable, Absolute)
+    0xC0,              // End Collection
+
+    /* ---- Report ID 0x03: Apple function row (1 data byte) ---- */
+    /* Total: 33 bytes. macOS maps these Consumer page usages onto the
+     * laptop function row; see IOKit IOHIDUsageTables.h. */
+    0x05, 0x0C,        // Usage Page (Consumer Devices)
+    0x09, 0x01,        // Usage (Consumer Control)
+    0xA1, 0x01,        // Collection (Application)
+    0x85, 0x03,        //   Report ID (3)
+    0x15, 0x00,        //   Logical Minimum (0)
+    0x25, 0x01,        //   Logical Maximum (1)
+    0x75, 0x01,        //   Report Size (1)
+    0x95, 0x04,        //   Report Count (4)
+    0x09, 0x70,        //   Usage (Display Brightness Decrement)     bit0  F1 (0x0070)
+    0x09, 0x6F,        //   Usage (Display Brightness Increment)     bit1  F2 (0x006F)
+    0x0A, 0x9F, 0x02,  //   Usage (AC Desktop Show All Windows)      bit2  F3 (0x029F)
+    0x0A, 0xA2, 0x02,  //   Usage (AC Desktop Show All Applications) bit3  F4 (0x02A2)
+    0x81, 0x02,        //   Input (Data, Variable, Absolute)
+    0x95, 0x04,        //   Report Count (4) — padding
+    0x81, 0x01,        //   Input (Constant)
     0xC0,              // End Collection
 
     /* ---- Report ID 0x30: Vendor USB mode control Feature report ---- */
@@ -1026,26 +1696,87 @@ const uint8_t MyProdInfo[ ]  =
     't', 0
 };
 
-/* Serial Number Information */
-const uint8_t  MySerNumInfo[ ] =
+/* Serial Number Information (iSerialNumber = 3).
+ *
+ * This was the literal "20250721" -- a build date, identical on every unit, so
+ * two boards attached to the same machine were one device to Windows (COM port
+ * numbers and driver bindings are keyed on the serial).  It now carries the
+ * UID-derived target NIC address, i.e. the twelve hex digits beside the MAC
+ * this port's OS adopts (mac_uid.h).  Same 26-byte layout as iMACAddress, and
+ * DEF_USBD_SN_DESC_LEN reads the length from byte 0, so the size follows.  The
+ * initialiser is the pre-init fallback and documents the legacy value. */
+uint8_t MySerNumInfo[ ] =
 {
-    0x12, // Descriptor length (8 chars * 2 + 2)
+    0x1A, // Descriptor length (12 chars * 2 + 2)
     0x03, // Descriptor type (STRING)
-    '2', 0,
     '0', 0,
     '2', 0,
-    '5', 0,
     '0', 0,
-    '7', 0,
-    '2', 0,
-    '1', 0
+    '0', 0,
+    '0', 0,
+    '0', 0,
+    '0', 0,
+    '0', 0,
+    '0', 0,
+    '0', 0,
+    '0', 0,
+    '0', 0
 };
 
-/* CDC ECM MAC address string: ASCII hex, no separators. */
-const uint8_t MyEcmMacInfo[ ] =
+/* CDC ECM MAC address string: ASCII hex, no separators.
+ *
+ * All three MAC strings below are rewritten from the chip UID by
+ * MyMacInfo_Init() before the USBFS pull-up is enabled; the literals are only
+ * the pre-init fallback (and document the legacy values). */
+uint8_t MyEcmMacInfo[ ] =
 {
     0x1A,
     0x03,
     '0', 0, '2', 0, '0', 0, '0', 0, '0', 0, '0', 0,
     '0', 0, '0', 0, '0', 0, '0', 0, '3', 0, '0', 0
 };
+
+/* Target CDC ECM MAC address string: ASCII hex, no separators.
+ * This iMACAddress is the descriptor MAC macOS adopts as its OWN interface
+ * address. It must therefore DIFFER from the source MAC we put on every
+ * ARP/GARP/ICMP/TCP frame toward the Target (MAC_ROLE_TARGET_PEER): if the two
+ * match, macOS drops our frames as self-MAC and the target can never be
+ * ARP-resolved (SSH CONNECT times out with 0xE1). Same split as the host side
+ * (MAC_ROLE_HOST_NIC vs MAC_ROLE_HOST_PEER). At runtime this holds
+ * MAC_ROLE_TARGET_NIC. */
+uint8_t MyTargetEcmMacInfo[ ] =
+{
+    0x1A,
+    0x03,
+    '0', 0, '2', 0, '0', 0, '0', 0, '0', 0, '0', 0,
+    '0', 0, '0', 0, '0', 0, '3', 0, '0', 0, '0', 0
+};
+
+/* CDC NCM MAC address string (target port): at runtime MAC_ROLE_TARGET_NIC,
+ * the same address USBFS answers for NCM GET_NET_ADDRESS. */
+uint8_t MyNcmMacInfo[ ] =
+{
+    0x1A,
+    0x03,
+    '0', 0, '2', 0, '0', 0, '0', 0, '0', 0, '0', 0,
+    '0', 0, '0', 0, '0', 0, '0', 0, '0', 0, '1', 0
+};
+
+/**
+ * Rewrites the USBFS-side iMACAddress and iSerialNumber strings from the
+ * UID-derived MACs.  Must run before USBFS_Device_Init(ENABLE) connects the
+ * port; main() calls it right before that for exactly this reason.
+ */
+void MyMacInfo_Init(void)
+{
+    /* Mode-independent: this port always reports its own identity. */
+    MacUid_FormatSerial(MySerNumInfo, MAC_ROLE_TARGET_NIC);
+
+#if USB_WORK_MODE_COMPILES_TARGET_CDC_ECM
+    MacUid_FormatString(MyEcmMacInfo,       MAC_HOST_NIC);
+    MacUid_FormatString(MyTargetEcmMacInfo, MAC_TARGET_NIC);
+#endif
+#if USB_WORK_MODE_COMPILES_BRIDGE_NCM
+    MacUid_FormatString(MyNcmMacInfo,       MAC_TARGET_NIC);
+#endif
+}
