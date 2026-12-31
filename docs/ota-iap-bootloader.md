@@ -36,7 +36,9 @@ Operator's guide (how to run the update): [`docs/ota-update-guide.md`](ota-updat
 | BOOT | `0x00000 - 0x05FFF` | 24K | Ed25519 (monocypher) + raw-DEFLATE inflate + flash + CRC32; currently 19,112 B |
 | META | `0x06000 - 0x06FFF` | 4K | 16 x 256 B pages, 32 B records, 8 per page |
 | APP | `0x07000 - 0x42FFF` | 240K | linked at `OTA_APP_BASE`; ~225 KB used |
-| STAGING | `0x43000 - 0x6BFFF` | 168K | max package payload 171,904 B (`OTA_MAX_COMP_SIZE`) |
+| STAGING | `0x43000 - 0x69FFF` | 156K | max package payload 159,616 B (`OTA_MAX_COMP_SIZE`) |
+| BLE pair config | `0x6A000` | 4K | `ble_pair_config.c` (reserved, never touched by OTA) |
+| ECM IP config | `0x6B000`, `0x6C000` | 8K | `ecm_ip_config.c` dual pages A/B (reserved) |
 | config pages | `0x6D000`, `0x6E000`, `0x6F000` | 12K | BLENAMECFG / DEFTCFG / USBMODECFG (unchanged) |
 | data region | `0x70000 - 0x77FFF` | 32K | SNV bond record at `0x77C00` (unchanged) |
 

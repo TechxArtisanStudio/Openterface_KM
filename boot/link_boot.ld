@@ -5,7 +5,7 @@
  *   0x0000-0x5FFF  BOOT     24K
  *   0x6000-0x6FFF  META      4K  (append-only update log)
  *   0x7000-0x42FFF APP     240K  (linked from HAL/Link.ld at OTA_APP_BASE)
- *   0x43000-0x6BFFF STAGING 168K
+ *   0x43000-0x69FFF STAGING 156K (0x6A000.. are reserved config pages)
  *
  * 24K is what Ed25519 verification (Monocypher, RFC 8032) + the DEFLATE
  * decoder + CRC32/META + flash driver cost with -Os (measured ~19K).

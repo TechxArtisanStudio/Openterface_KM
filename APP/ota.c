@@ -2,7 +2,7 @@
  * Route I: application-side DFU receiver (CH9329 commands 0x40..0x44).
  *
  * Receives a signed OTA package over the host ACM CH9329 channel and writes
- * it verbatim into the STAGING partition (0x43000-0x6BFFF): [hdr 64]
+ * it verbatim into the STAGING partition (0x43000-0x69FFF, 156K): [hdr 64]
  * [comp payload][sig 64], the exact layout the bootloader verifies.  Only
  * STAGING is ever erased or programmed here; BOOT (0x0000) and META (0x6000)
  * are out of reach for this writer, and META is only appended through

@@ -10,7 +10,9 @@
  *   0x00000 - 0x05FFF  24K   BOOT      never written at runtime
  *   0x06000 - 0x06FFF   4K   META      append-only update log
  *   0x07000 - 0x42FFF 240K   APP       linked at OTA_APP_BASE
- *   0x43000 - 0x6BFFF 168K   STAGING   OTA package (header|comp|sig)
+ *   0x43000 - 0x69FFF 156K   STAGING   OTA package (header|comp|sig)
+ *   0x6A000            4K    BLE pair config page (ble_pair_config.c)
+ *   0x6B000 - 0x6CFFF   8K   ECM IP config pages A/B (ecm_ip_config.c)
  *   0x6D000..         12K    config pages (BLENAMECFG/DEFTCFG/USBMODECFG)
  *   0x70000 - 0x77FFF  32K   data region (SNV bond record at 0x77C00)
  *
@@ -39,7 +41,10 @@
 #define OTA_APP_BASE         0x00007000UL
 #define OTA_APP_SIZE         0x0003C000UL   /* 240K */
 #define OTA_STAGING_BASE     0x00043000UL
-#define OTA_STAGING_SIZE     0x0002A000UL   /* 168K */
+/* 156K, ending at 0x69FFF: 0x6A000 is the BLE pair config page and
+ * 0x6B000/0x6C000 are the ECM IP config dual pages.  STAGING must never
+ * reach them - an earlier 168K map (to 0x6BFFF) was wrong. */
+#define OTA_STAGING_SIZE     0x00027000UL   /* 156K */
 
 /* Fast-program/erase page (FLASH_ErasePage_Fast / FLASH_ProgramPage_Fast) */
 #define OTA_PAGE_SIZE        256UL
@@ -67,7 +72,7 @@
 /* Payload compression (fixed for hdr_ver 1): raw DEFLATE bitstream
  * (RFC 1951, no zlib/gzip wrapper), produced by zlib with wbits=-15 and
  * decoded by boot/inflate.c.  LZ-only formats were measured at 77-84% on the
- * 223K app image (too big for the 168K staging area); DEFLATE gets ~67%. */
+ * 223K app image (too big for the staging area); DEFLATE gets ~67%. */
 #define OTA_COMP_DEFLATE       1u
 
 typedef struct {

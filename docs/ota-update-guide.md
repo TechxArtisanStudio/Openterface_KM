@@ -33,7 +33,7 @@ cd ~/projects/Openterface/Openterface_KM
 ==> Package: .../output/openterface-km-firmware-keymod-plus-v2.ota
 ==> Detected bench xHCI controller; will rebind 0000:00:15.0 if the port stalls after reset
 ==> Uploading: the device resets itself after APPLY (no power cycle)...
-device: hw_id=3 installed_version=1 rollback_floor=1 max_comp=171904
+device: hw_id=3 installed_version=1 rollback_floor=1 max_comp=159616
 START accepted: version=2 raw=225176 comp=150371 (66.8%)
    ...
 uploaded 150499 bytes (150371 payload + 128 header/sig) in 36.2s (4158 B/s)
@@ -138,7 +138,7 @@ python3 tools/ota_upload.py info
 | 0x03 | ERR_HDR | 包头或包头 CRC 错；重新打包 |
 | 0x04 | ERR_HW | 包的 `hw_id` 与设备不符；用 `--product` 选对产品（kvmgo 1 / minikvm 2 / keymod 3） |
 | 0x05 | ERR_ROLLBACK | `fw_version` 低于回滚下限；用更大的版本号 |
-| 0x06 | ERR_SIZE | 压缩后超过 STAGING 上限 171,904 B；裁体积 |
+| 0x06 | ERR_SIZE | 压缩后超过 STAGING 上限 159,616 B；裁体积 |
 | 0x07 | ERR_OFFSET | DATA 偏移不连续（传输丢帧）；脚本会自动重发/回绕，频繁出现时减小 `--chunk` 或加大 `--timeout` |
 | 0x08 | ERR_FLASH | STAGING 擦写或回读校验失败；重试，仍失败走 ROM ISP |
 | 0x09 | ERR_CRC | 暂存内容 CRC 不符（传输损坏）；重跑脚本 |
@@ -176,7 +176,7 @@ python3 tools/ota_upload.py info
 - 签名强制且只在 BOOT 里校验（app 无 RAM 做 Ed25519）：换了密钥的包能上传到 APPLY，但会被 BOOT 拒绝并继续启动旧固件，所以「上传成功」不等于「已安装」，以脚本最后一步的复核为准。
 - `fw_version` 必须单调递增；回滚下限取自 META 最新 OK 记录。
 - 数据通路仅 Host ACM；BLE 与网络桥隧道调用 `0x40–0x44` 会被 `DENIED`。
-- BOOT 自身不能被 OTA 更新；改了 bootloader 只能 ROM ISP。APP 分区上限 240K（当前 app 约 225K），STAGING 压缩上限 171,904 B（当前约 150K）。
+- BOOT 自身不能被 OTA 更新；改了 bootloader 只能 ROM ISP。APP 分区上限 240K（当前 app 约 225K），STAGING 压缩上限 159,616 B（当前约 150K）。
 - 已知限制：DATA 每帧 128 B、约 4.2 KB/s；OPQT 尚未接入 0x40–0x44；META 为页级 RMW 日志，擦写窗口内掉电最多可能丢 8 条记录（不影响已安装固件启动）。
 
 ## 9. 相关文件

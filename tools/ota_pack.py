@@ -41,8 +41,10 @@ OTA_META_BASE = 0x6000           # 4K append-only update log
 OTA_META_SIZE = 0x1000
 OTA_APP_BASE = 0x7000            # application link/load address
 OTA_APP_SIZE = 0x3C000           # 240K
-OTA_STAGING_BASE = 0x43000       # 168K, fills up to the config pages
-OTA_STAGING_SIZE = 0x2A000
+OTA_STAGING_BASE = 0x43000       # 156K, ends at 0x69FFF; 0x6A000 is the BLE
+                                 # pair config page and 0x6B000/0x6C000 are the
+                                 # ECM IP config pages (never touched by OTA)
+OTA_STAGING_SIZE = 0x27000
 OTA_MAX_COMP_SIZE = OTA_STAGING_SIZE - OTA_HDR_SIZE - OTA_SIG_SIZE
 
 HDR_FMT = "<IBBHIIIIII32s"    # magic, ver, hw, flags, ver, raw, comp, rawcrc, compcrc, hdrcrc, hash
