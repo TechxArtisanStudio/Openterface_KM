@@ -161,6 +161,24 @@ build_firmware() {
     local make_args="PRODUCT=${target} ${EXTRA_MAKE_ARGS}"
     local config effective_mode
 
+    # The legacy 1-byte firmware info version (CH9329 GET_INFO data[3], BLE
+    # firmware info) is a separate field from the OTA fw_version, but both come
+    # from the release number. Derive it the way CI does (v0.0.7 -> 0x07)
+    # whenever --ota-version is given, unless FIRMWARE_VERSION was passed via
+    # --make-arg. The field is one byte, so 1..254 (up to v0.2.54) only.
+    if [[ -n "${OTA_VERSION}" && " ${make_args} " != *" FIRMWARE_VERSION="* ]]; then
+        if [[ ! "${OTA_VERSION}" =~ ^[0-9]+$ ]]; then
+            echo -e "${RED}✗ --ota-version '${OTA_VERSION}' is not a number${NC}"
+            return 1
+        fi
+        local fw_num=$(( 10#${OTA_VERSION} ))
+        if (( fw_num < 1 || fw_num > 254 )); then
+            echo -e "${RED}✗ --ota-version ${OTA_VERSION} does not fit the 1-byte FIRMWARE_VERSION (1..254, i.e. up to v0.2.54)${NC}"
+            return 1
+        fi
+        make_args="${make_args} $(printf 'FIRMWARE_VERSION=0x%02X' "${fw_num}")"
+    fi
+
     config=$(make --no-print-directory ${make_args} show-config)
 
     # USB_WORK_MODE_RUNTIME_PROFILES=1 compiles every descriptor variant of the

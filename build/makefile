@@ -339,6 +339,15 @@ CFLAGS += -include stdint.h -include stddef.h
 CFLAGS += -Dversion=$(BOARD_VERSION)
 CFLAGS += -DUSB_WORK_MODE=$(USB_WORK_MODE_ID)
 
+# Legacy 1-byte firmware info version (CH9329 GET_INFO data[3], BLE firmware
+# info). The default lives in APP/include/Version_selection.h; CI derives it
+# from the release tag and passes it on the command line, e.g.
+#   make PRODUCT=keymod-plus FIRMWARE_VERSION=0x07
+# Empty (the default) keeps the header value.
+ifneq ($(strip $(FIRMWARE_VERSION)),)
+CFLAGS += -DFIRMWARE_VERSION=$(FIRMWARE_VERSION)
+endif
+
 # libwchble.a is a single all-role archive (peripheral + central + observer,
 # periodic advertising, PAwR, initiator SMP, HCI test modes, CTE, resolving
 # list). The firmware only ever runs as a bonded GATT-server peripheral, yet

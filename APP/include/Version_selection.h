@@ -13,9 +13,14 @@
 #define version 3
 #endif
 
-/* Firmware version - incremented with each release */
+/* Legacy 1-byte firmware info version, reported in CH9329 GET_INFO data[3]
+ * and the BLE firmware-info characteristic. This is NOT the Route I OTA
+ * fw_version (that one is uint32 and derived from the release tag by
+ * tools/ota_pack.py). Keep it in step with the release line: CI overrides it
+ * with -DFIRMWARE_VERSION=0xNN derived from the tag (v0.0.7 -> 0x07). It is
+ * one byte, so the usable range is 1..0xFE (up to v0.2.54). */
 #ifndef FIRMWARE_VERSION
-#define FIRMWARE_VERSION 0x06
+#define FIRMWARE_VERSION 0x07
 #endif
 /* EP3_USE_STYLUS is now controlled by the build system.
  * Use:  make ENABLE_STYLUS=1   (stylus / touchscreen mode)

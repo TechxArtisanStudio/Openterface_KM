@@ -96,6 +96,28 @@ jobs:
       with:
         python-version: '3.11'
 
+    # Legacy 1-byte firmware info version (CH9329 GET_INFO data[3], BLE
+    # firmware info). It is separate from the Route I OTA fw_version, and both
+    # are derived from the release tag so they cannot drift apart:
+    # v0.0.7 -> OTA fw_version 7, FIRMWARE_VERSION 0x07. Only one byte is
+    # available (1..254 = up to v0.2.54), so a release past that fails here
+    # loudly instead of truncating. Push/PR builds have no ota_version and
+    # keep the default from APP/include/Version_selection.h.
+    - name: Resolve firmware info version
+      shell: bash
+      env:
+        OTA_VERSION: ${{ inputs.ota_version }}
+      run: |
+        fw_override=""
+        if [[ -n "${OTA_VERSION}" ]]; then
+          if [[ ! "${OTA_VERSION}" =~ ^[0-9]+$ ]] || (( 10#${OTA_VERSION} < 1 || 10#${OTA_VERSION} > 254 )); then
+            echo "::error::ota_version '${OTA_VERSION}' does not fit the 1-byte FIRMWARE_VERSION (1..254, i.e. up to v0.2.54)"
+            exit 1
+          fi
+          printf -v fw_override ' FIRMWARE_VERSION=0x%02X' "$(( 10#${OTA_VERSION} ))"
+        fi
+        echo "FW_OVERRIDE=${fw_override}" >> "$GITHUB_ENV"
+
     - name: Create output directory
       run: New-Item -ItemType Directory -Path "${{ env.OUTPUT_DIR }}" -Force
 
@@ -155,7 +177,7 @@ jobs:
           Write-Host "✗ KVMGo must resolve to USB_WORK_MODE=hid_acm_ncm_bridge (mode 9, HID + CDC-ACM + CDC-NCM)" -ForegroundColor Red
           exit 1
         }
-        make -j4 PRODUCT=kvmgo${{ env.BLE_OVERRIDE }}${{ env.PROFILES_OVERRIDE }}${{ env.SLIM_OVERRIDE }} all
+        make -j4 PRODUCT=kvmgo${{ env.BLE_OVERRIDE }}${{ env.PROFILES_OVERRIDE }}${{ env.SLIM_OVERRIDE }}${{ env.FW_OVERRIDE }} all
         if ($LASTEXITCODE -ne 0) {
           Write-Host "✗ KVMGo build failed with exit code $LASTEXITCODE" -ForegroundColor Red
           exit 1
@@ -207,7 +229,7 @@ jobs:
           Write-Host "✗ Mini-KVM v1.2 must resolve to USB_WORK_MODE=hid_acm (mode 1, HID + CDC-ACM only)" -ForegroundColor Red
           exit 1
         }
-        make -j4 PRODUCT=minikvm${{ env.BLE_OVERRIDE }}${{ env.PROFILES_OVERRIDE }} all
+        make -j4 PRODUCT=minikvm${{ env.BLE_OVERRIDE }}${{ env.PROFILES_OVERRIDE }}${{ env.FW_OVERRIDE }} all
         if ($LASTEXITCODE -ne 0) {
           Write-Host "✗ Mini-KVM v1.2 build failed with exit code $LASTEXITCODE" -ForegroundColor Red
           exit 1
@@ -247,7 +269,7 @@ jobs:
         $env:RISC_COMPILER_PATH = "C:\tools\risc-none-embed-gcc"
         make clean
         make --no-print-directory PRODUCT=keymod-plus USB_TRANSPORT=acm-ncm show-config
-        make -j4 PRODUCT=keymod-plus USB_TRANSPORT=acm-ncm${{ env.BLE_OVERRIDE }}${{ env.PROFILES_OVERRIDE }}${{ env.SLIM_OVERRIDE }} all
+        make -j4 PRODUCT=keymod-plus USB_TRANSPORT=acm-ncm${{ env.BLE_OVERRIDE }}${{ env.PROFILES_OVERRIDE }}${{ env.SLIM_OVERRIDE }}${{ env.FW_OVERRIDE }} all
         if ($LASTEXITCODE -ne 0) {
           Write-Host "✗ KeyMod Plus build failed with exit code $LASTEXITCODE" -ForegroundColor Red
           exit 1
@@ -287,7 +309,7 @@ jobs:
         $env:RISC_COMPILER_PATH = "C:\tools\risc-none-embed-gcc"
         make clean
         make --no-print-directory PRODUCT=keymod-mini show-config
-        make -j4 PRODUCT=keymod-mini${{ env.BLE_OVERRIDE }}${{ env.PROFILES_OVERRIDE }}${{ env.SLIM_OVERRIDE }} all
+        make -j4 PRODUCT=keymod-mini${{ env.BLE_OVERRIDE }}${{ env.PROFILES_OVERRIDE }}${{ env.SLIM_OVERRIDE }}${{ env.FW_OVERRIDE }} all
         if ($LASTEXITCODE -ne 0) {
           Write-Host "✗ KeyMod Mini build failed with exit code $LASTEXITCODE" -ForegroundColor Red
           exit 1
