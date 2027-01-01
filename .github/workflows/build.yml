@@ -21,6 +21,10 @@ on:
         required: false
         default: ''
         type: string
+    secrets:
+      OTA_SIGNING_SEED:
+        description: 32-byte hex Ed25519 seed that signs .ota packages (must match boot/ota_pubkey.h); omitted = dev key
+        required: false
   workflow_dispatch:
     inputs:
       enable_ble:
@@ -338,11 +342,18 @@ jobs:
         if [[ -n "${OTA_SIGNING_SEED:-}" ]]; then
           # Production signing key: 32-byte hex seed stored as the repository
           # secret OTA_SIGNING_SEED (one line, no comments).  Never echo it.
+          if [[ ! "${OTA_SIGNING_SEED}" =~ ^[0-9a-fA-F]{64}$ ]]; then
+            echo "::error::OTA_SIGNING_SEED must be exactly 64 hex characters (32-byte Ed25519 seed)"
+            exit 1
+          fi
           seed_file="ota_signing.seed"
           printf '%s\n' "${OTA_SIGNING_SEED}" | tr -d '\r' > "${seed_file}"
+          # Refuse to sign packages with a key the shipped bootloader does not
+          # trust: the derived public key must equal boot/ota_pubkey.h.
+          python tools/ota_pack.py keycheck --seed "${seed_file}" --header boot/ota_pubkey.h
           echo "Signing OTA packages with the OTA_SIGNING_SEED repository secret"
         else
-          echo "::warning::OTA_SIGNING_SEED secret is not set; OTA packages will be signed with the DEVELOPMENT key (tools/ota_devkey.seed)"
+          echo "::warning::OTA_SIGNING_SEED secret is not set; OTA packages are signed with the DEVELOPMENT key (tools/ota_devkey.seed), which production bootloaders (boot/ota_pubkey.h) reject"
         fi
 
         for spec in kvmgo:1 mini-kvm:2 keymod-plus:3 keymod-mini:3; do

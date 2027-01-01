@@ -60,7 +60,9 @@ Options:
                          kvmgo | minikvm | keymod-plus | keymod-plus-beta | keymod-mini
   -c, --compiler PATH    RISC-V toolchain bin dir (default: auto - \$RISC_COMPILER_PATH,
                          bbot MRS GCC 8.2, ~/tools/wch-wrappers)
-  -s, --seed FILE        Ed25519 signing seed (default: build.sh's dev key)
+  -s, --seed FILE        Ed25519 signing seed (default: \$OTA_SEED, else
+                         ~/.config/openterface/ota_release.seed when present
+                         (release key), else build.sh's development key)
       --pkg FILE         Skip the build and upload this package as-is
       --no-build         Do not rebuild; reuse output/...-vN.ota
       --port DEV         Preferred host ACM port (default: auto-scan /dev/ttyACM*)
@@ -105,6 +107,17 @@ while [[ $# -gt 0 ]]; do
         *) die "Unknown option: $1 (try --help)" ;;
     esac
 done
+
+# Signing seed resolution: explicit --seed > $OTA_SEED > the release seed
+# installed on this host > build.sh's development key (only accepted by a boot
+# that was itself built with the dev public key).
+if [[ -z "$SEED" ]]; then
+    if [[ -n "${OTA_SEED:-}" ]]; then
+        SEED="$OTA_SEED"
+    elif [[ -f "$HOME/.config/openterface/ota_release.seed" ]]; then
+        SEED="$HOME/.config/openterface/ota_release.seed"
+    fi
+fi
 
 # --- Helpers ---
 detect_compiler() {
@@ -174,7 +187,14 @@ if [[ -z "$PKG" && "$NO_BUILD" -eq 0 ]]; then
     build_cmd+=(--ota-version "$VERSION")
     [[ -n "$SEED" ]] && build_cmd+=(--ota-seed "$SEED")
     build_cmd+=("$PRODUCT")
+    eff_seed="${SEED:-$ROOT_DIR/tools/ota_devkey.seed}"
+    if [[ -f "$ROOT_DIR/boot/ota_pubkey.h" ]] && \
+       ! "$PY" "$ROOT_DIR/tools/ota_pack.py" keycheck --seed "$eff_seed" \
+             --header "$ROOT_DIR/boot/ota_pubkey.h" >/dev/null 2>&1; then
+        warn "signing seed ${eff_seed} does not match boot/ota_pubkey.h; the bootloader will reject this package (pass --seed with the release key)"
+    fi
     log "Building ${PRODUCT} v${VERSION} (compiler: ${COMPILER:-PATH})..."
+    log "Signing seed: ${eff_seed}"
     if [[ "$DRY_RUN" -eq 1 ]]; then
         echo "    (dry-run) ${build_cmd[*]}"
     else

@@ -162,15 +162,21 @@ verify only).
 ### `tools/ota_pack.py` (pure Python, stdlib + own Ed25519)
 
 ```
-ota_pack.py keygen  [--seed-out tools/ota_devkey.seed] [--header-out boot/ota_pubkey.h]
-ota_pack.py pack    --app build/openterface-km-firmware.bin --hw-id 3 --version N -o fw.ota
-ota_pack.py info    fw.ota [--pubkey HEX]
-ota_pack.py combine --boot boot/boot.bin --app build/openterface-km-firmware.bin -o full.bin
+ota_pack.py keygen   [--seed-out tools/ota_devkey.seed] [--header-out boot/ota_pubkey.h]
+ota_pack.py pack     --app build/openterface-km-firmware.bin --hw-id 3 --version N -o fw.ota
+ota_pack.py info     fw.ota [--pubkey HEX]
+ota_pack.py combine  --boot boot/boot.bin --app build/openterface-km-firmware.bin -o full.bin
+ota_pack.py keycheck --seed release.seed --header boot/ota_pubkey.h
 ota_pack.py selftest
 ```
 
 `pack` prints raw/compressed sizes and ratio and self-verifies signature and hashes. The default
-signing seed is `tools/ota_devkey.seed`; its public key is in `boot/ota_pubkey.h`.
+signing seed is `tools/ota_devkey.seed` (the public development key). `boot/ota_pubkey.h` holds
+the **production** public key `8b07c56fbc3d037b30ebb6050a374c452239a6645f74c5c6a1888a0372cb66c0`;
+its seed lives in the `OTA_SIGNING_SEED` repository secret and offline copies at
+`~/.config/openterface/ota_release.seed` (never in the repository). `keycheck` derives the
+public key from a seed and compares it with `boot/ota_pubkey.h`; CI runs it before signing so a
+mismatched or malformed secret fails the build instead of shipping rejected packages.
 
 ### `tools/ota_upload.py` (stdlib raw-tty CH9329 client)
 
@@ -226,9 +232,11 @@ version was supplied, `-v<N>.ota`.
 - **Releases:** `release.yml` bumps the tag `vX.Y.Z`, passes
   `ota_version = X*10000 + Y*100 + Z` (v1.2.3 -> 10203; minor/patch must stay < 100,
   the job fails otherwise) and attaches the `.ota` files to the GitHub Release.
-- **Signing:** set the repository secret `OTA_SIGNING_SEED` to the 32-byte hex Ed25519
-  seed line; without it the workflow warns and signs with the development key
-  (`tools/ota_devkey.seed`).  `release.yml` forwards the secret with `secrets: inherit`.
+- **Signing:** the repository secret `OTA_SIGNING_SEED` holds the production 32-byte hex
+  Ed25519 seed (configured; its public key is `boot/ota_pubkey.h`).  The workflow checks the
+  format and that the derived public key matches `boot/ota_pubkey.h` before packing; without
+  the secret it warns and signs with the development key (`tools/ota_devkey.seed`), which a
+  production bootloader rejects.  `release.yml` forwards the secret with `secrets: inherit`.
 - **Size:** because the Route I APP partition is 240K, the BLE-capable products are built
   with `BLE_SLIM=1` (KVMGo 227,512 B; without it ld overflows the 240K partition by 824 B).
   Compressed sizes leave ~7.4K of the 156K STAGING headroom on the BLE products
@@ -325,9 +333,14 @@ Notes:
 - BOOT itself is not updatable over the air; ROM ISP (BOOT button / control board) remains the
   factory recovery path. `boot_jump_app` passes no parameters; BOOT banner/version is not exposed
   over CH9329 yet.
-- **Dev key**: `tools/ota_devkey.seed` and `boot/ota_pubkey.h` are a development key pair. A
-  production release must generate a key pair offline (`ota_pack.py keygen`), rebuild BOOT with
-  the production `ota_pubkey.h`, and keep the seed out of the repository.
+- **Signing keys**: `boot/ota_pubkey.h` is the production public key.  Its seed is stored in
+  the GitHub secret `OTA_SIGNING_SEED` and offline copies at
+  `~/.config/openterface/ota_release.seed` (0600) on the release workstation and bench host;
+  it is not in the repository.  `tools/ota_devkey.seed` is a public development key and only
+  works with a BOOT built from the dev public key - production BOOT rejects dev-signed
+  packages.  Key rotation: generate a new pair (`ota_pack.py keygen`), update the secret and
+  `boot/ota_pubkey.h`, rebuild BOOT and reflash field devices via ROM ISP (old BOOT only
+  trusts the old key).
 - Flash read protection / debug lock for production (audit item) is not part of this change.
 
 ## 10. Bench validation (KeyMod Plus, hw_id 3, bbot + ctrl board)

@@ -23,7 +23,7 @@ cd ~/projects/Openterface/Openterface_KM
 ./tools/ota_update.sh
 ```
 
-它会读取设备当前的 `installed_version` 和 `rollback_floor`，按 `max(installed, floor) + 1` 自动取下一版本号，完成全部步骤。台架实测（v1 → v2）的典型输出：
+它会读取设备当前的 `installed_version` 和 `rollback_floor`，按 `max(installed, floor) + 1` 自动取下一版本号，完成全部步骤。本机存在 `~/.config/openterface/ota_release.seed`（生产发布密钥）时脚本会自动用它签名，否则退回仓库开发密钥。台架实测（v1 → v2）的典型输出：
 
 ```
 ==> Reading device state (OTA_INFO)...
@@ -54,7 +54,7 @@ OK: device back on /dev/ttyACM1, installed_version=2 (after 21.7s)
 | `-v, --version N` | 设备当前 `max(installed, floor)+1` | 指定 `fw_version`；无设备或只编译时必填 |
 | `-p, --product NAME` | `keymod-plus` | `kvmgo` / `minikvm` / `keymod-plus` / `keymod-plus-beta` / `keymod-mini` |
 | `-c, --compiler PATH` | 自动探测 | RISC-V 工具链 `bin` 目录 |
-| `-s, --seed FILE` | `tools/ota_devkey.seed`（开发密钥） | Ed25519 签名种子 |
+| `-s, --seed FILE` | `$OTA_SEED` → `~/.config/openterface/ota_release.seed` → `tools/ota_devkey.seed` | Ed25519 签名种子；本机有生产种子时自动使用，也可显式传 `-s` |
 | `--pkg FILE` | — | 不编译，直接上传已有 `.ota` 包 |
 | `--no-build` | — | 不编译，复用 `output/...-vN.ota`（建议同时给 `--version`） |
 | `--port DEV` | 自动扫描 | 优先尝试的 ACM 口，失败仍会扫其它 `/dev/ttyACM*` |
@@ -90,7 +90,7 @@ OK: device back on /dev/ttyACM1, installed_version=2 (after 21.7s)
 也可以在 GitHub Actions 出包：`Build Openterface Keyboard and Mouse emulator firmware` 手动触发时把
 `ota_version` 填上（如 `10203`），四个产品的 artifact 里就会多出 `-v10203.ota` 和 `-full.bin`。
 `Release` 流程会自动把 tag `vX.Y.Z` 换算成 `X*10000+Y*100+Z` 并附带 `.ota`。
-签名用仓库 secret `OTA_SIGNING_SEED`（32 字节 hex seed，一行）；未配置时用开发密钥并给出 warning。
+签名用仓库 secret `OTA_SIGNING_SEED`（32 字节 hex seed，一行）——已配置为生产密钥，与 `boot/ota_pubkey.h` 里的生产公钥配套；CI 会校验 secret 格式以及它推导出的公钥是否与 `boot/ota_pubkey.h` 一致，不一致直接失败。未配置时才退回开发密钥并给出 warning（生产 BOOT 会拒绝开发密钥签名的包）。
 CI 的 BLE 产品带 `BLE_SLIM=1` 编译（KVMGo 227.5K，否则 240K APP 分区放不下）。
 
 ### 6.2 只重传 / 传已有包
@@ -107,7 +107,9 @@ cd ~/projects/Openterface/Openterface_KM
 export MRS=$HOME/tools/MRS-linux-x64/resources/app/resources/linux/components/WCH/Toolchain/RISC-V\ Embedded\ GCC/bin
 
 # 1) 编译 + 打包（Mac 上 --compiler 换成 ~/tools/wch-wrappers）
-./build.sh --compiler "$MRS" --ota-version 2 keymod-plus
+#    生产密钥在 ~/.config/openterface/ota_release.seed，必须用 --ota-seed 指定
+./build.sh --compiler "$MRS" --ota-version 2 \
+    --ota-seed ~/.config/openterface/ota_release.seed keymod-plus
 
 # 2) 查包和设备（设备应为 installed_version=1 rollback_floor=1）
 python3 tools/ota_pack.py info output/openterface-km-firmware-keymod-plus-v2.ota
@@ -171,10 +173,21 @@ python3 tools/ota_upload.py info
 
 ## 8. 安全与注意事项
 
-- **开发密钥**：`tools/ota_devkey.seed` 与 `boot/ota_pubkey.h` 是仓库里的开发密钥，只用于测试。生产发布必须离线生成密钥对并重编 BOOT：
+- **签名密钥（生产已配置）**：`boot/ota_pubkey.h` 中固化了生产 Ed25519 公钥
+  `8b07c56fbc3d037b30ebb6050a374c452239a6645f74c5c6a1888a0372cb66c0`，对应私钥种子保存在：
+  - GitHub 仓库 secret `OTA_SIGNING_SEED`（CI / Release 自动签名用）；
+  - 本机与 bbot 台架的 `~/.config/openterface/ota_release.seed`（权限 0600，**不在仓库内**）。
+
+  本地给生产 BOOT 打包时必须带 `--ota-seed`（`ota_update.sh` 会自动选用本机这个文件）；也可以用
+  `python3 tools/ota_pack.py keycheck --seed ~/.config/openterface/ota_release.seed --header boot/ota_pubkey.h`
+  核对种子和公钥是否配套。仓库里的 `tools/ota_devkey.seed` 是公开的开发密钥，只对用开发公钥编译的旧 BOOT 有效，生产 BOOT 会拒绝它签名的包。
+
+  **务必备份生产种子**：GitHub secret 设置后无法再读回，本地文件丢失就只能轮换密钥（并让现场设备经 ROM ISP 重刷 BOOT）。
+- **轮换 / 换钥**：
 
   ```bash
   python3 tools/ota_pack.py keygen --seed-out <离线目录>/release.seed --header-out boot/ota_pubkey.h
+  grep -v '^#' <离线目录>/release.seed | tr -d '\n' | gh secret set OTA_SIGNING_SEED -R TechxArtisanStudio/Openterface_KM
   ./build.sh --ota-seed <离线目录>/release.seed --ota-version N <product>
   ```
 

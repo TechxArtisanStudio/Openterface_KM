@@ -18,11 +18,13 @@ Usage:
     ota_pack.py pack --app app.bin --hw-id 3 --version 7 --seed tools/ota_devkey.seed -o fw.ota
     ota_pack.py info fw.ota
     ota_pack.py combine --boot boot.bin --app app.bin -o full.bin   # ROM ISP image
+    ota_pack.py keycheck --seed release.seed --header boot/ota_pubkey.h
     ota_pack.py selftest
 """
 import argparse
 import hashlib
 import os
+import re
 import struct
 import sys
 import zlib
@@ -381,6 +383,21 @@ def _cmd_selftest(_args):
     return 0
 
 
+def _cmd_keycheck(args):
+    seed = _load_seed(args.seed)
+    pub = ed25519_public(seed)
+    if args.header:
+        text = open(args.header).read()
+        hdr = bytes(int(x, 16) for x in re.findall(r"0x([0-9a-fA-F]{2})u", text))
+        if hdr != pub:
+            print("MISMATCH: seed public key %s != %s (%s)" % (pub.hex(), hdr.hex(), args.header))
+            return 1
+        print("OK: seed public key %s matches %s" % (pub.hex(), args.header))
+    else:
+        print("pubkey: %s" % pub.hex())
+    return 0
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -409,6 +426,11 @@ def main(argv=None):
     p.add_argument("--app", required=True, help="application .bin (linked at 0x7000)")
     p.add_argument("-o", "--out", required=True)
     p.set_defaults(func=_cmd_combine)
+
+    p = sub.add_parser("keycheck")
+    p.add_argument("--seed", default=None, help="32-byte hex seed file (default tools/ota_devkey.seed)")
+    p.add_argument("--header", default=None, help="boot/ota_pubkey.h to compare the derived public key against")
+    p.set_defaults(func=_cmd_keycheck)
 
     p = sub.add_parser("selftest")
     p.set_defaults(func=_cmd_selftest)
