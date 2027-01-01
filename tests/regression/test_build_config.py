@@ -74,6 +74,39 @@ def show_config(product: str, **overrides: str) -> tuple[str, int]:
 
 
 @needs_make
+def test_flash_refuses_the_app_only_image() -> None:
+    # Print the recipe only. Even an old tree sees a dummy writer and no build.
+    proc = subprocess.run(
+        ["make", "-n", "-o", "openterface-km-firmware.bin",
+         "WCHISP=/bin/false", "PRODUCT=minikvm", "flash"],
+        cwd=BUILD_DIR, capture_output=True, text=True, timeout=10,
+    )
+    assert proc.returncode != 0
+    assert "-full.bin" in proc.stderr
+    assert "flash openterface-km-firmware.bin" not in proc.stdout
+
+
+@pytest.mark.parametrize("script, args", [
+    ("firmware.sh", ["flash", "--clean"]),
+    ("build_flash_cycle.sh", ["--dry-run"]),
+    ("build_flash_cycle.sh", ["--dry-run", "--no-build"]),
+])
+def test_legacy_helpers_stop_before_build_or_device_access(tmp_path, script, args):
+    # Provide only the path helper and an inert Make, never any device tools.
+    bash = shutil.which("bash")
+    dirname = shutil.which("dirname")
+    if not bash or not dirname:
+        pytest.skip("Bash and dirname are required")
+    (tmp_path / "dirname").symlink_to(dirname)
+    proc = subprocess.run(
+        [bash, str(ROOT / "tools" / script), *args],
+        env={"PATH": str(tmp_path), "HOME": str(tmp_path), "MAKE": "/bin/false"},
+        capture_output=True, text=True, timeout=10,
+    )
+    assert proc.returncode != 0 and "-full.bin" in proc.stderr
+
+
+@needs_make
 @pytest.mark.parametrize("product", KEYMOD_PRODUCTS)
 def test_keymod_defaults_to_its_shipped_mode(product: str) -> None:
     # The user-visible promise: `./build.sh <keymod product>` is the image that
