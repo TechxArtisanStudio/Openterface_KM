@@ -5,7 +5,7 @@
 # Usage:
 #   .\flash.ps1 [options] [target]
 #   .\flash.ps1 kvmgo              # Flash KVMGo firmware
-#   .\flash.ps1 --firmware custom.bin
+#   .\flash.ps1 -Firmware verified-full.bin
 # =============================================================================
 
 param(
@@ -64,7 +64,7 @@ function Show-Help {
     Write-Host "Examples:" -ForegroundColor $Colors.White
     Write-Host "  .\flash.ps1 kvmgo                          # Flash KVMGo firmware" -ForegroundColor $Colors.White
     Write-Host "  .\flash.ps1 --tool wchisp kvmgo            # Force use wchisp" -ForegroundColor $Colors.White
-    Write-Host "  .\flash.ps1 --firmware custom.bin          # Flash custom firmware" -ForegroundColor $Colors.White
+    Write-Host "  .\flash.ps1 -Firmware verified-full.bin          # Flash custom firmware" -ForegroundColor $Colors.White
     Write-Host ""
     Write-Host "Device must be in BOOT/ISP mode:" -ForegroundColor $Colors.Yellow
     Write-Host "  - USB PID 0x55E0, Vendor 0x4348" -ForegroundColor $Colors.Yellow
@@ -116,32 +116,17 @@ function Resolve-Firmware {
         exit 1
     }
 
-    # Search for firmware in output/ and build/ directories
-    $searchDirs = @("output", "build")
-    $found = $false
-
-    foreach ($dir in $searchDirs) {
-        $binFile = Join-Path $RepoRoot "$dir\openterface-km-firmware-$Target.bin"
-        $hexFile = Join-Path $RepoRoot "$dir\openterface-km-firmware-$Target.hex"
-
-        if (Test-Path $binFile) {
-            $script:FirmwareFile = $binFile
-            $found = $true
-            break
-        }
-        if (Test-Path $hexFile) {
-            $script:FirmwareFile = $hexFile
-            $found = $true
-            break
+    # ROM ISP starts at zero. The bare application links at 0x7000.
+    foreach ($dir in "output", "build") {
+        $full = Join-Path $RepoRoot "$dir\openterface-km-firmware-$Target-full.bin"
+        if (Test-Path -LiteralPath $full -PathType Leaf) {
+            $script:FirmwareFile = $full
+            return
         }
     }
 
-    if (-not $found) {
-        Err "Firmware not found for target: $Target"
-        Err "Build first: .\build.ps1 $Target"
-        Err "Searched in: output\ and build\"
-        exit 1
-    }
+    Err "Missing $Target-full.bin. Use the matching full image from build.sh or CI."
+    exit 1
 }
 
 # Detect available flash tool
