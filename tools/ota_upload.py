@@ -5,9 +5,13 @@ Standard-library only (raw termios + select); no pyserial needed.  The device
 side is APP/ota.c, the package format is tools/ota_pack.py's.
 
 Usage:
-    ota_upload.py --port /dev/ttyACM1 info
+    ota_upload.py --port /dev/ttyACM1 info [--wait 10] [--xhci-rebind 0000:00:15.0]
     ota_upload.py --port /dev/ttyACM1 upload build/fw.ota [--chunk 128]
     ota_upload.py --port /dev/ttyACM1 abort
+
+Every subcommand accepts --wait S (probe window) and --xhci-rebind PCI (bench
+recovery: unbind/rebind the controller once if the port stalls after a reset).
+Upload additionally accepts --reboot-timeout S for the post-APPLY wait.
 
 Flow (upload): OTA_INFO -> OTA_START(header) -> OTA_DATA(offset,data)* ->
 OTA_APPLY -> device records PENDING and resets -> bootloader verifies the
@@ -36,6 +40,21 @@ CMD_OTA_START = 0x41
 CMD_OTA_DATA = 0x42
 CMD_OTA_APPLY = 0x43
 CMD_OTA_ABORT = 0x44
+
+# --- Wait windows ------------------------------------------------------------
+# The old 3-5 s probe windows reported "no OTA-capable port found" on a device
+# that was merely still booting: a host tty is not usable until the app has
+# enumerated, which after an OTA reset takes ~20 s (bootloader verifies the
+# signature and inflates the image before the app runs at all).
+PROBE_TIMEOUT = 10.0
+# Post-APPLY: verify + inflate + re-enumeration measured at ~22 s on the bench,
+# so 25 s left no headroom; 60 s matches tools/ota_update.sh.
+REBOOT_TIMEOUT = 60.0
+# Bench recovery: some xHCI controllers get stuck ("Timeout while waiting for
+# setup device command") when the full-speed device resets mid-transfer and
+# never hand the port back.  If nothing answers by this many seconds after a
+# reset, rebind the controller once.
+REBIND_AFTER = 4.0
 
 OTA_STATUS_NAMES = {
     0x00: "OK",
@@ -251,8 +270,52 @@ def find_ota_port(preferred=None, timeout=20.0):
                    % ((" (%s)" % last_err) if last_err else ""))
 
 
+def rebind_xhci(pci):
+    """Unbind and rebind an xHCI controller (bench recovery).
+
+    Needs passwordless sudo.  Returns True when the driver accepted both
+    writes, i.e. the controller actually went through unbind -> bind.
+    """
+    cmd = ("echo %s > /sys/bus/pci/drivers/xhci_hcd/unbind; sleep 1; "
+           "echo %s > /sys/bus/pci/drivers/xhci_hcd/bind" % (pci, pci))
+    return os.system("sudo -n sh -c '%s' >/dev/null 2>&1" % cmd) == 0
+
+
+def wait_for_ota_port(preferred=None, timeout=PROBE_TIMEOUT, xhci_rebind=None,
+                      rebind_after=REBIND_AFTER):
+    """find_ota_port() with a wide window and an optional one-shot xHCI rebind.
+
+    Probes until `timeout`.  When `xhci_rebind` is set and nothing answers by
+    `rebind_after`, the controller is unbound and rebound once (a controller
+    wedged by a device reset never hands the port back no matter how long we
+    wait) and probing continues until the deadline.
+    """
+    t0 = time.time()
+    deadline = t0 + timeout
+    rebind_at = (t0 + min(rebind_after, timeout / 2.0)) if xhci_rebind else None
+    last = None
+    while time.time() < deadline:
+        if rebind_at is not None and time.time() >= rebind_at:
+            rebind_at = None
+            print("no OTA port answering after %.1fs; rebinding xHCI %s"
+                  % (time.time() - t0, xhci_rebind))
+            if not rebind_xhci(xhci_rebind):
+                print("  xHCI rebind failed (needs passwordless sudo); still probing")
+            time.sleep(min(2.0, max(0.0, deadline - time.time())))
+            continue
+        slice_timeout = deadline - time.time()
+        if rebind_at is not None:
+            slice_timeout = min(slice_timeout, max(0.3, rebind_at - time.time()))
+        try:
+            return find_ota_port(preferred, timeout=slice_timeout)
+        except OtaError as e:
+            last = e
+    raise last if last is not None else OtaError("no OTA-capable port found")
+
+
 def do_info(args):
-    ser, path, info = find_ota_port(args.port, timeout=3.0)
+    ser, path, info = wait_for_ota_port(args.port, timeout=args.wait,
+                                        xhci_rebind=args.xhci_rebind)
     ser.close()
     if args.json:
         print(json.dumps(info))
@@ -270,7 +333,8 @@ def do_info(args):
 
 
 def do_abort(args):
-    ser, path, _info = find_ota_port(args.port, timeout=3.0)
+    ser, path, _info = wait_for_ota_port(args.port, timeout=args.wait,
+                                         xhci_rebind=args.xhci_rebind)
     try:
         r = transact(ser, args.addr, CMD_OTA_ABORT, b"", timeout=2.0, retries=1)
     finally:
@@ -292,8 +356,10 @@ def do_upload(args):
     if chunk < 1 or chunk > 128:
         raise OtaError("--chunk must be 1..128")
 
-    ser, path, info = find_ota_port(args.port, timeout=5.0)
+    ser, path, info = wait_for_ota_port(args.port, timeout=args.wait,
+                                        xhci_rebind=args.xhci_rebind)
     args.port = path
+    old_version = info["installed_version"]
     try:
         if info["status"] != 0:
             raise OtaError("OTA_INFO failed: %s" % info["status_name"])
@@ -379,36 +445,54 @@ def do_upload(args):
     finally:
         ser.close()
 
-    # Wait for the bootloader to verify/apply and the new app to enumerate.
+    # Wait for the bootloader to verify/apply and the new app to enumerate:
+    # the port only reappears once the app runs (~22 s on the bench), so the
+    # window is REBOOT_TIMEOUT (60 s).  If the port is still silent after
+    # REBIND_AFTER seconds the xHCI controller is probably wedged; one rebind
+    # lets enumeration resume while the remaining window covers the boot.
     t1 = time.time()
     last = None
-    rebind_done = False
+    rebind_done = not args.xhci_rebind
+    # APPLY only flags the reset; the old app can still answer OTA_INFO for a
+    # moment.  With a same-version re-upload "installed_version == fw_version"
+    # is true on that old app too, so only accept an answer once the port has
+    # been seen to drop (the reset) at least once.
+    saw_down = (fw_version != old_version)
     while time.time() - t1 < args.reboot_timeout:
         try:
             ser2, path, info = find_ota_port(args.port, timeout=3.0)
         except OtaError as e:
             last = e
-            # Bench-only workaround: some xHCI host controllers get stuck
-            # ("Timeout while waiting for setup device command") when the
-            # full-speed device resets in the middle of transfers.  Rebinding
-            # the controller recovers enumeration.
-            if args.xhci_rebind and not rebind_done and time.time() - t1 > 4.0:
+            saw_down = True
+            if not rebind_done and time.time() - t1 > REBIND_AFTER:
                 rebind_done = True
-                print("port did not come back; rebinding xHCI %s" % args.xhci_rebind)
-                os.system("sudo -n sh -c 'echo %s > /sys/bus/pci/drivers/xhci_hcd/unbind; "
-                          "sleep 1; echo %s > /sys/bus/pci/drivers/xhci_hcd/bind' "
-                          ">/dev/null 2>&1" % (args.xhci_rebind, args.xhci_rebind))
-                time.sleep(3.0)
+                print("port did not come back after %.1fs; rebinding xHCI %s"
+                      % (time.time() - t1, args.xhci_rebind))
+                if not rebind_xhci(args.xhci_rebind):
+                    print("  xHCI rebind failed (needs passwordless sudo); still waiting")
+                time.sleep(min(3.0, max(0.0, args.reboot_timeout - (time.time() - t1))))
             continue
         ser2.close()
-        if info["installed_version"] == fw_version:
+        if info["installed_version"] == fw_version and saw_down:
             print("OK: device back on %s, installed_version=%d (after %.1fs)"
                   % (path, info["installed_version"], time.time() - t1))
             return 0
-        last = "device on %s still reports installed_version=%d" % (path, info["installed_version"])
+        if not saw_down:
+            last = "device on %s still answers as the pre-reset firmware" % path
+        else:
+            last = "device on %s still reports installed_version=%d" % (path, info["installed_version"])
         time.sleep(0.5)
     raise OtaError("new firmware did not come up within %.0fs (%s)"
                    % (args.reboot_timeout, last or "no port"))
+
+
+def _add_wait_args(p):
+    p.add_argument("--wait", type=float, default=PROBE_TIMEOUT, metavar="S",
+                   help="seconds to keep probing for the OTA port before giving up "
+                        "(default: %g)" % PROBE_TIMEOUT)
+    p.add_argument("--xhci-rebind", default=None, metavar="PCI",
+                   help="bench only: rebind this xHCI controller (e.g. 0000:00:15.0) "
+                        "when the port stalls after a reset (needs passwordless sudo)")
 
 
 def main(argv=None):
@@ -419,19 +503,21 @@ def main(argv=None):
 
     p = sub.add_parser("info")
     p.add_argument("--json", action="store_true")
+    _add_wait_args(p)
     p.set_defaults(func=do_info)
 
     p = sub.add_parser("abort")
+    _add_wait_args(p)
     p.set_defaults(func=do_abort)
 
     p = sub.add_parser("upload")
     p.add_argument("pkg")
     p.add_argument("--chunk", type=int, default=128, help="DATA payload bytes per frame (1..128)")
     p.add_argument("--timeout", type=float, default=3.0, help="per-frame reply timeout (s)")
-    p.add_argument("--reboot-timeout", type=float, default=25.0)
-    p.add_argument("--xhci-rebind", default=None, metavar="PCI",
-                   help="bench only: rebind this xHCI PCI address (e.g. 0000:00:15.0) if "
-                        "the port does not re-enumerate after the OTA reset")
+    p.add_argument("--reboot-timeout", type=float, default=REBOOT_TIMEOUT, metavar="S",
+                   help="seconds to wait for the new firmware to come up after APPLY "
+                        "(default: %g)" % REBOOT_TIMEOUT)
+    _add_wait_args(p)
     p.add_argument("--pubkey", default=None, help="verify package signature locally (hex pubkey)")
     p.set_defaults(func=do_upload)
 
