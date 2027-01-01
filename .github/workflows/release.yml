@@ -12,6 +12,11 @@ on:
           - patch
           - minor
           - major
+      version:
+        description: 'Explicit release version, e.g. v1.2.18 (optional; when set it replaces the bump computed from the latest tag, bump is ignored)'
+        required: false
+        default: ''
+        type: string
       prerelease:
         description: Mark as pre-release
         required: false
@@ -43,12 +48,16 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Bump version
+      - name: Resolve version
         id: bump
         shell: bash
+        env:
+          BUMP: ${{ inputs.bump }}
+          REQUESTED_VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
-          bump="${{ inputs.bump }}"
+          bump="${BUMP}"
+          requested="${REQUESTED_VERSION//[[:space:]]/}"
 
           # Grab the latest semver tag from the repo. If none exists, start from v0.0.0.
           prev=$(git tag --list 'v*' --sort=-version:refname | head -n1 || true)
@@ -64,15 +73,33 @@ jobs:
           base="${base%%[!0-9.]*}"  # drop -rc.1 etc.
           IFS='.' read -r M m p <<< "$base"
           M=${M:-0}; m=${m:-0}; p=${p:-0}
+          prev_ota=$(( 10#$M * 10000 + 10#$m * 100 + 10#$p ))
 
-          case "$bump" in
-            major) M=$((M+1)); m=0; p=0 ;;
-            minor) m=$((m+1)); p=0 ;;
-            patch) p=$((p+1)) ;;
-            *) echo "::error::Unknown bump level '$bump'" ; exit 1 ;;
-          esac
+          if [[ -n "$requested" ]]; then
+            # Explicit version (e.g. v1.2.18): jump straight to that tag instead
+            # of bumping the latest one. Used when the tag line on GitHub is
+            # behind the version the firmware/bootloaders already carry.
+            new="v${requested#v}"
+            if [[ ! "$new" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              echo "::error::version '$requested' is not a X.Y.Z semver tag (e.g. v1.2.18)"
+              exit 1
+            fi
+            if git rev-parse -q --verify "refs/tags/${new}" >/dev/null; then
+              echo "::error::tag ${new} already exists; refusing to reuse it"
+              exit 1
+            fi
+            IFS='.' read -r M m p <<< "${new#v}"
+            echo "Explicit version: $requested (latest tag $prev is not bumped)"
+          else
+            case "$bump" in
+              major) M=$((M+1)); m=0; p=0 ;;
+              minor) m=$((m+1)); p=0 ;;
+              patch) p=$((p+1)) ;;
+              *) echo "::error::Unknown bump level '$bump'" ; exit 1 ;;
+            esac
 
-          new="v${M}.${m}.${p}"
+            new="v${M}.${m}.${p}"
+          fi
           # Route I OTA packages carry a monotonic numeric fw_version that the
           # bootloader checks against its rollback floor (an installed build
           # refuses anything <= the highest version it has already run).
@@ -83,7 +110,13 @@ jobs:
             exit 1
           fi
           ota=$(( 10#$M * 10000 + 10#$m * 100 + 10#$p ))
-          echo "Bump: $bump -> $prev  ->  $new  (OTA fw_version $ota)"
+          # Never hand out a version at or below the newest tag: an explicit
+          # version must still move the line forward.
+          if [[ -n "$requested" ]] && (( ota <= prev_ota )); then
+            echo "::error::version $new (OTA fw_version $ota) must be greater than the latest tag $prev (OTA fw_version $prev_ota)"
+            exit 1
+          fi
+          echo "Version: $prev -> $new  (OTA fw_version $ota)"
           echo "tag=$new" >> "$GITHUB_OUTPUT"
           echo "prev=$prev" >> "$GITHUB_OUTPUT"
           echo "ota_version=$ota" >> "$GITHUB_OUTPUT"
