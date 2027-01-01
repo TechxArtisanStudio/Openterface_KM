@@ -87,6 +87,12 @@ OK: device back on /dev/ttyACM1, installed_version=2 (after 21.7s)
 ./tools/ota_update.sh --version 5        # 或显式指定
 ```
 
+也可以在 GitHub Actions 出包：`Build Openterface Keyboard and Mouse emulator firmware` 手动触发时把
+`ota_version` 填上（如 `10203`），四个产品的 artifact 里就会多出 `-v10203.ota` 和 `-full.bin`。
+`Release` 流程会自动把 tag `vX.Y.Z` 换算成 `X*10000+Y*100+Z` 并附带 `.ota`。
+签名用仓库 secret `OTA_SIGNING_SEED`（32 字节 hex seed，一行）；未配置时用开发密钥并给出 warning。
+CI 的 BLE 产品带 `BLE_SLIM=1` 编译（KVMGo 227.5K，否则 240K APP 分区放不下）。
+
 ### 6.2 只重传 / 传已有包
 
 ```bash

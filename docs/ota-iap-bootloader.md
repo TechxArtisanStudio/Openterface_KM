@@ -205,6 +205,38 @@ Optional OTA package: `./build.sh --ota-version N [--ota-seed FILE] <product>` a
 
 HW_ID mapping: kvmgo 1, minikvm 2, keymod-plus / keymod-plus-beta / keymod-mini 3.
 
+### GitHub Actions (`.github/workflows/build.yml`, `release.yml`)
+
+The CI build (Windows runner) runs the same steps after the four app builds:
+
+- `make -C boot HW_ID=<n> clean all` per product (boot.bin 19,112 B),
+- `ota_pack.py combine` -> `output/openterface-km-firmware-<product>-full.bin`
+  (the only image to write from 0x0; the app-only `.bin` stays in the artifact for
+  symbol/debug use only),
+- when `ota_version` is given: `ota_pack.py pack` -> `output/...-v<ota_version>.ota`
+  and `ota_pack.py info`.
+
+Products and artifact names: `kvmgo` (hw 1), `mini-kvm` (hw 2), `keymod-plus` (hw 3),
+`keymod-mini` (hw 3).  Every artifact contains `.hex .bin -full.bin .elf .map` and, when a
+version was supplied, `-v<N>.ota`.
+
+- **Triggering a package build:** Actions -> Build ... -> Run workflow -> set
+  `ota_version` (e.g. `10203`); push/PR builds leave it empty and produce only
+  `-full.bin`.
+- **Releases:** `release.yml` bumps the tag `vX.Y.Z`, passes
+  `ota_version = X*10000 + Y*100 + Z` (v1.2.3 -> 10203; minor/patch must stay < 100,
+  the job fails otherwise) and attaches the `.ota` files to the GitHub Release.
+- **Signing:** set the repository secret `OTA_SIGNING_SEED` to the 32-byte hex Ed25519
+  seed line; without it the workflow warns and signs with the development key
+  (`tools/ota_devkey.seed`).  `release.yml` forwards the secret with `secrets: inherit`.
+- **Size:** because the Route I APP partition is 240K, the BLE-capable products are built
+  with `BLE_SLIM=1` (KVMGo 227,512 B; without it ld overflows the 240K partition by 824 B).
+  Compressed sizes leave ~7.4K of the 156K STAGING headroom on the BLE products
+  (KVMGo 151,969 B, keymod-plus 151,644 B, keymod-mini 151,242 B; mini-kvm 30,996 B).
+- **STAGING boundary:** STAGING is 0x43000-0x69FFF (156K, max payload 159,616 B).
+  `0x6A000` is the BLE pair config page and `0x6B000/0x6C000` are the ECM IP config
+  pages; an earlier 168K map reached into them.
+
 ### Upgrading a running device to v2 (no power cycle)
 
 Requires a device already running the Route I firmware (BOOT + DFU-capable app, e.g. v1).
