@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Entry point for the hardware regression suite.
 
-    python tests/run_regression.py                  # both paths, no legacy script
+    python tests/run_regression.py                  # all hardware paths, no legacy script
     python tests/run_regression.py --layer ble      # BLE-ETH only
     python tests/run_regression.py --layer ncm -v   # CDC-NCM only, verbose
+    python tests/run_regression.py --layer ota      # OTA protocol over USB CDC
     python tests/run_regression.py --with-legacy    # + tests/test_tunnel_full.py
     python tests/run_regression.py --list           # what would run
 
@@ -36,7 +37,7 @@ import xml.etree.ElementTree as ET
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 SUITE = REPO_ROOT / "tests" / "regression"
 LOGS = REPO_ROOT / "tests" / "logs"
-GROUP_ORDER = ("formula", "ble", "ncm", "legacy")
+GROUP_ORDER = ("formula", "ble", "ncm", "ota", "legacy")
 
 
 def build_marker(layer: str, with_legacy: bool) -> str | None:
@@ -50,6 +51,7 @@ def build_marker(layer: str, with_legacy: bool) -> str | None:
     base = {
         "ble": "ble or formula",
         "ncm": "ncm or formula",
+        "ota": "ota or formula",
         "all": None,
     }[layer]
     if with_legacy:
@@ -104,8 +106,11 @@ def layer_of(entry: dict) -> str:
     # Grouped by what the test needs, not by which file it sits in: the DHCP
     # lease-parser checks live with the NCM link tests but are `formula`-marked
     # and run without hardware.
-    if "window_tables" in name or "lease_parser" in name or "build_config" in name:
+    if ("window_tables" in name or "lease_parser" in name
+            or "build_config" in name or "ota_contract" in name):
         return "formula"
+    if "ota_protocol" in name:
+        return "ota"
     if "ncm" in name:
         return "ncm"
     if "full_suite" in name:
@@ -161,7 +166,7 @@ def render_markdown(results: list[dict], meta: dict,
     verdict = "FAIL" if failed else "PASS"
 
     out: list[str] = []
-    out.append("# Regression report: BLE-ETH and USB-CDC-NCM")
+    out.append("# Regression report: BLE-ETH, USB-CDC-NCM and OTA")
     out.append("")
     tail = ""
     if skipped:
@@ -375,7 +380,7 @@ def write_json(path: pathlib.Path, meta: dict, results: list[dict]) -> None:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--layer", choices=["ble", "ncm", "all"], default="all")
+    ap.add_argument("--layer", choices=["ble", "ncm", "ota", "all"], default="all")
     ap.add_argument("--with-legacy", action="store_true",
                     help="also run tests/test_tunnel_full.py (minutes)")
     ap.add_argument("--ble-addr", default=os.environ.get("KM_BLE_ADDR"),

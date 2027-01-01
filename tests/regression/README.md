@@ -1,14 +1,16 @@
-# Regression suite: BLE-ETH and USB-CDC-NCM
+# Regression suite: BLE-ETH, USB-CDC-NCM and OTA
 
-Two hardware paths, one bench, one entry point. The suite exists to keep the
+Three hardware paths, one bench, one entry point. The suite exists to keep the
 2026-11-27 fixes fixed — the MSS the target advertises and the receive window
-priced from it — and to keep the NCM bridge from regressing while the BLE side
-is being changed.
+priced from it — to keep the NCM bridge from regressing while the BLE side is
+being changed, and to pin the OTA state machine (header validation, STAGING
+receive path, bootloader fallback) that signed updates rely on.
 
 ```
-python tests/run_regression.py                          # both paths, ~2.5 min
+python tests/run_regression.py                          # all hardware paths, ~3 min
 python tests/run_regression.py --layer ble              # BLE-ETH only
 python tests/run_regression.py --layer ncm              # CDC-NCM only
+python tests/run_regression.py --layer ota              # OTA protocol over USB CDC
 python tests/run_regression.py --with-legacy            # + tests/test_tunnel_full.py
 python tests/run_regression.py --list                   # what would run
 ```
@@ -30,23 +32,42 @@ fine too:
 ## 1. Layers
 
 `formula` needs nothing. Everything else needs the bench: the board on air for
-`ble`, the host NCM interface up for `ncm`, and both for `all`.
+`ble`, the host NCM interface up for `ncm`, the board's host-side ACM port for
+`ota` (the fixture skips when the port is absent), and all of them for `all`.
 
 | Layer | File | Tests | What it proves |
 |---|---|---|---|
 | `formula` | `test_window_tables.py` | 11 | `docs/ble-eth-receive-window.md` Tables A/B/C and `win_for_free_chunks()` agree at every free-chunk count and every segment size the bench has produced. No board, no ssh — runs in CI. |
 | `formula` | `test_ncm_link.py` (tail) | 2 | the DHCP lease parser: an option that *is* present is seen, one that is absent reads as absent. Keeps the "no gateway" assertion below from passing vacuously. |
+| `formula` | `test_ota_contract.py` | 20 | `APP/include/ota.h` constants equal the host tools' (partition map, 64 B header, CH9329 OTA command bytes, status codes, reply sizes); APP ends where STAGING starts and STAGING stays below the 0x6A000 pair-config page; package round trip + tamper rejection (header CRC, payload CRC32/SHA-512, Ed25519, signed flag, truncation); the committed dev seed is not the release pubkey in `boot/ota_pubkey.h`, and `keycheck` accepts a matching header while rejecting that one. No board, no ssh — runs in CI. |
 | `formula` | `test_build_config.py` | 17 | the product table resolves the way the promise says: keymod-plus/-beta default to ACM+NCM (mode 9) and keymod-mini to CDC-NCM (mode 8), `USB_TRANSPORT=ncm` picks mode 8 on keymod-plus, `ecm` selects mode 7/4, keymod-mini refuses `acm-ncm`, kvmgo and minikvm ignore the switch, kvmgo resolves to HID + CDC-ACM + CDC-NCM (mode 9) and minikvm to HID + CDC-ACM only (mode 1), a typo is a hard error, and `build.sh` refuses inapplicable flags. Static — `make show-config`, no compiler. |
 | `ble` A | `test_bleeth_link.py` | 5 | Control channel answers (`0x01 → 0x81`, checksum), `get_info()` round trip, no stale slots, three connect/disconnect cycles, and an unanswered CONNECT frees its slot. |
 | `ble` D | `test_bleeth_tunnel.py` | 10 | Byte-exact echo at 1 / 235 / 236 / 1 023 / 1 476 / 4 096 B, repeated tunnels, slot released on close, write-after-close does not wedge, 16 KiB round trip. |
 | `ble` E | `test_bleeth_mss_window.py` | 8 | The invariants that would have caught both fixes: snapshot MSS is the peer's, `win_max` prices the whole queue at *that* MSS, `(free_now, win_now)` re-derives from the formula, `push_fail`/`drop` stay 0, and a 3 × MSS send is not truncated. |
 | `ncm` link | `test_ncm_link.py` | 12 | Host `.1/24` up with a standard MTU, target `.2/24`, no default route over the bridge, ICMP through the target, ARP resolves to the firmware MAC, and the host's DHCP lease (address `.1` from server `.3`, 1 h, /24, **no router option**) — the last four are the DHCP server's own contract, read from the client side because the bench target is pinned static. |
 | `ncm` data | `test_ncm_data.py` | 5 | Handshake latency, 1 MiB and 8 MiB echo integrity, MTU-sized segments not fragmented, 200 × 1 B writes neither coalesced nor lost. |
+| `ota` | `test_ota_protocol.py` | 21 + 2 opt-in | Over the board's ACM port: `OTA_INFO` reports the contract (proto 1, STAGING 159616, APP 245760, installed == floor, no stale session); `OTA_START` rejects each malformed-header class with its documented code and never opens a session; `OTA_DATA` refuses offset gaps, empty, oversize and past-the-end frames without advancing `received`; `OTA_APPLY` refuses an incomplete upload (session kept) and a CRC mismatch (session dropped, META and APP untouched); `OTA_ABORT` resets. Opt-in: bootloader rejects a dummy signature and boots the installed APP (`KM_OTA_BOOT_REJECT=1`), or a full signed update comes back on the package version (`KM_OTA_PKG=...`). |
 | `legacy` | `test_bleeth_full_suite.py` | 1 | Runs `tests/test_tunnel_full.py` unchanged as a subprocess, so the behaviour suite from 2026-11-24 stays a single source of truth instead of being re-implemented. `--with-legacy` only. |
 
-Markers: `ble`, `ncm`, `formula`, `slow` (> a few seconds), `full` (the legacy
-script, minutes). Deselect the slowest with `-m "not slow"` or
+Markers: `ble`, `ncm`, `ota`, `formula`, `slow` (> a few seconds), `full` (the
+legacy script, minutes). Deselect the slowest with `-m "not slow"` or
 `-m "ble and not full"`.
+
+The `ota` layer drives the real state machine over the board's host-side ACM
+port and needs no firmware build. Two tests are opt-in because they reset the
+board:
+
+* `KM_OTA_BOOT_REJECT=1` uploads a package with a dummy signature. APP accepts
+  it (length + CRC32), BOOT must refuse the signature, append `FAIL` to META
+  and boot the installed APP. Run-side effect: one `PENDING` and one `FAIL`
+  record are appended to META; the installed firmware is untouched, and the
+  next successful update writes an `OK` record past them.
+* `KM_OTA_PKG=/path/signed.ota` runs the real update through
+  `tools/ota_upload.py`: the device reboots into the package's `fw_version` and
+  META ends `OK`.
+
+Set `KM_OTA_XHCI_REBIND=0000:00:15.0` on a host whose xHCI controller needs the
+rebind after a device reset (the Fedora bench does).
 
 ## 2. Environment
 
@@ -62,6 +83,10 @@ All optional; the defaults are this bench.
 | `KM_EXPECT_MSS` | `0` | Pin the expected peer MSS, e.g. `536` after lowering the target interface MTU to 576. `0` = read it from the connection snapshot. |
 | `KM_NCM_IFACE` | auto | Host interface on the `192.168.20.0/24` link. |
 | `KM_REFUSE_PORT` | `9099` | A target port with no listener, used by the unanswered-CONNECT test. |
+| `KM_OTA_PORT` | auto | Serial port of the OTA-capable ACM interface; omit to scan `/dev/ttyACM*` for the one answering `OTA_INFO`. |
+| `KM_OTA_BOOT_REJECT` | — | `1` enables the bootloader bad-signature fallback test (resets the board, appends FAIL to META). |
+| `KM_OTA_PKG` | — | Signed `.ota` package for the end-to-end update test (resets the board, changes installed_version). |
+| `KM_OTA_XHCI_REBIND` | — | PCI address (e.g. `0000:00:15.0`) to unbind/bind xHCI if the device does not re-enumerate after a reset. |
 
 ## 3. The echo server contract
 
@@ -190,7 +215,9 @@ splitting them out is exactly why the markers exist.
 
 ## 9. Deliberately not covered
 
-* OTA and pairing (no automated bench for them; see `docs/ble-ota-design.md`).
+* Pairing (no automated bench for it). The OTA protocol and its bootloader
+  fallback are covered by the `ota` layer above; BLE OTA is not, because the
+  firmware does not open the OTA command whitelist to BLE yet.
 * HID / serial paths (`tests/test_serial_hid.py`, `test_keymod_firmware.py`
   remain script-style).
 * The ECM bridge (mode 7). The NCM path is the one this branch ships; ECM is
