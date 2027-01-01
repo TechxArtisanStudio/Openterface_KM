@@ -71,10 +71,11 @@ static void ota_reply_status(uint8_t addr, uint8_t cmd, uint8_t st)
 uint8_t OTA_SourceAllowed(void)
 {
 #ifdef ENABLE_BLE
-    /* OTA is a host-ACM-only operation: never over BLE (guest or owner),
-     * never from the deferred BLE ring (tagged BLE while it drains). */
-    if (Peripheral_GetBleCh9329Response() != BLE_CH9329_RESP_USB)
-        return 0;
+    /* USB is always allowed; a BLE link is allowed only once pairing has
+     * made it encrypted and it is not a guest link (a bond created with a
+     * one-time invite code). A frame whose link cannot be named - the
+     * deferred ring path after the connection dropped - fails closed inside
+     * Peripheral_AuthorityAllowed(). */
     if (!Peripheral_AuthorityAllowed())
         return 0;
 #endif

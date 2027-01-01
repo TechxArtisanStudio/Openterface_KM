@@ -975,9 +975,9 @@ void CH9329_DispatchCommand(uint8_t addr, uint8_t cmd_code, uint8_t* pdata, uint
         break;
 
         /* Route I firmware update (app-side DFU into the STAGING partition).
-         * Host USB (ACM) only, with the same authority gate as the other
-         * privileged commands; OTA_SourceAllowed() also rejects BLE and the
-         * network-bridge tunnel. */
+         * USB is always trusted; BLE is allowed only on an encrypted,
+         * non-guest link; OTA_SourceAllowed() also rejects the network-bridge
+         * tunnel. */
         case CMD_OTA_INFO:
         case CMD_OTA_START:
         case CMD_OTA_DATA:

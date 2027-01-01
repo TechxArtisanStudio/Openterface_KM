@@ -33,6 +33,7 @@ volatile uint16_t g_ble_tx_budget_hit;
 #include "devinfoservice.h"
 #include "gattprofile.h"
 #include "peripheral.h"
+#include "ota.h"               /* CMD_OTA_* (0x40-0x44) */
 #include "ble_uuids.h"
 #include "ble_usb_service.h"
 #include "include/ble_eth_protocol.h"
@@ -606,6 +607,25 @@ uint8_t Peripheral_IsCh9329CommandByte(uint8_t cmd)
                                         *        Phase 1 diagnostics to verify if
                                         *        CH32V208 supports software-triggered
                                         *        ROM bootloader entry. */
+
+        case CMD_OTA_INFO:             /* 0x40 - Signed OTA: report installed
+                                        *        version, rollback floor, limits
+                                        *        and active session state. */
+
+        case CMD_OTA_START:            /* 0x41 - Signed OTA: validate the 64-byte
+                                        *        package header and open a session
+                                        *        into the STAGING partition. */
+
+        case CMD_OTA_DATA:             /* 0x42 - Signed OTA: append up to 128 bytes
+                                        *        at the running offset; written to
+                                        *        STAGING in 256-byte pages. */
+
+        case CMD_OTA_APPLY:            /* 0x43 - Signed OTA: verify the staged
+                                        *        image and reset into the bootloader
+                                        *        to apply it. */
+
+        case CMD_OTA_ABORT:            /* 0x44 - Signed OTA: abandon the current
+                                        *        upload session. */
             return 1;
 
         default:
