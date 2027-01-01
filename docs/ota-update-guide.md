@@ -153,7 +153,7 @@ python3 tools/ota_upload.py info
 | 0x0A | ERR_SIG | 包未签名（签名标志位为 0）；用 `build.sh --ota-version N` 重新打包 |
 | 0x0B | ERR_STATE_META | META 记录写入失败 |
 | 0x0C | ERR_HASH | 载荷哈希不符（包与头不匹配）；重新打包 |
-| 0xE7 | DENIED | 来源不是 Host ACM（来自 BLE 或网络桥隧道会被拒绝） |
+| 0xE7 | DENIED | 来源不被允许（仅 USB 与已加密、非 guest 的 BLE 链路；guest 链路、链路未知或网络桥隧道会被拒绝） |
 
 ### 7.2 常见报错
 
@@ -194,7 +194,7 @@ python3 tools/ota_upload.py info
   注意：换了公钥后，现场设备里的旧 BOOT 只认旧公钥，必须经 ROM ISP 刷一次新 `-full.bin`，之后才能用新密钥签名的 OTA 包。
 - 签名强制且只在 BOOT 里校验（app 无 RAM 做 Ed25519）：换了密钥的包能上传到 APPLY，但会被 BOOT 拒绝并继续启动旧固件，所以「上传成功」不等于「已安装」，以脚本最后一步的复核为准。
 - `fw_version` 必须单调递增；回滚下限取自 META 最新 OK 记录。
-- 数据通路仅 Host ACM；BLE 与网络桥隧道调用 `0x40–0x44` 会被 `DENIED`。
+- 数据通路为 Host ACM（USB）或已加密、非 guest 的 BLE 链路；网络桥隧道调用 `0x40–0x44` 会被 `DENIED`。BLE 上传请用 Write Without Response 流水线（每帧 ≤128 B），逐帧等应答约 52 s。
 - BOOT 自身不能被 OTA 更新；改了 bootloader 只能 ROM ISP。APP 分区上限 240K（当前 app 约 225K），STAGING 压缩上限 159,616 B（当前约 150K）。
 - 已知限制：DATA 每帧 128 B、约 4.2 KB/s；OPQT 尚未接入 0x40–0x44；META 为页级 RMW 日志，擦写窗口内掉电最多可能丢 8 条记录（不影响已安装固件启动）。
 

@@ -122,11 +122,13 @@ factory "entry looks sane" rule if no record survives, or to an older OK record 
 no longer matches and halts). Anti-rollback is best-effort against power loss, not a hardware
 counter.
 
-## 6. App DFU protocol (CH9329 commands 0x40..0x44, host ACM only)
+## 6. App DFU protocol (CH9329 commands 0x40..0x44, USB or encrypted BLE link)
 
 All commands are ordinary CH9329 frames (57 AB addr cmd len payload sum) on the host CDC-ACM
-port. `OTA_SourceAllowed()` rejects OTA commands coming over BLE or tunnelled through the
-target-side network bridge. Reply payload byte 0 is the status (0 = OK), see `OTA_STATUS_*`
+port, or on BLE (128-bit service RX characteristic, or the legacy FFF0 RX characteristic, on an
+encrypted bonded link). `OTA_SourceAllowed()` accepts USB unconditionally and BLE only on an
+encrypted, non-guest link (same `Peripheral_AuthorityAllowed()` gate as the other privileged
+commands); frames tunnelled through the target-side network bridge are rejected. Reply payload byte 0 is the status (0 = OK), see `OTA_STATUS_*`
 in `ota.h` (0xE3 command rejected, 0xE7 denied).
 
 | Cmd | Name | Request payload | Reply payload |
