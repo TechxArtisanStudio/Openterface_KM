@@ -203,7 +203,15 @@ void USB_SendFromQueues(void) {
             /* Don't return - continue to process the queue after enabling */
         }
 
-        const uint16_t mps = USB_ModeConfig_ActiveModeBridgeEcm() ? 64u : (uint16_t)DEF_USBD_MAX_PACK_SIZE;
+        /* EP3 bulk IN packet size must match the descriptor and the
+         * USBD_ENDPx_DataUp(ENDP3) limit: 16 B in classic Host-ACM modes,
+         * 64 B whenever an ECM or NCM bridge is compiled in (mode 9's ACM
+         * data endpoint advertises 64 B). Using 16 B here fragmented every
+         * >16 B CH9329 reply into several short packets (and added a ZLP on
+         * exact multiples), so the host saw one reply as multiple reads. */
+        const uint16_t mps = (USB_ModeConfig_ActiveModeBridgeEcm() ||
+                              USB_ModeConfig_ActiveModeBridgeNcm())
+                                 ? 64u : (uint16_t)DEF_USBD_MAX_PACK_SIZE;
 
         for (;;) {
             if (USBD_Endp3_Busy) {

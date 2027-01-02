@@ -848,9 +848,15 @@ void USBFS_Device_Init( FunctionalState sta )
          * previous packet (duplicate PID) -- or, while EP0_Buf is being
          * rewritten, with a half-old/half-new one.  Level 0 keeps the window
          * closed; see the EP0 IN branch in USBFS_IRQHandler (2026-12-15).
-         * The earlier tail-clear of INT_FG stays fixed: claiming the flag at
-         * branch entry is correct on its own and is what the EP0 fix builds
-         * on. */
+         *
+         * INT_FG is acknowledged at the TAIL of each branch again, as it was
+         * before f4e1536.  Claiming it at branch entry only works together
+         * with level 1: an event completing while the handler runs then
+         * re-enters it immediately, and at level 0 nothing (radio, TMOS, the
+         * NCM bridges) gets to run between those back-to-back entries.  On
+         * the bench the entry-claim version ran NCM at ~0.13 MB/s with host
+         * cdc_ncm TX-queue timeouts, the tail-claim version at ~0.39 MB/s
+         * with no stalls (2026-12-31, mode 8 and mode 9 alike). */
         NVIC_SetPriority( USBFS_IRQn, ( 0 << 7 ) );
         NVIC_EnableIRQ( USBFS_IRQn );
     }
@@ -1033,19 +1039,6 @@ void USBFS_IRQHandler( void )
 
     if( intflag & USBFS_UIF_TRANSFER )
     {
-        /* Claim the flag *before* servicing it, not after.  INT_FG is
-         * write-one-to-clear and this handler can now be preempted (the BLE
-         * radio sits at preemption level 0, USBFS at 1).  A transfer that
-         * completes while the switch below is running sets INT_FG again;
-         * clearing it at the tail would then acknowledge an event this
-         * invocation never processed -- the endpoint stays in
-         * USBFS_Endp_Busy, is never re-armed, and that HID endpoint goes
-         * silent for good while NCM/BLE keep working.  Clearing here leaves
-         * such an event pending, so the controller re-enters immediately
-         * after we return.  Only the bit this branch owns is cleared, so a
-         * BUS_RST present in the same snapshot still gets its own pass. */
-        USBFSD->INT_FG = USBFS_UIF_TRANSFER;
-
         /* Any transfer proves the bus is alive. */
         USB_TargetSuspendSeen = 0;
 #if USBFS_TARGET_SOF_LIVENESS
@@ -2521,14 +2514,10 @@ void USBFS_IRQHandler( void )
             default :
                 break;
         }
+        USBFSD->INT_FG = USBFS_UIF_TRANSFER;
     }
     else if( intflag & USBFS_UIF_BUS_RST )
     {
-        /* Claimed up front, same reason as the transfer branch above: the
-         * endpoint re-init and bridge re-init below are long enough for a
-         * fresh reset to land mid-handler. */
-        USBFSD->INT_FG = USBFS_UIF_BUS_RST;
-
         /* usb reset interrupt processing */
         USB_TargetSuspendSeen = 0;
 
@@ -2584,6 +2573,7 @@ void USBFS_IRQHandler( void )
             g_ncm_bus_reset_count++;
         }
 #endif
+        USBFSD->INT_FG = USBFS_UIF_BUS_RST;
     }
     else if( intflag & USBFS_UIF_SUSPEND )
     {

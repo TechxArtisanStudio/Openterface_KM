@@ -77,7 +77,7 @@ void CTR_LP(void)
     else
     {
       wEPVal = _GetENDPOINT(EPindex);
-#if USB_WORK_MODE_COMPILES_HOST_ACM_AND_ECM
+#if USB_WORK_MODE_COMPILES_HOST_ACM_AND_ECM || USB_WORK_MODE_HAS_HOST_ACM_AND_NCM
       if (EPindex == ENDP6)
       {
         /* EP6 carries bulk OUT and bulk IN at the same time.  The generic
