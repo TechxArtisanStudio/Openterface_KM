@@ -145,26 +145,96 @@ def _parse_bootreply(text: str) -> dict:
     return lease
 
 
+_NMCLI_LEASE_KEYS = {
+    "ip_address": "yiaddr",
+    "dhcp_server_identifier": "server_identifier",
+    "dhcp_lease_time": "lease_time",
+    "subnet_mask": "subnet_mask",
+    "routers": "router",
+    "domain_name_servers": "domain_name_servers",
+}
+_NMCLI_NUMERIC = {"dhcp_lease_time", "expiry"}
+
+
+def _parse_nmcli_dhcp4(text: str) -> dict:
+    """`nmcli -f DHCP4 -t device show <iface>` -> {field: value}.
+
+    NetworkManager lists the options the client *requested*
+    (`requested_routers = 1`, ...) next to the options the server actually
+    sent, so `requested_*` entries are dropped: otherwise "option 3 is
+    absent" could never be observed. Numeric options become ints so the
+    lease-time assertion reads the same as on macOS.
+    """
+    lease: dict = {}
+    for raw in text.splitlines():
+        if not raw.startswith("DHCP4.OPTION["):
+            continue
+        _, sep, body = raw.partition(":")
+        if not sep:
+            continue
+        key, eq, value = body.partition(" = ")
+        if not eq:
+            continue
+        key, value = key.strip(), value.strip()
+        if key.startswith("requested_"):
+            continue
+        name = _NMCLI_LEASE_KEYS.get(key, key)
+        if key in _NMCLI_NUMERIC:
+            try:
+                value = int(value)
+            except ValueError:
+                pass
+        lease[name] = value
+    return lease
+
+
+def _linux_dhcp_lease(iface: str) -> dict:
+    """The host's DHCP lease as NetworkManager recorded it, or skip."""
+    try:
+        proc = subprocess.run(
+            ["nmcli", "-f", "DHCP4", "-t", "device", "show", iface],
+            capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        pytest.skip(f"`nmcli ... device show {iface}` could not run: {exc}")
+    if proc.returncode != 0:
+        pytest.skip(
+            f"NetworkManager does not report {iface} "
+            f"({(proc.stderr or proc.stdout).strip()[:70]}); the firmware's "
+            f"DHCP server was not exercised by this run"
+        )
+    lease = _parse_nmcli_dhcp4(proc.stdout)
+    if "yiaddr" not in lease:
+        pytest.skip(
+            f"{iface} holds no DHCP lease; the firmware's DHCP server was "
+            f"not exercised by this run"
+        )
+    return lease
+
+
 def _host_dhcp_lease(iface: str) -> dict:
     """The lease the host holds on the NCM interface, or skip.
 
     macOS `ipconfig getpacket` prints the BOOTREPLY the client accepted, i.e. the
     option set the firmware actually sent — including the one it must not send.
+    Linux reads the same option set from NetworkManager, which is the DHCP
+    client the bench host uses; both feed the same assertions below.
     """
-    if sys.platform != "darwin":
-        pytest.skip("lease parsing is implemented for macOS `ipconfig` only")
-    try:
-        proc = subprocess.run(["ipconfig", "getpacket", iface],
-                              capture_output=True, text=True, timeout=10)
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        pytest.skip(f"`ipconfig getpacket {iface}` could not run: {exc}")
-    if proc.returncode != 0:
-        pytest.skip(
-            f"{iface} holds no DHCP lease "
-            f"({(proc.stdout or proc.stderr).strip()[:70]}); the firmware's DHCP "
-            f"server was not exercised by this run"
-        )
-    return _parse_bootreply(proc.stdout)
+    if sys.platform == "darwin":
+        try:
+            proc = subprocess.run(["ipconfig", "getpacket", iface],
+                                  capture_output=True, text=True, timeout=10)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            pytest.skip(f"`ipconfig getpacket {iface}` could not run: {exc}")
+        if proc.returncode != 0:
+            pytest.skip(
+                f"{iface} holds no DHCP lease "
+                f"({(proc.stdout or proc.stderr).strip()[:70]}); the firmware's DHCP "
+                f"server was not exercised by this run"
+            )
+        return _parse_bootreply(proc.stdout)
+    if sys.platform.startswith("linux"):
+        return _linux_dhcp_lease(iface)
+    pytest.skip("lease parsing needs `ipconfig` (macOS) or `nmcli` (Linux)")
 
 
 @pytest.fixture(scope="module")
@@ -333,11 +403,27 @@ def test_icmp_reaches_the_target(link):
 
 def test_arp_resolves_to_the_firmware_mac(bench):
     """The peer MAC is locally administered (02:...), i.e. derived from the UID."""
-    out = subprocess.run(["arp", "-n", TARGET_IP], capture_output=True,
-                         text=True, timeout=10).stdout
-    # macOS prints the address without leading zeros ("2:a0:f2:..."), so the
-    # octets are normalised before the check.
-    match = re.search(r"at ([0-9a-f]{1,2}(?::[0-9a-f]{1,2}){5})", out, re.I)
+    # macOS `arp -n` prints "at 2:a0:f2:...", Linux net-tools prints
+    # "ether 02:57:5e:...", iproute2 `ip neigh` prints "lladdr 02:57:...".
+    out = ""
+    match = None
+    for cmd, pattern in (
+        (["arp", "-n", TARGET_IP], r"\bat ([0-9a-f]{1,2}(?::[0-9a-f]{1,2}){5})"),
+        (["arp", "-n", TARGET_IP], r"\bether\s+([0-9a-f]{1,2}(?::[0-9a-f]{1,2}){5})"),
+        (["ip", "neigh", "show", TARGET_IP],
+         r"\blladdr\s+([0-9a-f]{1,2}(?::[0-9a-f]{1,2}){5})"),
+    ):
+        try:
+            out = subprocess.run(cmd, capture_output=True, text=True,
+                                 timeout=10).stdout
+        except (OSError, subprocess.TimeoutExpired):
+            out = ""
+            continue
+        # macOS prints the address without leading zeros ("2:a0:f2:..."), so
+        # the octets are normalised before the check.
+        match = re.search(pattern, out, re.I)
+        if match:
+            break
     if not match:
         pytest.skip(f"no ARP entry for {TARGET_IP} yet: {out.strip()[:80]}")
     mac = ":".join(f"{int(octet, 16):02x}" for octet in match.group(1).split(":"))
@@ -377,3 +463,28 @@ def test_lease_parser_sees_every_option():
 @pytest.mark.formula
 def test_lease_parser_reports_an_absent_option_as_absent():
     assert "router" not in _parse_bootreply(_SAMPLE.format(extra=""))
+
+
+
+@pytest.mark.formula
+def test_linux_lease_parser_maps_nmcli_options():
+    """The Linux reader sees the same option set as the macOS one does."""
+    lease = _parse_nmcli_dhcp4(
+        "DHCP4.OPTION[1]:dhcp_lease_time = 3600\n"
+        "DHCP4.OPTION[2]:dhcp_server_identifier = 192.168.20.3\n"
+        "DHCP4.OPTION[3]:ip_address = 192.168.20.1\n"
+        "DHCP4.OPTION[4]:requested_routers = 1\n"
+        "DHCP4.OPTION[5]:subnet_mask = 255.255.255.0\n"
+    )
+    assert lease["yiaddr"] == HOST_IP
+    assert lease["server_identifier"] == HOST_DEV_IP
+    assert lease["lease_time"] == HOST_LEASE_S
+    assert lease["subnet_mask"] == "255.255.255.0"
+    # requested_routers is the client's parameter list, not option 3.
+    assert "router" not in lease
+
+
+@pytest.mark.formula
+def test_linux_lease_parser_sees_a_router_when_sent():
+    lease = _parse_nmcli_dhcp4("DHCP4.OPTION[1]:routers = 192.168.20.3\n")
+    assert lease["router"] == HOST_DEV_IP
