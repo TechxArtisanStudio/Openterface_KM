@@ -66,6 +66,8 @@ show_help() {
     echo "                      CI: a static single-mode image. Pass =1 to compile"
     echo "                      modes 1..8 into one image switchable at runtime (RAM"
     echo "                      overlay HAL/Link_overlay.ld); mode 9 stays static-only)"
+    echo "                     FIRMWARE_DEBUG=1 enables UART printf diagnostics, verbose"
+    echo "                     NCM logs and Phase-1 ISP flash diagnostics (off by default)"
     echo "                     BLE_SLIM=1 wraps 25 peripheral-unused libwchble.a entry"
     echo "                     points so --gc-sections drops central/observer/periodic/"
     echo "                     initiator code (~19 KB smaller; off by default)"

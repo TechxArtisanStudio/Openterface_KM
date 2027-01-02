@@ -79,7 +79,8 @@ u16 Get_ConversionVal(s16 val)
 }
 uint8_t Temp_Command(uint8_t addr, uint8_t cmd_code, uint8_t* pdata, uint8_t len)
 {
-    int16_t raw;
+    int16_t raw = 0;
+    int16_t temperature;
     uint8_t data[3];
     u16 ADC_val;
     s32 val_mv;
@@ -104,9 +105,13 @@ uint8_t Temp_Command(uint8_t addr, uint8_t cmd_code, uint8_t* pdata, uint8_t len
     Delay_Ms(500);
     ADC_val = Get_ConversionVal(ADC_val);
     val_mv = (ADC_val * 3300 / 4096);
-    float temperature_c = raw * 0.0625f;
-    int16_t temperature = (int16_t)temperature_c; 
-
+    /* DS18B20 raw is in 1/16 degC; integer truncation toward zero, matching
+     * the previous (int16_t)(raw * 0.0625f) without pulling in soft-float.
+     * Widen to int32 first so -32768 does not overflow on negation. */
+    {
+        int32_t raw32 = raw;
+        temperature = (int16_t)(raw32 >= 0 ? (raw32 >> 4) : -((-raw32) >> 4));
+    }
     uint16_t temp_hex = TempSensor_Volt_To_Temper_Hex(val_mv);
 
     data[0] = STATUS_SUCCESS;

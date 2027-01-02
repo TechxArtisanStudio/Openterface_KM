@@ -261,7 +261,7 @@ all:
 # Print the flags a product resolves to. Entry points echo this instead of
 # restating the table, which is how build.sh and CI drifted from each other.
 show-config:
-	@echo "PRODUCT=$(PRODUCT) BOARD_VERSION=$(BOARD_VERSION) USB_WORK_MODE=$(USB_WORK_MODE) (mode $(USB_WORK_MODE_ID)) USB_TRANSPORT=$(USB_TRANSPORT) ENABLE_BLE=$(ENABLE_BLE) ENABLE_OSCILLATOR=$(ENABLE_OSCILLATOR) USE_LTO=$(USE_LTO) BLE_NAME=$(BLE_NAME) ENABLE_STYLUS=$(ENABLE_STYLUS) BLE_SLIM=$(BLE_SLIM)"
+	@echo "PRODUCT=$(PRODUCT) BOARD_VERSION=$(BOARD_VERSION) USB_WORK_MODE=$(USB_WORK_MODE) (mode $(USB_WORK_MODE_ID)) USB_TRANSPORT=$(USB_TRANSPORT) ENABLE_BLE=$(ENABLE_BLE) ENABLE_OSCILLATOR=$(ENABLE_OSCILLATOR) USE_LTO=$(USE_LTO) BLE_NAME=$(BLE_NAME) ENABLE_STYLUS=$(ENABLE_STYLUS) FIRMWARE_DEBUG=$(FIRMWARE_DEBUG) BLE_SLIM=$(BLE_SLIM)"
 
 # Board targets: convenience wrappers over the product table above, for the
 # MounRiver IDE and manual builds. They run cp/objcopy locally, so the CI
@@ -347,6 +347,14 @@ CFLAGS += -DUSB_WORK_MODE=$(USB_WORK_MODE_ID)
 ifneq ($(strip $(FIRMWARE_VERSION)),)
 CFLAGS += -DFIRMWARE_VERSION=$(FIRMWARE_VERSION)
 endif
+
+# Firmware diagnostic output (UART printf, verbose NCM logs, Phase-1 ISP
+# flash diagnostics). Off (0) in shipping images: keeps newlib's printf
+# engine and the debug strings out of the binary. Development builds:
+#   make PRODUCT=keymod-plus FIRMWARE_DEBUG=1
+#   ./build.sh --make-arg FIRMWARE_DEBUG=1 keymod-plus
+FIRMWARE_DEBUG ?= 0
+CFLAGS += -DFIRMWARE_DEBUG=$(FIRMWARE_DEBUG)
 
 # libwchble.a is a single all-role archive (peripheral + central + observer,
 # periodic advertising, PAwR, initiator SMP, HCI test modes, CTE, resolving
@@ -474,6 +482,7 @@ $(BUILD_CONFIG_STAMP): FORCE
 		printf 'BOARD_VERSION=%s\n' "$(BOARD_VERSION)"; \
 		printf 'USB_WORK_MODE=%s\n' "$(USB_WORK_MODE)"; \
 		printf 'USB_WORK_MODE_RUNTIME_PROFILES=%s\n' "$(USB_WORK_MODE_RUNTIME_PROFILES)"; \
+		printf 'FIRMWARE_DEBUG=%s\n' "$(FIRMWARE_DEBUG)"; \
 		printf 'BLE_SLIM=%s\n' "$(BLE_SLIM)"; \
 		printf 'ENABLE_UAC=%s\n' "$(ENABLE_UAC)"; \
 		printf 'ENABLE_BLE=%s\n' "$(ENABLE_BLE)"; \

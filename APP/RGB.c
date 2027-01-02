@@ -32,22 +32,57 @@
 #include "wch_irq.h"
 #include "RGB.h"
 #include "sd_switch.h"
-#include <math.h>
 
 /* Millisecond counter, incremented every 1 ms by TIM2 IRQ */
 volatile uint32_t systick_ms = 0;
 
 /* RGB internal state */
 static RGB_Mode_t rgb_mode = RGB_MODE_SOLID;   /* current display mode */
-static float rgb_r = 0, rgb_g = 0, rgb_b = 0;  /* last-set RGB values (0.0~1.0) */
-static float breath_phase = 0;                  /* current phase for breathing effect */
-static float breath_speed = 0.01f;              /* phase increment per tick */
+static uint8_t rgb_r = 0, rgb_g = 0, rgb_b = 0; /* last-set RGB values (0~255) */
+static uint16_t breath_phase = 0;               /* current phase (1/65536 cycle) */
+static uint16_t breath_speed = RGB_BREATH_SPEED_DEFAULT; /* phase increment per tick */
 
 /* Monochrome flashing state */
 static uint16_t flash_interval = 500;           /* on/off interval in ms */
 static RGB_Color_t flash_color = RGB_RED;       /* color used while flashing */
 static uint32_t flash_last_ms = 0;              /* timestamp of last toggle */
 static uint8_t flash_state = 0;                 /* 0=off, 1=on */
+
+#if version == 1
+/* Quarter-wave sine table for breathing mode, 8-bit intensity:
+ * sine_q[i] = round(127.5 + 127.5 * sin(2*pi*i/256)), i = 0..64.
+ * The other three quadrants are mirrored in rgb_sine8(), so the whole cycle
+ * costs 65 bytes of ROM and no libm (the previous sinf() call pulled in
+ * ~4.8 KB of floating-point code). Only KVM-Go (version 1) has an RGB LED. */
+static const uint8_t sine_q[65] = {
+    128, 131, 134, 137, 140, 143, 146, 149,
+    152, 155, 158, 162, 165, 167, 170, 173,
+    176, 179, 182, 185, 188, 190, 193, 196,
+    198, 201, 203, 206, 208, 211, 213, 215,
+    218, 220, 222, 224, 226, 228, 230, 232,
+    234, 235, 237, 238, 240, 241, 243, 244,
+    245, 246, 248, 249, 250, 250, 251, 252,
+    253, 253, 254, 254, 254, 255, 255, 255,
+    255,
+};
+
+static uint8_t rgb_sine8(uint8_t phase)
+{
+    uint8_t quad = (uint8_t)(phase >> 6);
+    uint8_t idx  = (uint8_t)(phase & 0x3Fu);
+    uint8_t v;
+
+    if (quad == 0)
+        v = sine_q[idx];
+    else if (quad == 1)
+        v = sine_q[64u - idx];
+    else if (quad == 2)
+        v = (uint8_t)(255u - sine_q[idx]);
+    else
+        v = (uint8_t)(255u - sine_q[64u - idx]);
+    return v;
+}
+#endif /* version == 1 */
 
 /* ====================== Startup Sequence ====================== */
 /* Power-on three-color flash: Red -> Green -> Blue -> OFF */
@@ -186,28 +221,28 @@ void RGB_Init(void)
 /* ====================== RGB_SetColor ====================== */
 /*
  * Set the RGB LED to an arbitrary color.
- * @param r, g, b  intensity per channel, clamped to [0.0, 1.0].
+ * @param r, g, b  intensity per channel, 0 (off) .. 255 (full).
  *
  * The LED is common-anode (active-low), so the PWM compare value is
- * inverted: pwm = (1.0 - intensity) * 999.
- *   intensity 1.0 -> pwm 0   -> FET fully on  -> LED ON
- *   intensity 0.0 -> pwm 999 -> FET fully off -> LED OFF
+ * inverted: pwm = (255 - level) * 999 / 255.
+ *   level 255 -> pwm 0   -> FET fully on  -> LED ON
+ *   level 0   -> pwm 999 -> FET fully off -> LED OFF
  *
  * Channel mapping (TIM3 after full-remap):
  *   CH1 (CCR1) -> PC6 -> Blue
  *   CH3 (CCR3) -> PC8 -> Green
  *   CH4 (CCR4) -> PC9 -> Red
  */
-void RGB_SetColor(float r, float g, float b)
+static uint16_t rgb_level_to_pwm(uint8_t level)
 {
-    /* Clamp to valid range */
-    if (r > 1) r = 1; if (g > 1) g = 1; if (b > 1) b = 1;
-    if (r < 0) r = 0; if (g < 0) g = 0; if (b < 0) b = 0;
+    return (uint16_t)(((uint32_t)(255u - level) * 999u) / 255u);
+}
 
-    /* Invert for active-low output */
-    uint16_t pwm_r = (uint16_t)((1.0f - r) * 999);
-    uint16_t pwm_g = (uint16_t)((1.0f - g) * 999);
-    uint16_t pwm_b = (uint16_t)((1.0f - b) * 999);
+void RGB_SetColor(uint8_t r, uint8_t g, uint8_t b)
+{
+    uint16_t pwm_r = rgb_level_to_pwm(r);
+    uint16_t pwm_g = rgb_level_to_pwm(g);
+    uint16_t pwm_b = rgb_level_to_pwm(b);
 
     TIM_SetCompare1(TIM3, pwm_b);    /* CH1 -> Blue  */
     TIM_SetCompare3(TIM3, pwm_g);    /* CH3 -> Green */
@@ -221,38 +256,42 @@ void RGB_SetColor(float r, float g, float b)
 /*
  * Display a solid (always-on) color from the RGB_Color_t enum.
  * @param color       one of RGB_RED / GREEN / BLUE / YELLOW / CYAN / MAGENTA / WHITE / RGB_OFF
- * @param brightness  multiplier in [0.0, 1.0]; 1.0 = full brightness
+ * @param brightness  0 (off) .. 255 (full brightness)
  *
  * Sets rgb_mode to RGB_MODE_SOLID so RGB_Update() will not override it.
  */
-void RGB_SetColorSolid(RGB_Color_t color, float brightness)
+void RGB_SetColorSolid(RGB_Color_t color, uint8_t brightness)
 {
     rgb_mode = RGB_MODE_SOLID;
-    float r = 0, g = 0, b = 0;
+    uint8_t r = 0, g = 0, b = 0;
     switch (color)
     {
-        case RGB_RED:     r = 1;             break;
-        case RGB_GREEN:         g = 1;       break;
-        case RGB_BLUE:                b = 1; break;
-        case RGB_YELLOW:  r = 1; g = 1;       break;
-        case RGB_CYAN:          g = 1; b = 1; break;
-        case RGB_MAGENTA: r = 1;       b = 1; break;
-        case RGB_WHITE:   r = 1; g = 1; b = 1; break;
+        case RGB_RED:     r = 255;             break;
+        case RGB_GREEN:         g = 255;       break;
+        case RGB_BLUE:                b = 255; break;
+        case RGB_YELLOW:  r = 255; g = 255;       break;
+        case RGB_CYAN:          g = 255; b = 255; break;
+        case RGB_MAGENTA: r = 255;       b = 255; break;
+        case RGB_WHITE:   r = 255; g = 255; b = 255; break;
         case RGB_OFF:     r = 0; g = 0; b = 0; break;
     }
-    RGB_SetColor(r * brightness, g * brightness, b * brightness);
+    RGB_SetColor((uint8_t)(r ? brightness : 0),
+                 (uint8_t)(g ? brightness : 0),
+                 (uint8_t)(b ? brightness : 0));
 }
 
 
 /* ====================== RGB_SetBreathMode ====================== */
 /*
  * Switch to sinusoidal RGB breathing mode.
- * @param speed  phase increment per 25 ms tick; larger = faster color cycle.
+ * @param speed  phase increment per 25 ms tick, units of 1/65536 cycle;
+ *               RGB_BREATH_SPEED_DEFAULT (313) matches the previous
+ *               0.03 rad/tick (~5.2 s per color cycle).
  *
  * The three channels are 120 degrees out of phase to produce a smooth
- * hue-rotating effect: phaseR = x, phaseG = x + 2*pi/3, phaseB = x + 4*pi/3.
+ * hue-rotating effect: phaseR = x, phaseG = x + 120 deg, phaseB = x + 240 deg.
  */
-void RGB_SetBreathMode(float speed)
+void RGB_SetBreathMode(uint16_t speed)
 {
     rgb_mode = RGB_MODE_BREATH;
     breath_speed = speed;
@@ -287,7 +326,7 @@ void RGB_FlashStartupSequence(void)
     startup_active = 1;
     startup_index = 0;
     startup_last_ms = systick_ms;
-    RGB_SetColorSolid(startup_steps[0].color, 1.0f);
+    RGB_SetColorSolid(startup_steps[0].color, 255);
 }
 
 
@@ -321,7 +360,7 @@ void RGB_Update(void)
             }
             else
             {
-                RGB_SetColorSolid(startup_steps[startup_index].color, 1.0f);
+                RGB_SetColorSolid(startup_steps[startup_index].color, 255);
                 startup_last_ms = now;
             }
         }
@@ -340,20 +379,23 @@ void RGB_Update(void)
             if (now - last_ms >= 25)
             {
                 last_ms = now;
-                breath_phase += breath_speed;
-                if (breath_phase > 6.283185f) breath_phase -= 6.283185f;   /* wrap at 2*pi */
+                breath_phase = (uint16_t)(breath_phase + breath_speed);  /* wraps at 2*pi */
 
+#if version == 1
                 /*
-                 * Three sine waves, 120 degrees apart, mapped to 0.0~1.0:
-                 *   R = sin(phase)         scaled to [0, 1]
-                 *   G = sin(phase + 2*pi/3) scaled to [0, 1]
-                 *   B = sin(phase + 4*pi/3) scaled to [0, 1]
+                 * Three sine waves, 120 degrees apart, mapped to 0~255:
+                 *   R = sin(phase)           scaled to [0, 255]
+                 *   G = sin(phase + 2*pi/3)  scaled to [0, 255]
+                 *   B = sin(phase + 4*pi/3)  scaled to [0, 255]
+                 * 120 deg = 85.33 of 256, 240 deg = 170.67 of 256.
                  */
-                float r = (sinf(breath_phase)          + 1) * 0.5f;
-                float g = (sinf(breath_phase + 2.094395f) + 1) * 0.5f;   /* +2*pi/3 */
-                float b = (sinf(breath_phase + 4.18879f)  + 1) * 0.5f;   /* +4*pi/3 */
+                uint8_t phase8 = (uint8_t)(breath_phase >> 8);
+                uint8_t r = rgb_sine8(phase8);
+                uint8_t g = rgb_sine8((uint8_t)(phase8 + 85u));   /* +2*pi/3 */
+                uint8_t b = rgb_sine8((uint8_t)(phase8 + 171u));  /* +4*pi/3 */
 
                 RGB_SetColor(r, g, b);
+#endif
             }
             break;
 
@@ -364,7 +406,7 @@ void RGB_Update(void)
                 flash_last_ms = now;
                 flash_state = !flash_state;
                 if (flash_state)
-                    RGB_SetColorSolid(flash_color, 1.0f);
+                    RGB_SetColorSolid(flash_color, 255);
                 else
                     RGB_SetColorSolid(RGB_OFF, 0);
             }
@@ -394,9 +436,9 @@ void RGB_FlashVersionVerify(void)
 {
 #if version == 1
     /* KVM-Go: RGB three-color flash */
-    RGB_SetColor(1, 0, 0); Delay_Ms(300);   /* red   for 300ms */
-    RGB_SetColor(0, 1, 0); Delay_Ms(300);   /* green for 300ms */
-    RGB_SetColor(0, 0, 1); Delay_Ms(300);   /* blue  for 200ms */
+    RGB_SetColor(255, 0, 0); Delay_Ms(300);   /* red   for 300ms */
+    RGB_SetColor(0, 255, 0); Delay_Ms(300);   /* green for 300ms */
+    RGB_SetColor(0, 0, 255); Delay_Ms(300);   /* blue  for 200ms */
 #else
     /* version 2 and others: no flash */
     (void)0;
@@ -430,16 +472,16 @@ void Update_SDcard(void)
     {
         /* HOST_SD: GREEN when PA14 is LOW, OFF when PA14 is HIGH */
         if (GPIO_ReadInputDataBit(GPIOA, GPIO_Pin_14))
-            RGB_SetColorSolid(RGB_OFF, 1.0f);
+            RGB_SetColorSolid(RGB_OFF, 0);
         else
-            RGB_SetColorSolid(RGB_GREEN, 1.0f);
+            RGB_SetColorSolid(RGB_GREEN, 255);
     }
     else if (sd_card_channel_state == 0)
     {
         /* TARGET_SD: RED when PA14 is LOW, OFF when PA14 is HIGH */
         if (GPIO_ReadInputDataBit(GPIOA, GPIO_Pin_14))
-            RGB_SetColorSolid(RGB_OFF, 1.0f);
+            RGB_SetColorSolid(RGB_OFF, 0);
         else
-            RGB_SetColorSolid(RGB_RED, 1.0f);
+            RGB_SetColorSolid(RGB_RED, 255);
     }
 }

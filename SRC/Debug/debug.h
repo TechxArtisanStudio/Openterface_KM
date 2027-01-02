@@ -15,6 +15,7 @@
 
 #include "stdio.h"
 #include "ch32v20x.h"
+#include "fw_debug.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -45,7 +46,7 @@ void Delay_Ms(uint32_t n);
 void USART_Printf_Init(uint32_t baudrate);
 void SDI_Printf_Enable(void);
 
-#if(DEBUG)
+#if (DEBUG) && FIRMWARE_DEBUG
   #define PRINT(format, ...)    printf(format, ##__VA_ARGS__)
 #else
   #define PRINT(X...)

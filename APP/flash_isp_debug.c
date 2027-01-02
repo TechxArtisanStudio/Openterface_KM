@@ -13,8 +13,13 @@
  *******************************************************************************/
 
 #include "include/flash_isp_debug.h"
+#include "include/fw_debug.h"
 #include "ch32v20x.h"
 #include <stdio.h>
+
+/* Phase-1 ISP diagnostics are development-only: the printf text below is
+ * ~2 KB of code and strings that shipping images never use. */
+#if FIRMWARE_DEBUG
 
 /*********************************************************************
  * LOCAL FUNCTIONS
@@ -297,3 +302,5 @@ void FLASH_RunPhase1Diagnostics(void)
     printf("######################################################\r\n");
     printf("\r\n");
 }
+
+#endif /* FIRMWARE_DEBUG */

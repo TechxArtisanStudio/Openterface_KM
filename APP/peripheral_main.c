@@ -167,11 +167,11 @@ void Main_Circulation(void)
             if (g_ble_led_state != last_ble_led) {
                 last_ble_led = g_ble_led_state;
                 switch (g_ble_led_state) {
-                    case 1: RGB_SetBreathMode(0.03f); break;            // advertising → blue pulse
-                    case 2: RGB_SetColorSolid(RGB_GREEN, 1.0f); break;  // connected → solid green
+                    case 1: RGB_SetBreathMode(RGB_BREATH_SPEED_DEFAULT); break;            // advertising → blue pulse
+                    case 2: RGB_SetColorSolid(RGB_GREEN, 255); break;  // connected → solid green
                     case 3: RGB_SetFlashMode(300, RGB_RED); break;      // disconnected → red flash
-                    case 4: RGB_SetColorSolid(RGB_RED, 1.0f); break;    // error → solid red
-                    case 5: RGB_SetColorSolid(RGB_BLUE, 1.0f); break;   // pairing ok → solid blue
+                    case 4: RGB_SetColorSolid(RGB_RED, 255); break;    // error → solid red
+                    case 5: RGB_SetColorSolid(RGB_BLUE, 255); break;   // pairing ok → solid blue
                     case 6: RGB_SetFlashMode(120, RGB_RED); break;      // pairing failed → fast red
                     case 7: RGB_SetFlashMode(120, RGB_BLUE); break;     // handover window closing → fast blue
                 }

@@ -80,7 +80,7 @@ void HAL_TimeInit(void)
     }
     if(RCC_GetFlagStatus(RCC_FLAG_LSERDY) == RESET)
     {
-        printf("LSE not ready, using LSI\n");
+        PRINT("LSE not ready, using LSI\n");
         RCC_LSEConfig(RCC_LSE_OFF);
         RCC_LSICmd(ENABLE);
         while(RCC_GetFlagStatus(RCC_FLAG_LSIRDY) == RESET);

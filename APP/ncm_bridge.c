@@ -34,9 +34,14 @@ extern volatile uint32_t systick_ms;
 #include "include/ram_lanes.h"
 #include <string.h>
 
-/* Debug output macro */
+/* Debug output macro — compiled out in shipping images (FIRMWARE_DEBUG=0) */
+#include "include/fw_debug.h"
 #ifndef USB_DEBUG
+#if FIRMWARE_DEBUG
 #define USB_DEBUG(...)  printf(__VA_ARGS__)
+#else
+#define USB_DEBUG(...)  ((void)0)
+#endif
 #endif
 
 /* Forward declarations for target-facing notification state */

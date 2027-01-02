@@ -29,14 +29,18 @@ void RGB_Init(void);
 /* Non-blocking mode refresh */
 void RGB_Update(void);
 
-/* Set color */
-void RGB_SetColor(float r, float g, float b);
+/* Set color: per-channel intensity, 0 (off) .. 255 (full) */
+void RGB_SetColor(uint8_t r, uint8_t g, uint8_t b);
 
-/* Set specified color always on */
-void RGB_SetColorSolid(RGB_Color_t color, float brightness);
+/* Set specified color always on; brightness 0 (off) .. 255 (full) */
+void RGB_SetColorSolid(RGB_Color_t color, uint8_t brightness);
 
-/* Start breathing mode */
-void RGB_SetBreathMode(float speed);
+/* Start breathing mode. speed is the phase increment per 25 ms tick in units
+ * of 1/65536 of a full cycle; RGB_BREATH_SPEED_DEFAULT corresponds to the
+ * previous 0.03 rad/tick. Breathing is only rendered on boards with an RGB
+ * LED (KVM-Go, version 1); KeyMod/Mini-KVM have none. */
+#define RGB_BREATH_SPEED_DEFAULT 313u
+void RGB_SetBreathMode(uint16_t speed);
 
 /* Start monochrome flashing */
 void RGB_SetFlashMode(uint16_t interval_ms, RGB_Color_t color);

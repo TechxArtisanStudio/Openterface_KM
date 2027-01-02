@@ -18,6 +18,7 @@
 #include "include/ecm_bridge.h"
 #include "include/acm_bridge.h"
 #include "include/flash_isp_debug.h"
+#include "include/fw_debug.h"
 #include "include/ncm_bridge.h"
 #include "ota.h"
 /* 0x33/0x11, 0x33/0x12, 0x33/0x16 and 0x33/0x17 diagnostics call
@@ -487,10 +488,12 @@ void CH9329_DispatchCommand(uint8_t addr, uint8_t cmd_code, uint8_t* pdata, uint
         {
             uint8_t status = STATUS_SUCCESS;
 
+#if FIRMWARE_DEBUG
             printf("\r\n=== CMD_ENTER_ISP_MODE received ===\r\n");
             printf("Preparing for ISP mode entry...\r\n");
             printf("Host should now use control board to enter ISP mode:\r\n");
             printf("  python3 tools/ctrl_board.py isp on\r\n");
+#endif
 
             // Send success response
             CH9329_SendResponse(addr, cmd_code, &status, 1, 1);
@@ -503,9 +506,13 @@ void CH9329_DispatchCommand(uint8_t addr, uint8_t cmd_code, uint8_t* pdata, uint
             uint8_t status = STATUS_SUCCESS;
             uint8_t sub_cmd = (data_len > 0) ? pdata[0] : 0x00;
 
+#if FIRMWARE_DEBUG
             printf("\r\n=== CMD_ISP_DEBUG received (sub_cmd=0x%02X) ===\r\n", sub_cmd);
+#endif
 
             switch (sub_cmd) {
+#if FIRMWARE_DEBUG
+                /* Phase-1 ISP flash diagnostics: development builds only */
                 case 0x00:  // Run Phase 1 diagnostics (safe, no reset)
                     printf("Running Phase 1 diagnostics...\r\n");
                     FLASH_RunPhase1Diagnostics();
@@ -531,6 +538,7 @@ void CH9329_DispatchCommand(uint8_t addr, uint8_t cmd_code, uint8_t* pdata, uint
                 case 0x04:  // Scan for BOOT_MODEKEYR
                     FLASH_ScanForBootModeRegister();
                     break;
+#endif /* FIRMWARE_DEBUG */
 
                 case 0x10:  // NCM host-side diagnostics (memory readout, no printf)
                 {
@@ -678,14 +686,20 @@ void CH9329_DispatchCommand(uint8_t addr, uint8_t cmd_code, uint8_t* pdata, uint
                 break;
 
                 default:
+#if FIRMWARE_DEBUG
                     printf("Unknown ISP_DEBUG sub_cmd: 0x%02X\r\n", sub_cmd);
+#endif
                     status = STATUS_ERR_PARAM;
                     break;
             }
 
             // Send response (except for the sub-commands that already sent
             // their own diagnostic payload)
-            if (sub_cmd != 0x01 && sub_cmd != 0x10 && sub_cmd != 0x13 &&
+            if (
+#if FIRMWARE_DEBUG
+                sub_cmd != 0x01 &&
+#endif
+                sub_cmd != 0x10 && sub_cmd != 0x13 &&
                 sub_cmd != 0x14 && sub_cmd != 0x16 && sub_cmd != 0x17 &&
                 sub_cmd != 0x19 && sub_cmd != 0x1A) {
                 CH9329_SendResponse(addr, cmd_code, &status, 1, 1);
