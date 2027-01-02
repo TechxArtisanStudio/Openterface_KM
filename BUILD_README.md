@@ -20,11 +20,10 @@ This directory contains build and flash scripts for compiling and programming th
 | `tools/flash-win.sh` | Git Bash / MSYS2 / WSL | For command-line users |
 | `tools/flash.sh` | Linux / macOS | Original script |
 
-### Combined Scripts
-
-| Script | Environment | Description |
-|--------|-------------|-------------|
-| `build-and-flash.ps1` | Windows PowerShell | Build + Flash in one command |
+Windows builds produce application files linked at `0x7000`. The old
+`build-and-flash.ps1` wrapper now stops without invoking another script.
+Obtain a matching `-full.bin` from CI or [build.sh](docs/ota-iap-bootloader.md)
+before ROM ISP programming.
 
 ## Prerequisites
 
@@ -65,26 +64,12 @@ Official WCH command-line ISP tool. Download from [WCH official site](http://www
 ./build-win.sh --no-ble kvmgo
 ```
 
-### Flash Firmware
+### Select a full image
 
-**PowerShell:**
-```powershell
-.\tools\flash.ps1 kvmgo              # Flash KVMGo
-.\tools\flash.ps1 -Firmware custom.bin  # Flash custom firmware
-```
-
-**Git Bash:**
-```bash
-./tools/flash-win.sh kvmgo
-./tools/flash-win.sh --firmware custom.bin
-```
-
-### Build + Flash (One Command)
-
-```powershell
-.\build-and-flash.ps1 kvmgo          # Build and flash KVMGo
-.\build-and-flash.ps1 -NoBle minikvm # Build without BLE and flash
-```
+Verify the board, build and image first. Named targets look for
+`openterface-km-firmware-<product>-full.bin` in `output/` then `build/`.
+Use clean directories to avoid selecting a previous build. A filename
+alone cannot verify the contents. Explicit file overrides skip this check.
 
 ## Build Targets
 
@@ -103,8 +88,8 @@ The KeyMod family builds the same firmware with either CDC-NCM (mode 8) or CDC-E
 toward the host. `build.sh` defaults to NCM:
 
 ```bash
-./build.sh keymod-plus-beta        # CDC-NCM  -> output/...-keymod-plus-beta.bin
-./build.sh --ecm keymod-plus-beta  # CDC-ECM  -> output/...-keymod-plus-beta-ecm.bin
+./build.sh keymod-plus-beta        # CDC-NCM  -> output/...-keymod-plus-beta-full.bin
+./build.sh --ecm keymod-plus-beta  # CDC-ECM  -> output/...-keymod-plus-beta-ecm-full.bin
 ```
 
 - **NCM** binds with the in-box `UsbNcm.sys` on Windows, needs no driver, and moves 64 B per USB
@@ -116,9 +101,8 @@ toward the host. `build.sh` defaults to NCM:
   image explicitly with `--make-arg USB_WORK_MODE=hid_ncm_bridge kvmgo`, or the serial-only
   mode-1 image with `--make-arg USB_WORK_MODE=hid_acm kvmgo`.
 
-The default transport keeps the bare `<product>.bin` name so the flash scripts
-(`tools/flash.sh <product>`) keep resolving; the ECM image gets a `-ecm` suffix, so both can sit in
-`output/` at once and be flashed by path.
+The default transport uses `<product>-full.bin`. An ECM override for
+KeyMod Plus uses `<product>-ecm-full.bin`.
 
 `build.ps1` and `build-win.sh` are older entry points: they still pass `BOARD_VERSION` to make
 instead of `PRODUCT`, so they build the PRODUCT-less fallback composition in `build/makefile` and
@@ -153,7 +137,7 @@ You should see:
 .\tools\flash.ps1 --tool wchisp kvmgo
 
 # Flash custom firmware
-.\tools\flash.ps1 --firmware C:\path\to\firmware.bin
+.\tools\flash.ps1 -Firmware C:\path\to\verified-full.bin
 ```
 
 ## Output Files
@@ -162,10 +146,11 @@ Built firmware files are placed in the `output/` directory:
 
 ```
 output/
-├── openterface-km-firmware-kvmgo.bin    # Raw binary (for wchisp)
-├── openterface-km-firmware-kvmgo.hex    # Intel HEX (for WCHISPTool_CMD)
-├── openterface-km-firmware-kvmgo.elf    # ELF with debug symbols
-└── openterface-km-firmware-kvmgo.map    # Memory map
+├── openterface-km-firmware-kvmgo-full.bin  # ROM ISP image from CI or build.sh
+├── openterface-km-firmware-kvmgo.bin       # Application only
+├── openterface-km-firmware-kvmgo.hex       # Application only
+├── openterface-km-firmware-kvmgo.elf       # ELF with debug symbols
+└── openterface-km-firmware-kvmgo.map       # Memory map
 ```
 
 ## Troubleshooting
@@ -251,11 +236,11 @@ The Openterface Dev Kit includes a control board that manages the target's BOOT 
 cd /path/to/Openterface_KM
 
 # Full flash cycle (enters ISP, flashes, exits ISP, verifies)
-python3 tools/ctrl_board.py flash build/openterface-km-firmware-keymod-plus-beta.bin
+python3 tools/ctrl_board.py flash output/openterface-km-firmware-keymod-plus-beta-full.bin
 
 # Or step-by-step
 python3 tools/ctrl_board.py isp on      # Enter ISP mode (BOOT HIGH + power cycle)
-~/.cargo/bin/wchisp flash firmware.bin  # Flash
+~/.cargo/bin/wchisp flash output/openterface-km-firmware-keymod-plus-beta-full.bin  # Flash
 python3 tools/ctrl_board.py isp off     # Exit ISP mode (BOOT LOW + power cycle)
 python3 tools/ctrl_board.py verify      # Verify via USB device check
 python3 tools/verify_firmware.py        # Verify via CMD_GET_INFO (detailed)

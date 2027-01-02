@@ -7,3 +7,9 @@
 
 # Feature flags are owned by build/makefile so USB_WORK_MODE can derive a
 # consistent descriptor/endpoint profile before every source file is compiled.
+
+# The generated flash recipe writes the bare application at zero. It links at
+# 0x7000 now. Refuse before Make runs any prerequisite, including clean.
+ifneq ($(filter flash,$(MAKECMDGOALS)),)
+$(error ROM ISP requires a product-specific -full.bin from build.sh. See docs/ota-iap-bootloader.md)
+endif

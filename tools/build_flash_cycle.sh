@@ -12,7 +12,7 @@ LOCAL_ZIP="/tmp/openterface-km-build.zip"
 REMOTE_ZIP="/tmp/openterface-km-build.zip"
 REMOTE_PROJECT_UNIX="/c/tmp/openterface-km-build"
 REMOTE_BIN="/tmp/openterface-km-build/obj/openterface-km-firmware.bin"
-LOCAL_BIN="/tmp/openterface-km-firmware.bin"
+LOCAL_BIN=""
 
 WINDOWS_BUILD_DIR='C:\tmp\openterface-km-build'
 WINDOWS_ZIP='C:\tmp\openterface-km-build.zip'
@@ -41,7 +41,7 @@ DRY_RUN=0
 
 usage() {
     cat <<'EOF'
-Build on remote Windows + flash locally via wchisp.
+Build the application remotely or use an explicitly supplied full image locally.
 
 Usage:
   tools/build_flash_cycle.sh [options]
@@ -50,7 +50,7 @@ Options:
   --remote-user <user>         Default: admin
   --remote-host <host>         Default: 192.168.100.63
   --control-port <port>        Default: /dev/cu.usbmodem212101
-  --local-bin <path>           Default: /tmp/openterface-km-firmware.bin
+  --local-bin <path>           Build output or, with --no-build, a verified full image
   --wchisp <path>              Default: ~/.cargo/bin/wchisp
   --board-version <1-3>        Default: 1 (1=kvm go, 2=mini kvm, 3=keymod)
   --ble-name <name>            Default: auto from board-version (KVM-GO/Mini-KVM/KeyMod)
@@ -67,10 +67,7 @@ Options:
   -h, --help                   Show this help
 
 Examples:
-  tools/build_flash_cycle.sh
-  tools/build_flash_cycle.sh --control-port /dev/cu.usbmodem212101
-  tools/build_flash_cycle.sh --board-version 3 --ble-name KeyMod --enable-uac 1
-  tools/build_flash_cycle.sh --no-build --local-bin /tmp/openterface-km-firmware.bin
+  tools/build_flash_cycle.sh --no-flash --no-verify
 EOF
 }
 
@@ -272,7 +269,7 @@ build_remote() {
     run ssh "$REMOTE_SSH" "${MSYS_BASH} -l -c \"cd ${REMOTE_PROJECT_UNIX} && rm -rf obj && BOARD_VERSION=${BOARD_VERSION} BLE_NAME=${BLE_NAME} ENABLE_BLE=${ENABLE_BLE} ENABLE_UAC=${ENABLE_UAC} ENABLE_OSCILLATOR=${ENABLE_OSCILLATOR} USB_WORK_MODE=${USB_WORK_MODE} bash tools/build_firmware.sh\""
 
     log "Downloading built firmware binary"
-    run scp "${REMOTE_SSH}:${REMOTE_BIN}" "$LOCAL_BIN"
+    run scp "${REMOTE_SSH}:${REMOTE_BIN}" "${LOCAL_BIN:-/tmp/openterface-km-firmware.bin}"
 }
 
 flash_local() {
@@ -326,6 +323,12 @@ verify_local() {
 
 main() {
     parse_args "$@"
+
+    # The remote build emits only the app. Never reuse a previous download.
+    if [[ "$DO_FLASH" -eq 1 && ( "$DO_BUILD" -eq 1 || -z "$LOCAL_BIN" ) ]]; then
+        echo "Use --no-flash for a build, or --no-build --local-bin with a verified -full.bin." >&2
+        exit 1
+    fi
 
     require_cmd zip
     require_cmd scp

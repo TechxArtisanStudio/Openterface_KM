@@ -4,7 +4,7 @@
 
 Firmware can be **built and flashed entirely on Linux** using the MounRiver Studio (MRS) Linux toolchain and `wchisp`. No Windows machine is required.
 
-A Windows-based build flow (via SSH to a remote Windows machine) is also documented as an alternative.
+The remote Windows build produces an application only. Keep its result separate from the full ROM ISP image.
 
 ## Prerequisites
 
@@ -48,36 +48,20 @@ sudo udevadm control --reload-rules && sudo udevadm trigger
 
 ## Local Build & Flash (Recommended)
 
-### 1. Build
+### 1. Build the full image
 
-```bash
-cd build
-make clean
-make PRODUCT=keymod-plus   # or kvmgo | minikvm | keymod-plus-beta | keymod-mini
-riscv-none-embed-objcopy -O binary openterface-km-firmware.elf openterface-km-firmware.bin
-```
+Use `./build.sh <product>` at the repository root. The example below
+assumes a KeyMod Plus Beta and the default transport. Verify your board
+and the resulting `-full.bin` before using any ROM ISP tool. The
+[application alone](ota-iap-bootloader.md) links at `0x7000`.
 
-## Local Build & Flash (Recommended)
-
-### 1. Build
-
-```bash
-cd build
-make clean
-make PRODUCT=keymod-plus   # or kvmgo | minikvm | keymod-plus-beta | keymod-mini
-riscv-none-embed-objcopy -O binary openterface-km-firmware.elf openterface-km-firmware.bin
-```
-
-### 2. Enter ISP mode and flash (NEW: use ctrl_board.py tool)
+### 2. Enter ISP mode and flash
 
 The `tools/ctrl_board.py` tool provides a complete CLI for the control board, auto-detecting the correct serial port.
 
 ```bash
-# From project root
-cd /home/bbot/projects/Openterface/Openterface_KM
-
-# Full flash cycle (build + flash + verify)
-python3 tools/ctrl_board.py flash build/openterface-km-firmware-keymod-plus-beta.bin
+# From the project root, with a verified full image
+python3 tools/ctrl_board.py flash output/openterface-km-firmware-keymod-plus-beta-full.bin
 ```
 
 **Or step-by-step:**
@@ -90,7 +74,7 @@ python3 tools/ctrl_board.py status
 python3 tools/ctrl_board.py isp on
 
 # 3. Flash firmware
-~/.cargo/bin/wchisp flash build/openterface-km-firmware-keymod-plus-beta.bin
+~/.cargo/bin/wchisp flash output/openterface-km-firmware-keymod-plus-beta-full.bin
 
 # 4. Exit ISP mode (BOOT LOW + power cycle)
 python3 tools/ctrl_board.py isp off
@@ -173,7 +157,7 @@ done
 lsusb -t   # match devnum to Bus/Port/Dev
 ```
 
-## Alternative: Windows Remote Build
+## Windows remote build (application only)
 
 For cases where the local toolchain is not available, firmware can be built on a Windows machine:
 
@@ -200,7 +184,7 @@ ssh admin@192.168.100.63 'C:\msys64\usr\bin\bash.exe -l -c "cd /c/tmp/openterfac
 # 3. Fetch binary
 scp admin@192.168.100.63:/tmp/openterface-km-build/obj/openterface-km-firmware.bin /tmp/
 
-# 4. Flash locally (same as step 2 above)
+# Stop here. This remote build produces only the application.
 ```
 
 ## Device Connection
@@ -295,7 +279,7 @@ with serial.Serial('/dev/ttyACM1', 115200, timeout=1) as ser:
 # Response: 57ab00b20100b5 (STATUS_SUCCESS)
 ```
 
-## Known Working Firmware
+## Historical images from before the bootloader layout
 
 - `BLE_USB.hex` — known-good reference firmware (LED + BLE both work)
 - `obj/openterface-km-firmware.bin` — built from this repo
@@ -359,6 +343,10 @@ With PWM1 + High polarity on an active-low LED:
 - Flags: `-march=rv32imacxw -mabi=ilp32 -Os`
 
 ## Verified Flash Parameters (Tested 2026-11-18)
+
+> These measurements and file names predate the bootloader. Do not use
+> these archived commands for current builds. See [the current layout](ota-iap-bootloader.md).
+
 
 The following parameters were verified on actual hardware:
 

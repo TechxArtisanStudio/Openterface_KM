@@ -74,6 +74,88 @@ def show_config(product: str, **overrides: str) -> tuple[str, int]:
 
 
 @needs_make
+def test_flash_refuses_the_app_only_image() -> None:
+    # Print the recipe only. Even an old tree sees a dummy writer and no build.
+    proc = subprocess.run(
+        ["make", "-n", "-o", "openterface-km-firmware.bin",
+         "WCHISP=/bin/false", "PRODUCT=minikvm", "flash"],
+        cwd=BUILD_DIR, capture_output=True, text=True, timeout=10,
+    )
+    assert proc.returncode != 0
+    assert "-full.bin" in proc.stderr
+    assert "flash openterface-km-firmware.bin" not in proc.stdout
+
+
+@pytest.mark.parametrize("script, args", [
+    ("firmware.sh", ["flash", "--clean"]),
+    ("build_flash_cycle.sh", ["--dry-run"]),
+    ("build_flash_cycle.sh", ["--dry-run", "--no-build"]),
+])
+def test_legacy_helpers_stop_before_build_or_device_access(tmp_path, script, args):
+    # Provide only the path helper and an inert Make, never any device tools.
+    bash = shutil.which("bash")
+    dirname = shutil.which("dirname")
+    if not bash or not dirname:
+        pytest.skip("Bash and dirname are required")
+    (tmp_path / "dirname").symlink_to(dirname)
+    proc = subprocess.run(
+        [bash, str(ROOT / "tools" / script), *args],
+        env={"PATH": str(tmp_path), "HOME": str(tmp_path), "MAKE": "/bin/false"},
+        capture_output=True, text=True, timeout=10,
+    )
+    assert proc.returncode != 0 and "-full.bin" in proc.stderr
+
+
+@pytest.mark.parametrize("shell, script, boundary, resolve", [
+    ("bash", "flash-win.sh", "# --- Detect available tool ---",
+     'resolve_firmware\nprintf "%s\\n" "$FIRMWARE_FILE"'),
+    ("pwsh", "flash.ps1", "# Detect available flash tool",
+     "Resolve-Firmware\nWrite-Output $FirmwareFile"),
+], ids=["git-bash", "powershell"])
+def test_windows_image_selection(tmp_path, shell, script, boundary, resolve):
+    executable = shutil.which(shell)
+    if not executable:
+        pytest.skip(f"{shell} is required")
+    # Copy only argument parsing and the resolver. No tool or USB code runs.
+    prefix, found, _ = (ROOT / "tools" / script).read_text().partition(boundary)
+    assert found
+    entry = tmp_path / "tools" / script
+    entry.parent.mkdir()
+    entry.write_text(prefix + resolve + "\n")
+    args = [executable]
+    if shell == "pwsh":
+        args.extend(["-NoProfile", "-NonInteractive", "-File"])
+    args.extend([str(entry), "minikvm"])
+
+    output = tmp_path / "output"
+    output.mkdir()
+    for suffix in (".bin", ".hex"):
+        (output / ("openterface-km-firmware-minikvm" + suffix)).touch()
+    (output / "openterface-km-firmware-kvmgo-full.bin").touch()
+    missing = subprocess.run(args, capture_output=True, text=True, timeout=10)
+    assert missing.returncode != 0 and "-full.bin" in (missing.stdout + missing.stderr)
+
+    image = output / "openterface-km-firmware-minikvm-full.bin"
+    image.touch()
+    chosen = subprocess.run(args, check=True, capture_output=True, text=True, timeout=10)
+    assert Path(chosen.stdout.strip()).name == image.name
+
+
+def test_combined_windows_helper_cannot_select_a_stale_image(tmp_path):
+    pwsh = shutil.which("pwsh")
+    if not pwsh:
+        pytest.skip("PowerShell is required")
+    # No adjacent tools or builds. Even an explicit path must not be forwarded.
+    script = tmp_path / "copy" / "build-and-flash.ps1"
+    script.parent.mkdir()
+    shutil.copyfile(ROOT / script.name, script)
+    args = [pwsh, "-NoProfile", "-NonInteractive", "-File", str(script)]
+    for options in (["minikvm"], ["-Firmware", "old.bin"]):
+        proc = subprocess.run(args + options, capture_output=True, text=True, timeout=10)
+        assert proc.returncode != 0 and "-full.bin" in proc.stderr
+
+
+@needs_make
 @pytest.mark.parametrize("product", KEYMOD_PRODUCTS)
 def test_keymod_defaults_to_its_shipped_mode(product: str) -> None:
     # The user-visible promise: `./build.sh <keymod product>` is the image that

@@ -6,7 +6,7 @@
 # Usage:
 #   ./tools/flash-win.sh [options] [target]
 #   ./tools/flash-win.sh kvmgo              # Flash KVMGo firmware
-#   ./tools/flash-win.sh --firmware custom.bin
+#   ./tools/flash-win.sh --firmware verified-full.bin
 #
 # Requirements:
 #   - Device in BOOT/ISP mode (PID 0x55E0)
@@ -56,7 +56,7 @@ Options:
 Examples:
   $(basename "$0") kvmgo                          # Flash KVMGo firmware
   $(basename "$0") --tool wchisp kvmgo            # Force use wchisp
-  $(basename "$0") --firmware custom.bin          # Flash custom firmware file
+  $(basename "$0") --firmware verified-full.bin          # Flash custom firmware file
 
 Device must be in BOOT/ISP mode:
   - USB PID 0x55E0, Vendor 0x4348
@@ -107,28 +107,18 @@ resolve_firmware() {
         exit 1
     fi
 
-    local targets=("output" "build")
-    local bin="" hex=""
-
-    for dir in "${targets[@]}"; do
-        bin="$ROOT_DIR/$dir/openterface-km-firmware-${TARGET}.bin"
-        hex="$ROOT_DIR/$dir/openterface-km-firmware-${TARGET}.hex"
-        [[ -f "$bin" || -f "$hex" ]] && break
+    # ROM ISP starts at zero. The bare application links at 0x7000.
+    local dir full
+    for dir in output build; do
+        full="$ROOT_DIR/$dir/openterface-km-firmware-${TARGET}-full.bin"
+        if [[ -f "$full" ]]; then
+            FIRMWARE_FILE="$full"
+            return
+        fi
     done
 
-    if [[ ! -f "$bin" && ! -f "$hex" ]]; then
-        err "Firmware not found for target: $TARGET"
-        err "Build first: ./build.ps1 $TARGET  (or ./build-win.sh $TARGET)"
-        err "Searched in: output/ and build/"
-        exit 1
-    fi
-
-    # Prefer .bin for wchisp, .hex for WCHISPTool_CMD
-    if [[ -f "$bin" ]]; then
-        FIRMWARE_FILE="$bin"
-    else
-        FIRMWARE_FILE="$hex"
-    fi
+    err "Missing ${TARGET}-full.bin. Use the matching full image from build.sh or CI."
+    exit 1
 }
 
 # --- Detect available tool ---

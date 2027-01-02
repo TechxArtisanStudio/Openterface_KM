@@ -150,45 +150,16 @@ See [docs/build-on-mac.md](docs/build-on-mac.md) for full toolchain setup.
 ./tools/firmware.sh build
 ```
 
-The helper script automatically uses `build/makefile` and the bundled WCH ISP flasher source in `tools/`.
+This helper and direct Make builds produce the application only.
+The application links at `0x7000`. Writing its raw binary at zero
+leaves the device without its bootloader. Both `make flash` and
+`tools/firmware.sh flash` refuse this operation.
 
-Common commands:
-
-```bash
-# Build the default firmware
-./tools/firmware.sh build
-
-# Probe for the bootloader before flashing
-./tools/firmware.sh probe
-
-# Build and flash KeyMod BLE firmware
-./tools/firmware.sh flash --clean --board-version 3 --enable-uac 0 --enable-ble 1 --ble-name KeyMod-BLE
-
-# Build and flash a BLE-only image with a custom BLE name
-./tools/firmware.sh flash --clean --enable-uac 0 --enable-ble 1 --ble-name Keymod-BLE
-```
-
-Direct `make` usage is still supported:
-
-```bash
-export PATH="$HOME/tools/xpack-riscv/wrappers:$PATH"
-cd build
-make clean && make all
-make probe
-make clean && make flash BOARD_VERSION=3 ENABLE_UAC=0 ENABLE_BLE=1 BLE_NAME=KeyMod-BLE
-make clean && make flash ENABLE_UAC=0 ENABLE_BLE=1 BLE_NAME=Keymod-BLE
-```
-
-When switching feature flags or `BLE_NAME`, prefer a clean build for that first flash.
-If you are flashing KeyMod hardware, use `BOARD_VERSION=3`. The default remains `BOARD_VERSION=1` (KVMGo).
-
-Build output:
-
-```
-build/openterface-km-firmware.elf   ← flash this
-build/openterface-km-firmware.bin   ← raw binary image used by the ISP flasher
-build/openterface-km-firmware.hex   ← Intel HEX image
-```
+For the product-specific ROM ISP image, follow the
+[full-image build](docs/ota-iap-bootloader.md). For example, a successful
+`./build.sh minikvm` produces `output/openterface-km-firmware-minikvm-full.bin`.
+Check the board and build before selecting an image. A matching filename
+alone does not establish either one.
 
 ### Build Flags
 
@@ -288,40 +259,11 @@ make all ENABLE_OSCILLATOR=0   # use internal 32K RC oscillator (CLK_OSC32K=1, d
 
 ## How to Flash to Device
 
-### Prerequisites
-
-You’ll need the target device’s USB port connected to your computer 
-(no external WCH-LinkE/LinkV programmer required). The flashing tool is WCHISPStudio
-
-### Using WCHISPStudio
-
-1. **Connect the device**:
-   - Plug the device into your computer via the USB port
-   - Ensure the device enters its built-in bootloader or USB-ISP mode (if required by your hardware design)
-
-2. **Open WCHISPStudio**:
-   - Launch the WCHISPStudio application (provided by WCH Nanjing Qinheng Microelectronics)
-   - The tool should detect the target device connected via USB
-
-3. **Flash the firmware**:
-   - Load the binary file: `build/obj/BLE_USB.hex`
-   - Ensure the correct MCU is selected: **CH32V208**
-   - Click the **Download** or **Program** button
-   - Wait for the operation to complete successfully
-   - You should see a success message indicating the flash is complete
-
-### Using WCH MounRiver Studio Built-in Flash Tool (Alternative)
-
-If using WCH MounRiver Studio:
-
-1. **Build the project** (as described in "How to Compile" section)
-2. **Configure the debugger**:
-   - Connect device via USB
-   - Ensure the device is connected to the target
-3. **Flash the firmware**:
-   - Click the **Debug** or **Run** button in the toolbar
-   - The firmware will be automatically compiled and flashed
-   - Check the Console for completion status
+Use the matching `-full.bin` for initial ROM ISP programming. It includes
+the bootloader, erased metadata and the application in their assigned
+locations. The application-only ELF, HEX and BIN have a different purpose.
+See the [image layout](docs/ota-iap-bootloader.md) and the
+[update guide](docs/ota-update-guide.md) before choosing a method.
 
 ### Verification
 

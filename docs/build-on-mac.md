@@ -1,6 +1,6 @@
 # macOS / Linux Build Notes
 
-## Current Validated Workflow (2026-11-17)
+## Build with the current image layout
 
 Firmware can now be **built and flashed entirely on Linux** using the MounRiver Studio (MRS) Linux toolchain. No Windows machine is required.
 
@@ -18,17 +18,9 @@ export PATH="$HOME/tools/MRS-linux-x64/resources/app/resources/linux/components/
 riscv-none-embed-gcc --version
 # riscv-none-embed-gcc (xPack GNU RISC-V Embedded GCC, 64-bit) 8.2.0
 
-# 4. Build (keymod-plus-beta: the bench dev kit; CDC-NCM is the default
-#    transport for the KeyMod family, pass USB_TRANSPORT=ecm for the ECM build)
-cd build
-make clean
-make PRODUCT=keymod-plus-beta
-
-# 5. Generate binary
-riscv-none-embed-objcopy -O binary openterface-km-firmware.elf openterface-km-firmware.bin
-
-# 6. Flash (see build-flash-cycle.md for ISP mode entry)
-~/.cargo/bin/wchisp flash openterface-km-firmware.bin
+# 4. Build the complete image for the bench product from the repository root.
+./build.sh keymod-plus-beta
+# For ROM ISP use output/openterface-km-firmware-keymod-plus-beta-full.bin.
 ```
 
 ### Toolchain Details
@@ -170,7 +162,7 @@ Linux: it finds the port by USB product string, confirms ISP/run state through
 python3 tools/ctrl_board.py status          # devices + which port it picked
 python3 tools/ctrl_board.py isp on          # power OFF → BOOT HIGH → power ON
 python3 tools/ctrl_board.py isp off         # BOOT LOW → power cycle → wait for run
-python3 tools/ctrl_board.py flash output/openterface-km-firmware-keymod-plus-beta.bin
+python3 tools/ctrl_board.py flash output/openterface-km-firmware-keymod-plus-beta-full.bin
 ```
 
 `flash` is the whole cycle: enter ISP, `wchisp flash`, exit ISP, wait for

@@ -152,10 +152,11 @@ Firmware files are generated in the `output/` directory:
 
 ```
 output/
-├── openterface-km-firmware-kvmgo.bin  # Raw binary (for wchisp)
-├── openterface-km-firmware-kvmgo.hex  # Intel HEX (for WCHISPTool_CMD)
-├── openterface-km-firmware-kvmgo.elf  # ELF with debug symbols
-└── openterface-km-firmware-kvmgo.map  # Memory map
+├── openterface-km-firmware-kvmgo-full.bin  # Full image for ROM ISP
+├── openterface-km-firmware-kvmgo.bin       # Application at 0x7000
+├── openterface-km-firmware-kvmgo.hex       # Application in Intel HEX
+├── openterface-km-firmware-kvmgo.elf       # ELF with debug symbols
+└── openterface-km-firmware-kvmgo.map       # Memory map
 ```
 
 ### Advanced Build Flags
@@ -186,6 +187,9 @@ make all ENABLE_OSCILLATOR=1
 | `BLE_NAME` | KVM-GO | Bluetooth device name |
 
 ## Flashing Firmware
+
+Verify the product, build and [full image layout](ota-iap-bootloader.md).
+The application binary from Make alone cannot boot at address zero.
 
 ### Enter BOOT Mode
 
@@ -226,11 +230,11 @@ The Openterface Dev Kit includes a control board that manages the target's BOOT 
 cd /path/to/Openterface_KM
 
 # Full flash cycle (build + flash + verify)
-python3 tools/ctrl_board.py flash build/openterface-km-firmware-keymod-plus-beta.bin
+python3 tools/ctrl_board.py flash output/openterface-km-firmware-keymod-plus-beta-full.bin
 
 # Step-by-step
 python3 tools/ctrl_board.py isp on      # Enter ISP mode (BOOT HIGH + power cycle)
-~/.cargo/bin/wchisp flash firmware.bin  # Flash
+~/.cargo/bin/wchisp flash output/openterface-km-firmware-keymod-plus-beta-full.bin  # Flash
 python3 tools/ctrl_board.py isp off     # Exit ISP mode (BOOT LOW + power cycle)
 python3 tools/ctrl_board.py verify      # Verify via USB
 python3 tools/verify_firmware.py        # Verify via CMD_GET_INFO
@@ -250,7 +254,7 @@ This helper is Linux-only: it discovers the port with `udevadm`, checks ISP/run 
 ./tools/flash.sh --tool wchisp_cmd kvmgo
 
 # Flash custom firmware file
-./tools/flash.sh --firmware /path/to/firmware.bin
+./tools/flash.sh --firmware /path/to/verified-full.bin
 
 # Don't reset device after flash
 ./tools/flash.sh --no-reset kvmgo
@@ -266,7 +270,7 @@ This helper is Linux-only: it discovers the port with `udevadm`, checks ISP/run 
 wchisp probe
 
 # Flash firmware
-wchisp flash output/openterface-km-firmware-kvmgo.bin
+wchisp flash output/openterface-km-firmware-kvmgo-full.bin
 
 # Get chip info
 wchisp info
@@ -274,24 +278,8 @@ wchisp info
 
 ### Manual Flash with WCHISPTool_CMD
 
-```bash
-# Flash with config file
-WCHISPTool_CMD \
-  -c tools/flash_clean.ini \
-  -o program \
-  -r \
-  -f output/openterface-km-firmware-kvmgo.hex
-```
-
-**WCHISPTool_CMD options:**
-- `-c <config>`: Configuration file (e.g., `tools/flash_clean.ini`)
-- `-o program`: Operation type
-- `-r`: Remove code protection before flashing
-- `-f <file>`: Firmware file (.hex format)
-
-**Common error codes:**
-- **Code 6**: Device not found or chip type mismatch in config
-- **Code 12**: Download failed (try `-r` flag to remove code protection first)
+Select the product's verified full image and check the tool's binary
+format and placement settings before programming.
 
 ## Troubleshooting
 
@@ -341,7 +329,7 @@ Device is not in BOOT mode or USB driver issue. Try:
 wchisp probe
 
 # Check permissions (macOS may require sudo for first run)
-sudo wchisp flash output/openterface-km-firmware-kvmgo.bin
+sudo wchisp flash output/openterface-km-firmware-kvmgo-full.bin
 ```
 
 **WCHISPTool_CMD: Code 6 "Fail to find any valid isp device":**

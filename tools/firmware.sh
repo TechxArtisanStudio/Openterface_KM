@@ -11,13 +11,12 @@ usage() {
     cat <<'EOF'
 Usage:
   ./tools/firmware.sh build [options] [MAKE_VAR=value ...]
-  ./tools/firmware.sh flash [options] [MAKE_VAR=value ...]
   ./tools/firmware.sh probe
   ./tools/firmware.sh clean
 
 Options:
-  --clean                 Run 'make clean' before build or flash.
-    --board-version <1-3>   Set board firmware variant: 1=kvm go, 2=mini kvm, 3=keymod.
+  --clean                 Run 'make clean' before build.
+  --board-version <1-3>   Set board firmware variant: 1=kvm go, 2=mini kvm, 3=keymod.
   --enable-ble <0|1>      Set ENABLE_BLE.
   --enable-uac <0|1>      Set ENABLE_UAC.
   --ble-name <name>       Set BLE_NAME.
@@ -29,10 +28,7 @@ Options:
 Examples:
   ./tools/firmware.sh build
   ./tools/firmware.sh probe
-  ./tools/firmware.sh flash
-    ./tools/firmware.sh flash --clean --board-version 3 --enable-uac 0 --enable-ble 1 --ble-name KeyMod-BLE
-    ./tools/firmware.sh flash --enable-uac 0 --enable-ble 1 --ble-name Keymod-BLE
-    ./tools/firmware.sh build ENABLE_BLE=0
+  ./tools/firmware.sh build ENABLE_BLE=0
 EOF
 }
 
@@ -148,11 +144,8 @@ case "$command" in
         run_make_with_vars all
         ;;
     flash)
-        ensure_toolchain
-        if [[ $clean_first -eq 1 ]]; then
-            run_make clean
-        fi
-        run_make_with_vars flash
+        echo "This helper builds only the application. ROM ISP requires a product-specific -full.bin from build.sh." >&2
+        exit 1
         ;;
     probe)
         run_make probe
