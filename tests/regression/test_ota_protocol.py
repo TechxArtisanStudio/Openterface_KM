@@ -478,7 +478,12 @@ def test_bootloader_rejects_bad_signature_and_boots_installed_app(dev):
     assert after is not None, (
         "device did not come back on installed_version=%d after a bad-signature package"
         % before["installed_version"])
-    assert after["ok_state"] == META_OK, "ok_state=%s" % after["ok_state_name"]
+    # Rejecting the package must not produce a new OK record: ok_state stays
+    # what it was before (OK on a board that already completed an update,
+    # NONE on a factory-blank META left by an ISP full-image flash).
+    assert after["ok_state"] == before["ok_state"], (
+        "bootloader rejection changed the newest OK record: ok_state %s -> %s"
+        % (before["ok_state_name"], after["ok_state_name"]))
     assert after["meta_state"] == META_FAIL, (
         "BOOT should record FAIL for an unsigned package, got %s" % after["meta_state_name"])
     assert after["meta_flags"] == 0, "APP must not be erased before the signature check"
