@@ -36,7 +36,6 @@ from __future__ import annotations
 import os
 import pathlib
 import struct
-import subprocess
 import time
 import zlib
 
@@ -452,21 +451,23 @@ def test_bootloader_rejects_bad_signature_and_boots_installed_app(dev):
     # it just wrote — the bootloader's verdict is only there after the reset.
     time.sleep(1.0)
     rebind = os.environ.get("KM_OTA_XHCI_REBIND") or None
-    rebound = False
     started = time.time()
+    next_rebind = started + 4.0 if rebind else None
     after = None
-    while time.time() - started < 45.0:
+    while time.time() - started < 60.0:
+        t = time.time() - started
         try:
             info = dev.reopen(timeout=2.0)
         except Exception:  # noqa: BLE001 - port still re-enumerating
-            if rebind and not rebound and time.time() - started > 4.0:
-                rebound = True
-                subprocess.run(
-                    ["sudo", "-n", "sh", "-c",
-                     "echo {0} > /sys/bus/pci/drivers/xhci_hcd/unbind; sleep 1; "
-                     "echo {0} > /sys/bus/pci/drivers/xhci_hcd/bind".format(rebind)],
-                    capture_output=True, timeout=20,
-                )
+            # Rebind can land while the board is still early in its reset and
+            # the controller wedges again, so keep retrying while the port
+            # stays silent instead of rebinding only once.
+            if next_rebind is not None and time.time() >= next_rebind:
+                next_rebind = time.time() + 10.0
+                print("boot-reject: port silent for %.1fs, rebinding xHCI %s" % (t, rebind))
+                if not ota_upload.rebind_xhci(rebind):
+                    print("  xHCI rebind failed (needs passwordless sudo)")
+            time.sleep(0.2)
             continue
         if (info["installed_version"] == before["installed_version"]
                 and info["meta_state"] != META_PENDING):
@@ -511,7 +512,7 @@ def test_signed_package_end_to_end(dev):
     import types
     args = types.SimpleNamespace(
         pkg=str(pkg_path), pubkey=None, chunk=128, port=dev.preferred, addr=0,
-        timeout=3.0, reboot_timeout=60.0,
+        timeout=3.0, wait=ota_upload.PROBE_TIMEOUT, reboot_timeout=ota_upload.REBOOT_TIMEOUT,
         xhci_rebind=os.environ.get("KM_OTA_XHCI_REBIND") or None,
     )
     rc = ota_upload.do_upload(args)
