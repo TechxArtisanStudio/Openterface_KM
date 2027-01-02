@@ -123,7 +123,12 @@ including the `data[4]` capability bitmap. Pushes happen on both transitions
 (`0x00 -> 0x01` and `0x01 -> 0x00`) after the debounce settles; see
 `USBFS_PushConnectionStatusUpdate()` in `APP/ch32v20x_usbfs_device.c`. Host
 software must accept `0x81` frames interleaved with replies to its own
-requests.
+requests. An address-zero push can be byte-for-byte identical to an
+address-zero `GET_INFO` reply. A push alone cannot confirm a fresh query.
+On this firmware the wired dispatcher echoes the request address, so a
+client that has verified this behaviour can reserve zero for events and
+match a nonzero query address. Check the address semantics separately on
+other devices, including stock CH9329 chips.
 
 The protocol-level behaviour of the mouse extension (Button 4/5 + AC Pan) is
 specified separately in
@@ -180,7 +185,7 @@ Expected payload is at least 7 bytes:
 
 Behavior:
 
-- `data[0]` is the horizontal pan (AC Pan) as a signed int8: `0x00` = no pan (legacy senders always send `0x00`). Positive pans right. Stock CH9329 keeps this byte reserved at `0x00`.
+- `data[0]` is signed horizontal pan (AC Pan). Use `0x00` for no pan. A legacy absolute mode byte of `0x02` requests two steps right on the extended mouse path.
 - `buttons`: bit0 = Left, bit1 = Right, bit2 = Middle, bit3 = Button 4 (Back), bit4 = Button 5 (Forward); bits 5-7 ignored.
 - Coordinates are read as little-endian 16-bit values and remapped into the HID absolute range used by the firmware.
 - Output format depends on the build:
@@ -200,7 +205,7 @@ Expected payload is at least 5 bytes:
 
 Behavior:
 
-- `data[0]` is the horizontal pan (AC Pan) as a signed int8: `0x00` = no pan (legacy senders always send `0x00`). Positive pans right.
+- `data[0]` is signed horizontal pan (AC Pan). Use `0x00` for no pan. A legacy relative mode byte of `0x01` requests one step right on the extended mouse path.
 - `buttons`: bit0 = Left, bit1 = Right, bit2 = Middle, bit3 = Button 4 (Back), bit4 = Button 5 (Forward); bits 5-7 ignored.
 - The firmware forwards a 5-byte relative HID mouse report `[buttons | dx | dy | wheel | hpan]`. Frames from legacy senders (`data[0] = 0x00`, button bits 3/4 clear) behave exactly as before.
 
